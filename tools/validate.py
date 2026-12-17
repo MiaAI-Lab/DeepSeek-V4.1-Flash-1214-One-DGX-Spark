@@ -1,8 +1,9 @@
 """Check a running server end to end: text, thinking, tool calls, an image, a video, a long prompt, and that greedy
 replies sent several at once equal the same replies sent one at a time.
 
-    python3 tools/validate.py [base url, default http://127.0.0.1:8888] [--model NAME] [--save FILE] [--compare FILE]
+    python3 tools/validate.py [base url, default http://127.0.0.1:8888] [--model NAME] [--vision-order] [--save FILE] [--compare FILE]
 
+--vision-order checks mixed red and blue cards in both orders with and without labels, plus matching pairs.
 --save writes every greedy reply to FILE; --compare checks them against a FILE saved earlier (a server started with
 DRAFTS=0, say: drafted replies must equal undrafted ones). Needs only the Python standard library, and PyAV for the
 video clip it makes (skipped without it).
@@ -175,6 +176,25 @@ img = png(64, 64, lambda x, y: (240, 200, 0) if (x - 32) ** 2 + (y - 32) ** 2 < 
 r = chat([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(img).decode()}},
                                         {"type": "text", "text": "What shape and color is in this picture? Short answer."}]}], 60)
 check("image", "yellow" in text(r).lower() or "circle" in text(r).lower(), repr(text(r)[:80]))
+
+if "--vision-order" in args:
+    # A single image can pass even when the model assigns both cards the same color.
+    cards = {}
+    for color, rgb in (("red", (255, 0, 0)), ("blue", (0, 0, 255))):
+        data = png(384, 384, lambda x, y: rgb)
+        cards[color] = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(data).decode()}}
+    for mode in ("labeled", "unlabeled"):
+        for a, b in (("blue", "red"), ("red", "blue"), ("red", "red"), ("blue", "blue")):
+            if mode == "labeled":
+                parts = [{"type": "text", "text": "Card A"}, cards[a], {"type": "text", "text": "Card B"}, cards[b]]
+                question = "Give the color of A and then B."
+            else:
+                parts = [cards[a], cards[b]]
+                question = "What color is each image in order?"
+            parts.append({"type": "text", "text": question + " Reply with exactly two English color words, separated by a space."})
+            r = chat([{"role": "user", "content": parts}], 14, reasoning_effort="none")
+            actual = text(r).lower().strip().rstrip(".").replace(",", " ").split()
+            check(f"image order {mode} {a} {b}", actual == [a, b], repr(text(r)[:80]))
 
 v = clip()
 if v is None:
