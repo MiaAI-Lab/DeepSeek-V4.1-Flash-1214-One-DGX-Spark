@@ -640,6 +640,7 @@ prepared_state() {
      "context=$CONTEXT"
      "pool=$POOL_TOKENS"
      "prefill_rows=${PREFILL_ROWS:-2048}"
+     "index_bound=$INDEX_BOUND"
      "rows_cap=$ROWS_CAP"
      "kv_split=$KV_SPLIT"
      "parallel=$PARALLEL"
