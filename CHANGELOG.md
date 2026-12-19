@@ -2,6 +2,7 @@
 
 ## 2026-12-18 (One DGX Spark · TP=1)
 
+- `zig/patches-upstream/0104`: snapshot image prompts on the text prefix, bind vision during the tail step, and route image slots through individual prefill pieces. Enable CUDA vision routing and load the image routing bias tensors. Validated on one GB10 with DSpark, native BF16 vision, one 256K slot, and desktop mode. Image requests completed through Hermes and the DSH browser, including the previously failing JPEG.
 - `zig/patches-upstream/0103`: under `TF_DSV41_PREFILL_PIECES=1`, bind `SlotVision` through CED `finishPrompt` and keep image spans whole so stepped prefills keep vision rows. Host tests fail before the patch, pass after it, and the CUDA device check skips without `/dev/nvidia0`.
 
 ## 2026-12-17 (One DGX Spark · TP=1)
