@@ -1,0 +1,30 @@
+diff --git a/zig/src/families/deepseek_v41/block_moe.zig b/zig/src/families/deepseek_v41/block_moe.zig
+index 5ea39e0c..021c1956 100644
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -297,13 +297,13 @@ pub fn moe(e: *E, L: u32) !void {
+         try e.ext("tf_dsv41_x3ld_epi_v1.gateup", &.{
+             xg,          xu,          tp_g,         tp_u,            k2_g,            k2_u,        uids,        ucount,
+             members,     z,           .{ .i = 2 },  .{ .i = D },     .{ .i = I },     .{ .i = P }, .{ .i = 4 }, .{ .i = slots },
+-            .{ .i = 2 }, .{ .i = 8 }, .{ .i = 1 },  .{ .i = gu[0] }, .{ .i = gu[1] }, pick,        svh_g,       svh_u,
++            .{ .i = 2 }, .{ .i = 8 }, .{ .i = x3ldEpiPd() }, .{ .i = gu[0] }, .{ .i = gu[1] }, pick,        svh_g,       svh_u,
+             suh_d,       xd,          .{ .i = Et }, limit,           .{ .i = 1 },     ticket,
+         });
+         try e.ext("tf_dsv41_x3ld_epi_v1.down", &.{
+             xd,          xd,          tp_d,         tp_d,            k2_d,            k2_d,        uids,        ucount,
+             members,     z,           .{ .i = 1 },  .{ .i = I },     .{ .i = D },     .{ .i = P }, .{ .i = 1 }, .{ .i = slots },
+-            .{ .i = 2 }, .{ .i = 8 }, .{ .i = 1 },  .{ .i = dn[0] }, .{ .i = dn[1] }, pick,        svh_d,       y,
++            .{ .i = 2 }, .{ .i = 8 }, .{ .i = x3ldEpiPd() }, .{ .i = dn[0] }, .{ .i = dn[1] }, pick,        svh_d,       y,
+             cw,          out,         .{ .i = Et }, ticket,
+         });
+         return;
+@@ -401,3 +401,9 @@ pub fn finish(e: *E) !void {
+         if (e.o.format != .release_fp8) try e.glue("kit_logits", &.{logits});
+     }
+ }
++
++/// TF_DSV41_X3LD_EPI_PD (environment_dsv41_rules: 1 or 2, both compiled): x3ld_epi trellis loads in flight a warp.
++/// Load depth only; the MMA order and the reduction are unchanged, so the bits are the same.
++fn x3ldEpiPd() i64 {
++    return @import("sys").environment.read(u32, "TF_DSV41_X3LD_EPI_PD", 1) catch 1;
++}

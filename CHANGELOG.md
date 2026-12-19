@@ -2,6 +2,7 @@
 
 ## 2026-12-17 (One DGX Spark · TP=1)
 
+- **Faster TP=1 decode defaults (`0105`):** `L2PF=1` with `L2PF_PACE_GBPS=220` and `X3LD_EPI_PD=2`. `0105` wires `TF_DSV41_X3LD_EPI_PD`, which `environment_dsv41_rules` already declared but nothing read, so the routed-expert `x3ld_epi` kernels keep two trellis loads in flight a warp. Greedy output stays token-identical to `DRAFTS=0`. On one GB10, 6 prompts x 2 fixed salts, 384 tokens: single-stream decode `51.6 -> 56.6 tok/s` (+9.7%), 4-stream aggregate `74.7 -> 80.2 tok/s`. Set `L2PF=0` or `X3LD_EPI_PD=1` to go back.
 - **Single DGX Spark (`TP=1`) full 1M KV + DSpark + Native CUDA Vision recipe (`./start.sh`, `./scripts/prepare-tp1.sh`):**
   - Default TP=1 configuration (`DERISKED=0`) serves `Mia-AiLab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark` (and `DERISKED=1` serves `Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-One-DGX-Spark` with isolated caches and `SERVED_NAME=DeepSeek-V4.1-Flash-1214-DERISKED`; `scripts/prepare-tp1.sh` auto-downloads the matching checkpoint via `hf download` when missing/incomplete unless `AUTO_DOWNLOAD=0`) — `1.55 bpw + DSpark + Vision`, `98.8%` of 2× Spark 2.9 bpw benchmark accuracy across 619 problems + 53/53 hard suite, with **1,048,576 context / 1,048,576 5-bit KV pool**, **4 concurrent slots**, `MAX_TOKENS=131072`, DSpark speculative decoding, and [`spark-attic`](https://github.com/bertholomus/spark-attic) display carveout (`2,043 / 2,044 MiB` utilized).
   - **Single-Spark memory & engine patches (`0077`–`0086`):**

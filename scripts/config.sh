@@ -185,7 +185,10 @@ ENGRAM_WARM="${ENGRAM_WARM:-1}"
 ENGRAM_REAP_BATCH="${ENGRAM_REAP_BATCH:-1}"
 if [[ "$TP" == 1 ]]; then
   ENGRAM_CACHE="${ENGRAM_CACHE:-65536}"
-  L2PF="${L2PF:-0}"
+  # TP=1 decode: L2 weight prefetch at 220 GB/s and two x3ld_epi trellis loads in flight (0105); greedy bits unchanged
+  L2PF="${L2PF:-1}"
+  L2PF_PACE_GBPS="${L2PF_PACE_GBPS:-220}"
+  X3LD_EPI_PD="${X3LD_EPI_PD:-2}"
 else
   ENGRAM_CACHE="${ENGRAM_CACHE:-524288}"
   L2PF="${L2PF:-1}"
@@ -504,6 +507,7 @@ dsv41_engine_env() {
     fi
   fi
   [[ -z "$EXPERT_TOPP" ]] || _out+=("TF_DSV41_EXPERT_TOPP=$EXPERT_TOPP")
+  [[ -z "${X3LD_EPI_PD:-}" ]] || _out+=("TF_DSV41_X3LD_EPI_PD=$X3LD_EPI_PD")
   [[ -z "$DRAFT_TEMP_SCALE" ]] || _out+=("TF_DSV41_DRAFT_TEMP_SCALE=$DRAFT_TEMP_SCALE")
   [[ "$PF_4K" != "1" ]] || _out+=("TF_DSV41_PF_4K=1" "TF_DSV41_PF_4K_MEMORY_OK=1")
   [[ "$PF_WS_SHARE" != "1" ]] || _out+=("TF_DSV41_PF_WS_SHARE=1")
