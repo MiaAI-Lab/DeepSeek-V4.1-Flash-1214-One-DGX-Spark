@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-18 (One DGX Spark · TP=1)
+
+- `zig/patches-upstream/0103`: under `TF_DSV41_PREFILL_PIECES=1`, bind `SlotVision` through CED `finishPrompt` and keep image spans whole so stepped prefills keep vision rows. Host tests fail before the patch, pass after it, and the CUDA device check skips without `/dev/nvidia0`.
+
 ## 2026-12-17 (One DGX Spark · TP=1)
 
 - **Single DGX Spark (`TP=1`) full 1M KV + DSpark + Native CUDA Vision recipe (`./start.sh`, `./scripts/prepare-tp1.sh`):**
