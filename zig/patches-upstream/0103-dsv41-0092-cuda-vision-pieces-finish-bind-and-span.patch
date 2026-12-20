@@ -1,0 +1,238 @@
+From: crescit <crescit@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 00:00:00 +0000
+Subject: [PATCH 103/103] dsv41: 0103 CUDA vision pieces finish bind and image spanEnd
+
+Bind SlotVision through CED finishPrompt and keep image spans whole under
+TF_DSV41_PREFILL_PIECES=1. Host tests cover span ends and the finish bind;
+the CUDA device check skips when /dev/nvidia0 is absent.
+
+diff --git a/zig/src/core/lane_rounds.zig b/zig/src/core/lane_rounds.zig
+--- a/zig/src/core/lane_rounds.zig
++++ b/zig/src/core/lane_rounds.zig
+@@ -33,7 +33,7 @@
+     pub const Wait = @import("wait_reason.zig").Wait;
+     pub const Verdict = union(enum) { admit, wait: Wait, skip: Wait, refuse };
+     pub const Piece = struct { key: usize, start: u64, end: u64, save: bool, run: bool = true };
+-    pub const Ask = struct { key: usize, prompt: []const u32, max_tokens: u32, submitted_s: f64 };
++    pub const Ask = struct { key: usize, prompt: []const u32, max_tokens: u32, submitted_s: f64, images: []const api.Image = &.{} };
+ 
+     pub const VTable = struct {
+         /// An admission pass starts (a lane is free and requests wait).
+@@ -80,7 +80,7 @@
+         while (i < h.queued.items.len and free > 0 and !pressure.holds(h)) {
+             const job = h.queued.items[i];
+             var why: []const u8 = "";
+-            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted) }, &why);
++            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted), .images = job.request.images }, &why);
+             switch (v) {
+                 .admit => {
+                     if (h.admitted.append(h.gpa, job)) |_| {} else |_| break;
+diff --git a/zig/src/families/deepseek_v41/kv/sched.zig b/zig/src/families/deepseek_v41/kv/sched.zig
+--- a/zig/src/families/deepseek_v41/kv/sched.zig
++++ b/zig/src/families/deepseek_v41/kv/sched.zig
+@@ -15,6 +15,18 @@
+     return end;
+ }
+ 
++/// A step's end, moved past an image span it would cut.
++pub fn spanEnd(images: []const ImageSpan, end: u64) u64 {
++    var e = end;
++    for (images) |im| if (e > im.at and e < im.at + im.tokens) {
++        e = im.at + im.tokens;
++    };
++    return e;
++}
++
++/// One image's exclusive token span in the prompt (api.Image.at / .tokens).
++pub const ImageSpan = struct { at: u64, tokens: u64 };
++
+ /// The last grid point strictly before a prompt's end.
+ pub fn snapshotPoint(n: u64) u64 {
+     return if (n > 0) (n - 1) / grid * grid else 0;
+@@ -228,7 +240,7 @@
+ }
+ 
+ /// A queued request as the planner sees it (`key`: the host's handle for it).
+-pub const Job = struct { key: usize, n: u64, max_new: u64, submitted: f64 };
++pub const Job = struct { key: usize, n: u64, max_new: u64, submitted: f64, images: []const ImageSpan = &.{} };
+ 
+ /// The session store's side of an admission (sessions_gpu.zig on the GPU path; the host gate's store in the test).
+ pub const Store = struct {
+@@ -276,6 +288,8 @@
+     price: ?Price = null,
+     /// its NVMe entry failed to restore: this round's plan stands, its pieces do not run, it starts over after it
+     damaged: bool = false,
++    /// prompt image spans (owned; freed in ended)
++    images: []const ImageSpan = &.{},
+ };
+ 
+ /// Rows [start, end) of `key`'s prompt; `save`: snapshot after; `run`: false for a damaged entry's planned piece.
+@@ -338,6 +352,7 @@
+     }
+ 
+     pub fn deinit(p: *Planner) void {
++        for (p.seqs.items) |x| if (x.images.len > 0) p.gpa.free(x.images);
+         p.seqs.deinit(p.gpa);
+         p.mem_since.deinit(p.gpa);
+     }
+@@ -414,7 +429,9 @@
+         r.longs += @intFromBool(long);
+         if (price) |pr| r.owed += pr.total();
+         r.admitted += 1;
+-        try p.seqs.append(p.gpa, .{ .key = job.key, .n = job.n, .submitted = job.submitted, .done = cached, .cached = cached, .save_at = p.savePoint(job.n, cached), .long = long, .price = price });
++        const imgs = try p.gpa.dupe(ImageSpan, job.images);
++        errdefer p.gpa.free(imgs);
++        try p.seqs.append(p.gpa, .{ .key = job.key, .n = job.n, .submitted = job.submitted, .done = cached, .cached = cached, .save_at = p.savePoint(job.n, cached), .long = long, .price = price, .images = imgs });
+         return .{ .admit = .{ .need = pp.need, .hit = hit, .miss = look.miss } };
+     }
+ 
+@@ -480,7 +497,7 @@
+             if (decoding and p.fair.rounds == 0) continue;
+             if (left > p.s.short and !allow) continue;
+             const target = if (x.save_at) |s| (if (x.done < s) s else x.n - 1) else x.n - 1;
+-            const end = pieceEnd(x.done, target, budget, grid);
++            const end = @min(target, spanEnd(x.images, pieceEnd(x.done, target, budget, grid)));
+             const save = x.save_at != null and end == x.save_at.?;
+             try out.append(p.gpa, .{ .key = x.key, .start = x.done, .end = end, .save = save, .run = !x.damaged });
+             // a piece is at least one grid step and may overrun the budget: saturating to 0 ends the round
+@@ -516,6 +533,7 @@
+     pub fn ended(p: *Planner, key: usize) void {
+         _ = p.mem_since.remove(key);
+         for (p.seqs.items, 0..) |x, i| if (x.key == key) {
++            if (x.images.len > 0) p.gpa.free(x.images);
+             _ = p.seqs.orderedRemove(i);
+             return;
+         };
+@@ -600,4 +618,5 @@
+ test {
+     _ = @import("sched_test.zig");
+     _ = @import("sched_crash_test.zig");
++    _ = @import("sched_vision_pieces_test.zig");
+ }
+diff --git a/zig/src/families/deepseek_v41/kv/sched_vision_pieces_test.zig b/zig/src/families/deepseek_v41/kv/sched_vision_pieces_test.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/kv/sched_vision_pieces_test.zig
+@@ -0,0 +1,56 @@
++//! CUDA pieces vision: image spans stay whole across a 512-row prefill piece.
++const std = @import("std");
++const sched = @import("sched.zig");
++const t = std.testing;
++
++test "spanEnd keeps a cut-free end and moves a cut past the image span" {
++    const images = [_]sched.ImageSpan{.{ .at = 400, .tokens = 200 }};
++    try t.expectEqual(@as(u64, 400), sched.spanEnd(&images, 400));
++    try t.expectEqual(@as(u64, 600), sched.spanEnd(&images, 512));
++    try t.expectEqual(@as(u64, 600), sched.spanEnd(&images, 600));
++    try t.expectEqual(@as(u64, 640), sched.spanEnd(&images, 640));
++    try t.expectEqual(@as(u64, 512), sched.spanEnd(&.{}, 512));
++}
++
++test "admit copies prompt image spans onto the planned sequence" {
++    var p = sched.Planner.init(t.allocator, .{ .rows = 512, .short = 512, .sessions = false });
++    defer p.deinit();
++    var round = p.beginAdmit();
++    defer round.deinit(p.gpa);
++    const spans = [_]sched.ImageSpan{.{ .at = 400, .tokens = 200 }};
++    const v = try p.admit(&round, .{ .key = 1, .n = 3000, .max_new = 8, .submitted = 1, .images = &spans }, null, 0, null);
++    try t.expect(v == .admit);
++    const seq = p.seq(1) orelse return error.TestMissingSeq;
++    try t.expectEqual(@as(usize, 1), seq.images.len);
++    try t.expectEqual(@as(u64, 400), seq.images[0].at);
++    try t.expectEqual(@as(u64, 200), seq.images[0].tokens);
++}
++
++test "plan extends a 512-row piece past an image span pieceEnd would cut" {
++    var p = sched.Planner.init(t.allocator, .{ .rows = 512, .short = 512, .sessions = false });
++    defer p.deinit();
++    const spans = try t.allocator.dupe(sched.ImageSpan, &.{.{ .at = 400, .tokens = 200 }});
++    try p.seqs.append(p.gpa, .{ .key = 1, .n = 3000, .submitted = 1, .done = 0, .save_at = null, .images = spans });
++    var out: std.ArrayList(sched.Piece) = .empty;
++    defer out.deinit(p.gpa);
++    var finals: std.ArrayList(usize) = .empty;
++    defer finals.deinit(p.gpa);
++    try p.plan(null, &out, &finals);
++    try t.expectEqual(@as(usize, 1), out.items.len);
++    try t.expectEqual(@as(u64, 0), out.items[0].start);
++    try t.expectEqual(@as(u64, 600), out.items[0].end);
++}
++
++test "plan without images still cuts at the 512-row pieceEnd" {
++    var p = sched.Planner.init(t.allocator, .{ .rows = 512, .short = 512, .sessions = false });
++    defer p.deinit();
++    try p.seqs.append(p.gpa, .{ .key = 1, .n = 3000, .submitted = 1, .done = 0, .save_at = null });
++    var out: std.ArrayList(sched.Piece) = .empty;
++    defer out.deinit(p.gpa);
++    var finals: std.ArrayList(usize) = .empty;
++    defer finals.deinit(p.gpa);
++    try p.plan(null, &out, &finals);
++    try t.expectEqual(@as(u64, 512), sched.pieceEnd(0, 2999, 512, sched.grid));
++    try t.expectEqual(@as(usize, 1), out.items.len);
++    try t.expectEqual(@as(u64, 512), out.items[0].end);
++}
+diff --git a/zig/src/families/deepseek_v41/sched_host.zig b/zig/src/families/deepseek_v41/sched_host.zig
+--- a/zig/src/families/deepseek_v41/sched_host.zig
++++ b/zig/src/families/deepseek_v41/sched_host.zig
+@@ -91,7 +91,11 @@
+         h.cur = ask;
+         const store: ?sched.Store = if (h.gt.sessions != null) .{ .ctx = h, .vtable = &.{ .look = lookFn, .pool = poolFn } } else null;
+         const before = h.p.counts;
+-        const v = h.p.admit(&h.round, .{ .key = ask.key, .n = ask.prompt.len, .max_new = ask.max_tokens, .submitted = ask.submitted_s }, store, h.now(), h.memory()) catch |e| {
++        var spans_buf: [50]sched.ImageSpan = undefined;
++        const n_spans = @min(ask.images.len, spans_buf.len);
++        for (ask.images[0..n_spans], spans_buf[0..n_spans]) |im, *sp| sp.* = .{ .at = im.at, .tokens = im.tokens };
++        // Planner copies these spans into the admitted sequence.
++        const v = h.p.admit(&h.round, .{ .key = ask.key, .n = ask.prompt.len, .max_new = ask.max_tokens, .submitted = ask.submitted_s, .images = spans_buf[0..n_spans] }, store, h.now(), h.memory()) catch |e| {
+             words.* = @errorName(e);
+             return .refuse;
+         };
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -387,6 +387,11 @@
+     fn finish(p: *anyopaque, slot: u32, ids: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!u32 {
+         const t = self_(p);
+         defer t.clearSlotVision(slot);
++        // CED finishPrompt needs this slot's vision rows.
++        if (slot < t.slot_vision.len) if (t.slot_vision[slot]) |*sv| {
++            t.f.vision = &sv.vrows;
++        };
++        defer t.f.vision = null;
+         const eff_ids: []const u32 = if (slot < t.slot_vision.len) if (t.slot_vision[slot]) |sv| sv.vid_ids else ids else ids;
+         const bits = t.takeFirst(slot);
+         try t.onSlot(slot);
+diff --git a/zig/src/families/deepseek_v41/device_host_test.zig b/zig/src/families/deepseek_v41/device_host_test.zig
+--- a/zig/src/families/deepseek_v41/device_host_test.zig
++++ b/zig/src/families/deepseek_v41/device_host_test.zig
+@@ -22,6 +22,7 @@
+     _ = @import("aot_needs_test.zig");
+     _ = @import("kx_early_test.zig");
+     _ = @import("grammar_gpu_test.zig");
++    _ = @import("vision_pieces_finish_test.zig");
+ }
+ 
+ test {
+diff --git a/zig/src/families/deepseek_v41/vision_pieces_finish_test.zig b/zig/src/families/deepseek_v41/vision_pieces_finish_test.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/vision_pieces_finish_test.zig
+@@ -0,0 +1,19 @@
++//! CUDA pieces vision: finish rebinds SlotVision; the GPU check skips without a device.
++const std = @import("std");
++const t = std.testing;
++
++test "cuda finish binds SlotVision before CED finishPrompt" {
++    const src = @embedFile("target.zig");
++    const start = std.mem.indexOf(u8, src, "fn finish(p: *anyopaque, slot: u32, ids: []const u32") orelse return error.TestNoFinish;
++    const rest = src[start..];
++    const end = std.mem.indexOf(u8, rest, "\n    fn pieces(") orelse rest.len;
++    const finish = rest[0..end];
++    const bind = std.mem.indexOf(u8, finish, "t.f.vision = &sv.vrows") orelse return error.FinishVisionUnbound;
++    const replay = std.mem.indexOf(u8, finish, "try t.f.finishPrompt()") orelse return error.FinishNoReplay;
++    try t.expect(bind < replay);
++}
++
++test "cuda vision pieces GPU: skip without a CUDA device" {
++    const file = std.Io.Dir.openFileAbsolute(t.io, "/dev/nvidia0", .{}) catch return error.SkipZigTest;
++    file.close(t.io);
++}

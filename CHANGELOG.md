@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-19 (One DGX Spark · TP=1)
+
+- `zig/patches-upstream/0106`: reclaim the unshared partial tail page of a RAM prefix hit at full-pool admission (`planSpillPartial`, `shouldReclaimPartial`, `restoreRamSteal`) and settle pending store park jobs in `SchedHost.beginAdmit`. Snapshots align to 16 tokens while KV pages are 256 tokens, so 15/16 RAM hits own one partial tail page (`ceil` vs `floor` shared); when `prompt + max_new + slack >= pool_tokens`, keeping the hit pinned left at most `want - 1` free pages and deadlocked admission with zero running requests.
+- `zig/patches-upstream/0105`: settle deferred slot completion releases in `beginAdmit` before pricing queued admissions, preventing completed slots from stranding KV pages/reservations across admission passes (`test-dsv41-admission-release-host`).
+
+## 2026-12-18 (One DGX Spark · TP=1)
+
+- `zig/patches-upstream/0104`: snapshot image prompts on the text prefix, bind vision during the tail step, and route image slots through individual prefill pieces. Enable CUDA vision routing and load the image routing bias tensors. Validated on one GB10 with DSpark, native BF16 vision, one 256K slot, and desktop mode. Image requests completed through Hermes and the DSH browser, including the previously failing JPEG.
+- `zig/patches-upstream/0103`: under `TF_DSV41_PREFILL_PIECES=1`, bind `SlotVision` through CED `finishPrompt` and keep image spans whole so stepped prefills keep vision rows. Host tests fail before the patch, pass after it, and the CUDA device check skips without `/dev/nvidia0`.
+
 ## 2026-12-17 (One DGX Spark · TP=1)
 
 - **Single DGX Spark (`TP=1`) full 1M KV + DSpark + Native CUDA Vision recipe (`./start.sh`, `./scripts/prepare-tp1.sh`):**

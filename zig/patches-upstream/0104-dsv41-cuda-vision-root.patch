@@ -1,0 +1,328 @@
+From: crescit <crescit@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 00:00:00 +0000
+Subject: [PATCH 104/104] dsv41: 0104 CUDA vision pieces save before image and arm Engram keep
+
+Keep image spans whole when the session snapshot would land inside an image,
+snapshot image prompts on the text prefix, bind SlotVision in tail, skip
+multi-slot piece/replay runs for image slots, and arm CUDA Engram keep plus
+gate.bias_vl on the serve path.
+
+diff --git a/zig/src/families/deepseek_v41/kv/sched.zig b/zig/src/families/deepseek_v41/kv/sched.zig
+--- a/zig/src/families/deepseek_v41/kv/sched.zig
++++ b/zig/src/families/deepseek_v41/kv/sched.zig
+@@ -27,6 +27,15 @@
+ /// One image's exclusive token span in the prompt (api.Image.at / .tokens).
+ pub const ImageSpan = struct { at: u64, tokens: u64 };
+ 
++/// Text prefix before the first image; `n` when the prompt has no image.
++pub fn textEnd(n: u64, images: []const ImageSpan) u64 {
++    var end = n;
++    for (images) |im| if (im.at < end) {
++        end = im.at;
++    };
++    return end;
++}
++
+ /// The last grid point strictly before a prompt's end.
+ pub fn snapshotPoint(n: u64) u64 {
+     return if (n > 0) (n - 1) / grid * grid else 0;
+@@ -431,13 +440,15 @@
+         r.admitted += 1;
+         const imgs = try p.gpa.dupe(ImageSpan, job.images);
+         errdefer p.gpa.free(imgs);
+-        try p.seqs.append(p.gpa, .{ .key = job.key, .n = job.n, .submitted = job.submitted, .done = cached, .cached = cached, .save_at = p.savePoint(job.n, cached), .long = long, .price = price, .images = imgs });
++        try p.seqs.append(p.gpa, .{ .key = job.key, .n = job.n, .submitted = job.submitted, .done = cached, .cached = cached, .save_at = p.savePoint(job.n, cached, job.images), .long = long, .price = price, .images = imgs });
+         return .{ .admit = .{ .need = pp.need, .hit = hit, .miss = look.miss } };
+     }
+ 
+-    fn savePoint(p: *const Planner, n: u64, cached: u64) ?u64 {
++    fn savePoint(p: *const Planner, n: u64, cached: u64, images: []const ImageSpan) ?u64 {
+         if (!p.s.sessions) return null;
+-        const s = snapshotPoint(n);
++        // Image prompts snapshot the text prefix, matching the non-pieces CED path.
++        const n_save = if (images.len > 0) textEnd(n, images) + 1 else n;
++        const s = snapshotPoint(n_save);
+         return if (s > cached and s >= p.s.session_min) s else null;
+     }
+ 
+@@ -497,7 +508,8 @@
+             if (decoding and p.fair.rounds == 0) continue;
+             if (left > p.s.short and !allow) continue;
+             const target = if (x.save_at) |s| (if (x.done < s) s else x.n - 1) else x.n - 1;
+-            const end = @min(target, spanEnd(x.images, pieceEnd(x.done, target, budget, grid)));
++            // spanEnd may pass a save point that landed inside an image; never cut the span back.
++            const end = @min(x.n - 1, spanEnd(x.images, pieceEnd(x.done, target, budget, grid)));
+             const save = x.save_at != null and end == x.save_at.?;
+             try out.append(p.gpa, .{ .key = x.key, .start = x.done, .end = end, .save = save, .run = !x.damaged });
+             // a piece is at least one grid step and may overrun the budget: saturating to 0 ends the round
+@@ -551,7 +563,7 @@
+             x.done = 0;
+             x.decoding = false;
+             x.long = x.n > p.s.long_prompt;
+-            x.save_at = if (p.s.sessions) snapshotPoint(x.n) else null;
++            x.save_at = p.savePoint(x.n, 0, x.images);
+         };
+         var prefilling = false;
+         for (p.seqs.items) |x| prefilling = prefilling or !x.decoding;
+diff --git a/zig/src/families/deepseek_v41/kv/sched_vision_pieces_test.zig b/zig/src/families/deepseek_v41/kv/sched_vision_pieces_test.zig
+--- a/zig/src/families/deepseek_v41/kv/sched_vision_pieces_test.zig
++++ b/zig/src/families/deepseek_v41/kv/sched_vision_pieces_test.zig
+@@ -54,3 +54,68 @@
+     try t.expectEqual(@as(usize, 1), out.items.len);
+     try t.expectEqual(@as(u64, 512), out.items[0].end);
+ }
++
++test "admit snapshots an image prompt on the text prefix before the first image" {
++    var p = sched.Planner.init(t.allocator, .{ .rows = 512, .short = 512, .sessions = true, .session_min = 64 });
++    defer p.deinit();
++    var round = p.beginAdmit();
++    defer round.deinit(p.gpa);
++    const spans = [_]sched.ImageSpan{.{ .at = 7516, .tokens = 200 }};
++    const v = try p.admit(&round, .{ .key = 1, .n = 7728, .max_new = 8, .submitted = 1, .images = &spans }, null, 0, null);
++    try t.expect(v == .admit);
++    const seq = p.seq(1) orelse return error.TestMissingSeq;
++    try t.expectEqual(@as(?u64, 7504), seq.save_at);
++    try t.expectEqual(@as(u64, 7516), sched.textEnd(7728, seq.images));
++}
++
++test "admit skips a snapshot when the text prefix before the image is under session_min" {
++    var p = sched.Planner.init(t.allocator, .{ .rows = 512, .short = 512, .sessions = true, .session_min = 64 });
++    defer p.deinit();
++    var round = p.beginAdmit();
++    defer round.deinit(p.gpa);
++    const spans = [_]sched.ImageSpan{.{ .at = 28, .tokens = 200 }};
++    const v = try p.admit(&round, .{ .key = 1, .n = 236, .max_new = 8, .submitted = 1, .images = &spans }, null, 0, null);
++    try t.expect(v == .admit);
++    const seq = p.seq(1) orelse return error.TestMissingSeq;
++    try t.expectEqual(@as(?u64, null), seq.save_at);
++}
++
++test "plan does not cut a save point that landed inside an image span" {
++    var p = sched.Planner.init(t.allocator, .{ .rows = 512, .short = 512, .sessions = true });
++    defer p.deinit();
++    const spans = try t.allocator.dupe(sched.ImageSpan, &.{.{ .at = 28, .tokens = 200 }});
++    try p.seqs.append(p.gpa, .{ .key = 1, .n = 236, .submitted = 1, .done = 0, .save_at = 224, .images = spans });
++    var out: std.ArrayList(sched.Piece) = .empty;
++    defer out.deinit(p.gpa);
++    var finals: std.ArrayList(usize) = .empty;
++    defer finals.deinit(p.gpa);
++    try p.plan(null, &out, &finals);
++    try t.expectEqual(@as(usize, 1), out.items.len);
++    try t.expectEqual(@as(u64, 0), out.items[0].start);
++    try t.expectEqual(@as(u64, 228), out.items[0].end);
++    try t.expect(!out.items[0].save);
++}
++
++test "plan snapshots an image prompt at the text-prefix save point" {
++    var p = sched.Planner.init(t.allocator, .{ .rows = 1024, .short = 1024, .sessions = true });
++    defer p.deinit();
++    const spans = try t.allocator.dupe(sched.ImageSpan, &.{.{ .at = 7516, .tokens = 200 }});
++    try p.seqs.append(p.gpa, .{ .key = 1, .n = 7728, .submitted = 1, .done = 0, .save_at = 7504, .images = spans });
++    var out: std.ArrayList(sched.Piece) = .empty;
++    defer out.deinit(p.gpa);
++    var finals: std.ArrayList(usize) = .empty;
++    defer finals.deinit(p.gpa);
++    var saved = false;
++    var rounds: usize = 0;
++    while (rounds < 16) : (rounds += 1) {
++        try p.plan(null, &out, &finals);
++        if (out.items.len == 0) break;
++        try t.expect(out.items[0].end <= 7504);
++        if (out.items[0].save) {
++            try t.expectEqual(@as(u64, 7504), out.items[0].end);
++            saved = true;
++            break;
++        }
++    }
++    try t.expect(saved);
++}
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -412,22 +412,30 @@
+     fn pieces(p: *anyopaque, list: []const iface.Target.Piece) anyerror!void {
+         const t = self_(p);
+         if (list.len > 1 and list.len <= 16 and pf.state(t.f).mode == .replay and t.f.pf_switch != null) {
+-            var segs: [16]pf.MultiSeg = undefined;
+-            for (list, segs[0..list.len]) |q, *seg| {
+-                if (q.start >= q.end or q.end + 1 > q.ids.len) return error.NotAChain;
+-                seg.* = .{ .slot = q.slot, .start = q.start, .ids = q.ids[q.start..q.end] };
+-            }
+-            if (try pf.runnable(t.f, segs[0..list.len])) {
+-                try t.onSlot(list[0].slot); // the slots' pending windows kept (every rank), as each `piece` does
+-                try t.f.prefillMulti(segs[0..list.len]);
+-                t.piece_runs += 1;
+-                if (t.piece_runs == 1 or t.piece_runs % 256 == 0) std.log.scoped(.dsv41).info("piece runs: {d} (this one {d} segments in one run)", .{ t.piece_runs, list.len });
+-                // the session save after the round's prefill, a piece at a time
+-                for (list) |q| if (q.save and q.end >= ced.session_min) if (t.sessions) |ss| {
+-                    try t.onSlot(q.slot);
+-                    _ = try ss.savePrompt();
+-                };
+-                return;
++            var vision = false;
++            for (list) |q| if (q.slot < t.slot_vision.len and t.slot_vision[q.slot] != null) {
++                vision = true;
++                break;
++            };
++            // Multi-run pieces keep placeholder ids and skip SlotVision; image slots take the per-piece path.
++            if (!vision) {
++                var segs: [16]pf.MultiSeg = undefined;
++                for (list, segs[0..list.len]) |q, *seg| {
++                    if (q.start >= q.end or q.end + 1 > q.ids.len) return error.NotAChain;
++                    seg.* = .{ .slot = q.slot, .start = q.start, .ids = q.ids[q.start..q.end] };
++                }
++                if (try pf.runnable(t.f, segs[0..list.len])) {
++                    try t.onSlot(list[0].slot); // the slots' pending windows kept (every rank), as each `piece` does
++                    try t.f.prefillMulti(segs[0..list.len]);
++                    t.piece_runs += 1;
++                    if (t.piece_runs == 1 or t.piece_runs % 256 == 0) std.log.scoped(.dsv41).info("piece runs: {d} (this one {d} segments in one run)", .{ t.piece_runs, list.len });
++                    // the session save after the round's prefill, a piece at a time
++                    for (list) |q| if (q.save and q.end >= ced.session_min) if (t.sessions) |ss| {
++                        try t.onSlot(q.slot);
++                        _ = try ss.savePrompt();
++                    };
++                    return;
++                }
+             }
+         }
+         for (list) |q| try piece(p, q.slot, q.ids, q.start, q.end, q.save);
+@@ -453,9 +461,15 @@
+     fn tail(p: *anyopaque, slot: u32, ids: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!?u32 {
+         _ = draw;
+         const t = self_(p);
++        // CED finishPrompt needs this slot's vision rows, as `finish` does.
++        if (slot < t.slot_vision.len) if (t.slot_vision[slot]) |*sv| {
++            t.f.vision = &sv.vrows;
++        };
++        defer t.f.vision = null;
++        const eff_ids: []const u32 = if (slot < t.slot_vision.len) if (t.slot_vision[slot]) |sv| sv.vid_ids else ids else ids;
+         _ = t.takeFirst(slot); // the first token comes from the round's window, its bits the lane core's
+         try t.onSlot(slot);
+-        if (ids.len == 0 or t.f.slot.pos != ids.len - 1) return error.NotAChain;
++        if (eff_ids.len == 0 or t.f.slot.pos != eff_ids.len - 1) return error.NotAChain;
+         _ = try t.keyedOf(sampling); // refused here as `finish` would, not in the round
+         if (pf.state(t.f).mode == .replay and !t.takeReplayed(slot)) {
+             pf.state(t.f).taps_rows = 0;
+@@ -548,6 +562,7 @@
+     fn replays(p: *anyopaque, list: []const iface.Target.Final) anyerror!void {
+         const t = self_(p);
+         if (list.len < 2 or pf.state(t.f).mode != .replay or t.f.pf_switch == null) return;
++        for (list) |q| if (q.slot < t.slot_vision.len and t.slot_vision[q.slot] != null) return;
+         var segs: [16]pf.MultiSeg = undefined;
+         var n: usize = 0;
+         for (list) |q| {
+diff --git a/zig/src/families/deepseek_v41/vision_pieces_finish_test.zig b/zig/src/families/deepseek_v41/vision_pieces_finish_test.zig
+--- a/zig/src/families/deepseek_v41/vision_pieces_finish_test.zig
++++ b/zig/src/families/deepseek_v41/vision_pieces_finish_test.zig
+@@ -13,6 +13,17 @@
+     try t.expect(bind < replay);
+ }
+ 
++test "cuda tail binds SlotVision before CED finishPrompt" {
++    const src = @embedFile("target.zig");
++    const start = std.mem.indexOf(u8, src, "fn tail(p: *anyopaque, slot: u32, ids: []const u32") orelse return error.TestNoTail;
++    const rest = src[start..];
++    const end = std.mem.indexOf(u8, rest, "\n    /// The releases held") orelse rest.len;
++    const tail = rest[0..end];
++    const bind = std.mem.indexOf(u8, tail, "t.f.vision = &sv.vrows") orelse return error.TailVisionUnbound;
++    const replay = std.mem.indexOf(u8, tail, "try t.f.finishPrompt()") orelse return error.TailNoReplay;
++    try t.expect(bind < replay);
++}
++
+ test "cuda vision pieces GPU: skip without a CUDA device" {
+     const file = std.Io.Dir.openFileAbsolute(t.io, "/dev/nvidia0", .{}) catch return error.SkipZigTest;
+     file.close(t.io);
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -30,6 +30,10 @@
+ /// The knobs onto a forward before its buffer plan, on every rank; R1 is read where the forward is made (`r1`).
+ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     try @import("layer_hash_forward.zig").attach(f, io, env("TF_DSV41_LAYER_HASH"), rank);
++    // CUDA serve never armed these: Engram keep and MoE bias_vl stayed off even with IMAGES=native.
++    f.images = try @import("image_opts.zig").imagesNative();
++    f.image_bias = f.images and try @import("env_validate.zig").imageBiasEnv();
++    if (rank == 0) std.log.scoped(.dsv41).info("vision forward: images {s}, bias_vl {s}", .{ if (f.images) "on" else "off", if (f.image_bias) "on" else "off" });
+     f.opts.kv_norm_store = try kvNormStore(&env);
+     f.opts.router_group_rot = try routerGroupRot(&env);
+     f.opts.x3ld_epi = try x3ldEpi(&env);
+diff --git a/zig/src/families/deepseek_v41/names.zig b/zig/src/families/deepseek_v41/names.zig
+--- a/zig/src/families/deepseek_v41/names.zig
++++ b/zig/src/families/deepseek_v41/names.zig
+@@ -192,7 +192,7 @@
+     }
+ };
+ 
+-pub const Natives = List(NativeSpec, 24);
++pub const Natives = List(NativeSpec, 32);
+ 
+ /// A block's native tensors: norms, mHC mixers, the sink, compressor / indexer pieces, the router, Engram's q.k.
+ pub fn blockNatives(c: *const Config, layer: u32) !Natives {
+@@ -219,6 +219,7 @@
+     const ex = c.expertsOf(layer);
+     try n.push(.m("ffn.gate.weight", .half, ex.count, c.hidden));
+     try n.push(.v("ffn.gate.bias", .bias, ex.count));
++    try n.push(.v("ffn.gate.bias_vl", .bias, ex.count));
+     if (c.isEngram(layer)) {
+         try n.push(.m("engram.q_weight", .param, hc, c.hidden));
+         try n.push(.m("engram.k_weight", .param, hc, c.hidden));
+@@ -256,10 +257,10 @@
+ pub const dspark_confidence = "confidence_head.proj.weight";
+ pub const dspark_main_proj = "main_proj";
+ 
+-/// Names the text engine never reads: vision tower, image markers, image routing bias, bf16 copies of EXL3 groups.
++/// Names the text engine never reads: vision tower, image markers, bf16 copies of EXL3 groups.
+ pub fn ignored(name: []const u8, has: anytype) bool {
+     for ([_][]const u8{ "vision.", "aligner.", "image_" }) |p| if (std.mem.startsWith(u8, name, p)) return true;
+-    if (std.mem.endsWith(u8, name, ".ffn.gate.bias_vl") or std.mem.endsWith(u8, name, ".attn.compressor.ape")) return true;
++    if (std.mem.endsWith(u8, name, ".attn.compressor.ape")) return true;
+     if (std.mem.endsWith(u8, name, ".weight")) {
+         var buf: [256]u8 = undefined;
+         const base = name[0 .. name.len - ".weight".len];
+@@ -307,7 +308,7 @@
+     try testing.expect(ignored("layers.2.attn.indexer.wk.weight", Has{}));
+     try testing.expect(!ignored("layers.2.attn.kv_norm.weight", Has{}));
+     try testing.expect(ignored("vision.blocks.3.mlp.w1.weight", Has{}));
+-    try testing.expect(ignored("layers.9.ffn.gate.bias_vl", Has{}));
++    try testing.expect(!ignored("layers.9.ffn.gate.bias_vl", Has{}));
+     try testing.expect(Store.half.accepts(.f16) and !Store.f32.accepts(.bf16));
+     try testing.expect(Store.bias.accepts(.f16) and Store.bias.accepts(.bf16) and !Store.f32.accepts(.f16));
+ }
+diff --git a/zig/src/families/deepseek_v41/named.zig b/zig/src/families/deepseek_v41/named.zig
+--- a/zig/src/families/deepseek_v41/named.zig
++++ b/zig/src/families/deepseek_v41/named.zig
+@@ -73,6 +73,7 @@
+     .{ "engram.wkv.weight", Rule{ .name = "engram.wkv.plain", .out = .f32_via_bf16 } },
+     .{ "ffn.gate.weight", Rule{ .name = "moe.gate", .out = .bf16 } },
+     .{ "ffn.gate.bias", Rule{ .name = "moe.bias", .out = .f32 } },
++    .{ "ffn.gate.bias_vl", Rule{ .name = "moe.bias_vl", .out = .f32 } },
+     .{ "engram.q_weight", Rule{ .name = "engram.qk", .out = .qk } },
+     .{ "engram.k_weight", Rule{ .name = "engram.qk", .out = .qk } },
+ });
+diff --git a/zig/src/families/deepseek_v41/image_opts.zig b/zig/src/families/deepseek_v41/image_opts.zig
+--- a/zig/src/families/deepseek_v41/image_opts.zig
++++ b/zig/src/families/deepseek_v41/image_opts.zig
+@@ -16,6 +16,11 @@
+     return false;
+ }
+ 
++/// TF_DSV41_IMAGES=native (environment word `native` parses as 1).
++pub fn imagesNative() !bool {
++    return try @import("sys").environment.read(u64, "TF_DSV41_IMAGES", 0) == 1;
++}
++
+ /// The plan's options: the keep buffer when images are on, both MoE calls at full rows with the image bias.
+ pub fn planWith(o: block.Options, images: bool, bias: bool) block.Options {
+     var p = o;
+diff --git a/zig/src/families/deepseek_v41/plan.zig b/zig/src/families/deepseek_v41/plan.zig
+--- a/zig/src/families/deepseek_v41/plan.zig
++++ b/zig/src/families/deepseek_v41/plan.zig
+@@ -398,7 +398,7 @@
+         top = try b.a.alloc(NativePlan, 1);
+         top[0] = try b.native(embed.suffix, embed);
+     }
+-    // coverage: every stored name was planned or is knowingly left (vision, image routing, bf16 copies of groups)
++    // coverage: every stored name was planned or is knowingly left (vision tower, bf16 copies of groups)
+     var left: std.ArrayList([]const u8) = .empty;
+     if (full) for (pack.names.keys()) |k| {
+         if (b.used.contains(k) or names.ignored(k, pack)) continue;
