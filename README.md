@@ -13,8 +13,9 @@ English: this fork adds a CUDA model-load acceleration patch and latency-based H
 - 已安装并运行 [`spark-attic`](https://github.com/bertholomus/spark-attic)，且 `kho=off` 在 `/proc/cmdline`
 - Docker 与 NVIDIA Container Toolkit；当前用户可直接运行 `docker info`
 - 首次拉取约需 `500 GiB` 可用空间：EXL3 权重约 `109 GiB`，Engram 原始分片与打包分片各约 `189 GiB`
-- Hugging Face CLI：`pip install -U huggingface_hub`
-- 可选 ModelScope CLI：`pip install -U modelscope`
+- Hugging Face CLI：`pipx install huggingface_hub`
+- 可选 ModelScope CLI：`pipx install modelscope`
+- Ubuntu 24.04+ 受 PEP 668 保护，不要直接用系统 `pip`；若已装在 `~/.local/bin`，需确保 `export PATH="$HOME/.local/bin:$PATH"` 生效，否则脚本无法识别
 
 主机准备：
 
