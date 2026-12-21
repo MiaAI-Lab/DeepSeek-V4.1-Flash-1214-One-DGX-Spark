@@ -49,6 +49,13 @@ patch 必须放在 `zig/patches-upstream/`；`scripts/prepare-tp1.sh` 只应用�
 
 该命令只探测 Hugging Face / ModelScope 时延，并从更快的源下载一个小文件；不会构建镜像，也不会启动服务。
 
+模型默认下载到 `~/Downloads/llm/DeepSeek-V4.1-Flash-1214-One-DGX-Spark/`，下载前会打印实际路径。首次运行会把该路径写入仓库根目录的 `.env`（已被 gitignore），下次启动自动读取，无需重复指定：
+
+```bash
+MODEL_DOWNLOAD_DIR=/your/path ./start.sh   # 自定义下载目录
+MODEL_DIR=/your/path ./start.sh            # 直接指定完整模型目录（最高优先级）
+```
+
 默认 `MODEL_SOURCE=auto`。可覆盖：
 
 ```bash

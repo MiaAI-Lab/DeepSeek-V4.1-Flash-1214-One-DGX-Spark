@@ -28,6 +28,13 @@ for arg in "$@"; do
 done
 
 # ---------------------------------------------------------------- download source probe
+# Default download directory for this recipe. Override with MODEL_DIR=<path>,
+# MODEL_DOWNLOAD_DIR=<path>, or scripts/local.sh. DERISKED keeps its own path.
+MODEL_DOWNLOAD_DIR="${MODEL_DOWNLOAD_DIR:-$HOME/Downloads/llm/DeepSeek-V4.1-Flash-1214-One-DGX-Spark}"
+if [[ "${DERISKED:-0}" != 1 && "$MODEL_DIR" == "$HOME/models/hf/DeepSeek-V4.1-Flash-1214-One-DGX-Spark" ]]; then
+  MODEL_DIR="$MODEL_DOWNLOAD_DIR"
+  WORKER_MODEL_DIR="$MODEL_DIR"
+fi
 MODEL_SOURCE="${MODEL_SOURCE:-auto}"
 HF_MODEL_REPO="${HF_MODEL_REPO:-$MODEL_REPO}"
 MS_MODEL_REPO="${MODELSCOPE_REPO:-${MS_MODEL_REPO:-$MODEL_REPO}}"
@@ -38,6 +45,19 @@ SOURCE_PROBE_TIMEOUT="${SOURCE_PROBE_TIMEOUT:-10}"
 SELECTED_MODEL_SOURCE=""
 
 url_encode() { python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1"; }
+
+persist_model_dir() {
+  local env_file="${MODEL_ENV_FILE:-.env}" tmp line
+  if [[ -f "$env_file" ]]; then
+    tmp=$(mktemp "${env_file}.XXXXXX")
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?MODEL_DIR= ]] || printf '%s\n' "$line" > "$tmp"
+    done < "$env_file"
+    mv -f "$tmp" "$env_file"
+  fi
+  printf 'MODEL_DIR="%s"\n' "$MODEL_DIR" >> "$env_file"
+  log "Persisted model path to $env_file: $MODEL_DIR"
+}
 
 have_cli() {
   case "$1" in
@@ -53,6 +73,10 @@ cli_install_hint() {
     modelscope) echo "pip install --user -U modelscope" ;;
   esac
 }
+
+# Persist the effective model path so the next start.sh reads it back from .env.
+# DERISKED keeps its own path and is intentionally not persisted.
+[[ "${DERISKED:-0}" == 1 ]] || persist_model_dir
 
 probe_source() {
   local src="$1" url out code secs hf_endpoint
@@ -121,6 +145,7 @@ choose_model_source() {
 
 download_model_from_source() {
   local src="$1" args=() ms_token
+  log "Model download directory: $MODEL_DIR (override with MODEL_DIR=<path> or MODEL_DOWNLOAD_DIR=<path>)"
   mkdir -p "$MODEL_DIR"
   case "$src" in
     hf)
