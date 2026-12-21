@@ -13,9 +13,9 @@ English: this fork adds a CUDA model-load acceleration patch and latency-based H
 - 已安装并运行 [`spark-attic`](https://github.com/bertholomus/spark-attic)，且 `kho=off` 在 `/proc/cmdline`
 - Docker 与 NVIDIA Container Toolkit；当前用户可直接运行 `docker info`
 - 首次拉取约需 `500 GiB` 可用空间：EXL3 权重约 `109 GiB`，Engram 原始分片与打包分片各约 `189 GiB`
-- Hugging Face CLI：`pip install --user --break-system-packages -U huggingface_hub`
-- 可选 ModelScope CLI：`pip install --user --break-system-packages -U modelscope`
-- 安装后需确保 `export PATH="$HOME/.local/bin:$PATH"` 生效，否则脚本无法识别；Ubuntu 24.04+ 有 PEP 668 保护，必须带 `--break-system-packages`
+- Hugging Face CLI：`python3 -m venv ~/.venvs/hf && ~/.venvs/hf/bin/pip install -U huggingface_hub && ln -s ~/.venvs/hf/bin/hf ~/.local/bin/hf`
+- 可选 ModelScope CLI：`python3 -m venv ~/.venvs/ms && ~/.venvs/ms/bin/pip install -U modelscope && ln -s ~/.venvs/ms/bin/modelscope ~/.local/bin/modelscope`
+- 用 venv 是因为 Ubuntu 24.04+ 的 PEP 668 保护不允许系统 `pip install`；安装后确保 `export PATH="$HOME/.local/bin:$PATH"` 生效，否则脚本无法识别
 - 脚本自动检测已安装的下载命令：`MODEL_SOURCE=auto` 只从已安装的源里按探测时延选更快的；显式指定 `hf` / `modelscope` 时同样会校验命令是否存在
 
 主机准备：
