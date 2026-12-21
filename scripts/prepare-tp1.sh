@@ -39,6 +39,21 @@ SELECTED_MODEL_SOURCE=""
 
 url_encode() { python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1"; }
 
+have_cli() {
+  case "$1" in
+    hf) command -v hf >/dev/null 2>&1 ;;
+    modelscope) command -v modelscope >/dev/null 2>&1 ;;
+    *) return 1 ;;
+  esac
+}
+
+cli_install_hint() {
+  case "$1" in
+    hf) echo "pip install --user -U huggingface_hub" ;;
+    modelscope) echo "pip install --user -U modelscope" ;;
+  esac
+}
+
 probe_source() {
   local src="$1" url out code secs hf_endpoint
   case "$src" in
@@ -62,18 +77,33 @@ probe_source() {
 
 choose_model_source() {
   case "$MODEL_SOURCE" in
-    hf|modelscope) SELECTED_MODEL_SOURCE="$MODEL_SOURCE"; return 0 ;;
+    hf|modelscope)
+      have_cli "$MODEL_SOURCE" || die "MODEL_SOURCE=$MODEL_SOURCE but '${MODEL_SOURCE}' CLI is not installed: $(cli_install_hint "$MODEL_SOURCE")"
+      SELECTED_MODEL_SOURCE="$MODEL_SOURCE"; return 0 ;;
     auto) ;;
     *) die "MODEL_SOURCE must be auto, hf, or modelscope (got: $MODEL_SOURCE)" ;;
   esac
 
-  local hf_t="" ms_t="" hf_s="unreachable" ms_s="unreachable" source
-  hf_t=$(probe_source hf || true)
-  [[ -n "$hf_t" ]] && hf_s="${hf_t}s"
-  ms_t=$(probe_source modelscope || true)
-  [[ -n "$ms_t" ]] && ms_s="${ms_t}s"
+  local hf_ok=0 ms_ok=0 hf_t="" ms_t="" hf_s="unavailable" ms_s="unavailable" source
+  have_cli hf && hf_ok=1
+  have_cli modelscope && ms_ok=1
+  [[ $hf_ok -eq 0 && $ms_ok -eq 0 ]] && \
+    die "no download CLI found: install 'hf' ($(cli_install_hint hf)) or 'modelscope' ($(cli_install_hint modelscope)), or set MODEL_DIR in scripts/local.sh"
 
-  if [[ -z "$hf_t" && -z "$ms_t" ]]; then
+  if [[ $hf_ok -eq 1 ]]; then
+    hf_t=$(probe_source hf || true)
+    [[ -n "$hf_t" ]] && hf_s="${hf_t}s"
+  fi
+  if [[ $ms_ok -eq 1 ]]; then
+    ms_t=$(probe_source modelscope || true)
+    [[ -n "$ms_t" ]] && ms_s="${ms_t}s"
+  fi
+
+  if [[ $hf_ok -eq 1 && $ms_ok -eq 0 ]]; then
+    source=hf
+  elif [[ $ms_ok -eq 1 && $hf_ok -eq 0 ]]; then
+    source=modelscope
+  elif [[ -z "$hf_t" && -z "$ms_t" ]]; then
     die "neither Hugging Face nor ModelScope answered the $MODEL_SMOKE_FILE probe; set MODEL_SOURCE explicitly or check network/token"
   elif [[ -z "$ms_t" ]]; then
     source=hf
@@ -86,7 +116,7 @@ choose_model_source() {
   fi
 
   SELECTED_MODEL_SOURCE="$source"
-  log "Download probe ($MODEL_SMOKE_FILE): hf=$hf_s, modelscope=$ms_s; selected=$source"
+  log "Download source ($MODEL_SMOKE_FILE): cli hf=$hf_ok modelscope=$ms_ok, probe hf=$hf_s modelscope=$ms_s; selected=$source"
 }
 
 download_model_from_source() {

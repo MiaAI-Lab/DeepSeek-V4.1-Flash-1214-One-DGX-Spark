@@ -16,6 +16,7 @@ English: this fork adds a CUDA model-load acceleration patch and latency-based H
 - Hugging Face CLI：`pip install --user -U huggingface_hub`
 - 可选 ModelScope CLI：`pip install --user -U modelscope`
 - 安装后需确保 `export PATH="$HOME/.local/bin:$PATH"` 生效，否则脚本无法识别；Ubuntu 24.04+ 若被 PEP 668 拒绝，改用 pipx 或 `--break-system-packages`
+- 脚本自动检测已安装的下载命令：`MODEL_SOURCE=auto` 只从已安装的源里按探测时延选更快的；显式指定 `hf` / `modelscope` 时同样会校验命令是否存在
 
 主机准备：
 
