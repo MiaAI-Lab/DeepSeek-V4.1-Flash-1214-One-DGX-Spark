@@ -36,10 +36,7 @@ echo 1 | sudo tee /proc/sys/vm/compact_memory
 ```bash
 git clone https://github.com/edisonchan/DeepSeek-V4.1-Flash-1214-One-DGX-Spark.git
 cd DeepSeek-V4.1-Flash-1214-One-DGX-Spark
-test -f zig/patches-upstream/0107-dsv41-load-acceleration.patch
 ```
-
-patch 必须放在 `zig/patches-upstream/`；`scripts/prepare-tp1.sh` 只应用这个目录。
 
 ### 3. 可选：自动选源冒烟测试
 
