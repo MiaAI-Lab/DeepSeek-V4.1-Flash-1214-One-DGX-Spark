@@ -9,6 +9,7 @@
 #   5. Runtime assets (engram-token-map.bin, rope.bin, sigs.json, aot/ sm_121 Triton cubins for rank 0) generated
 #   6. Prepared marker written
 # Safe to re-run: every step skips work that is already done. Pass --rebuild to force Docker image rebuild.
+# --install-cli installs hf and modelscope into isolated venvs and links them into ~/.local/bin.
 # --smoke-download only probes both hubs and downloads one small file from the faster source; it does not build or start anything.
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")/.."
@@ -18,10 +19,12 @@ source ./scripts/nodes.sh
 
 REBUILD=0
 SMOKE_DOWNLOAD=0
+INSTALL_CLI=0
 for arg in "$@"; do
   case "$arg" in
     --rebuild) REBUILD=1 ;;
     --smoke-download) SMOKE_DOWNLOAD=1 ;;
+    --install-cli) INSTALL_CLI=1 ;;
     -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
     *) die "unknown argument: $arg" ;;
   esac
@@ -67,12 +70,32 @@ have_cli() {
   esac
 }
 
-cli_install_hint() {
-  case "$1" in
-    hf) echo "python3 -m venv ~/.venvs/hf && ~/.venvs/hf/bin/pip install -U huggingface_hub && ln -s ~/.venvs/hf/bin/hf ~/.local/bin/hf" ;;
-    modelscope) echo "python3 -m venv ~/.venvs/ms && ~/.venvs/ms/bin/pip install -U modelscope && ln -s ~/.venvs/ms/bin/modelscope ~/.local/bin/modelscope" ;;
+install_cli() {
+  local src="$1" venv bin link
+  case "$src" in
+    hf)         venv="$HOME/.venvs/hf"; bin=hf;         link="$HOME/.local/bin/hf" ;;
+    modelscope) venv="$HOME/.venvs/ms"; bin=modelscope; link="$HOME/.local/bin/modelscope" ;;
+    *) return 1 ;;
   esac
+  [[ -x "$venv/bin/$bin" ]] || python3 -m venv "$venv" || die "failed to create venv $venv"
+  [[ -x "$venv/bin/$bin" ]] || "$venv/bin/pip" install -U "$2" || die "failed to install $2 into $venv"
+  mkdir -p "$HOME/.local/bin"
+  if [[ -L "$link" || -e "$link" ]]; then
+    [[ "$(readlink -f "$link" 2>/dev/null)" == "$venv/bin/$bin" ]] || rm -f "$link"
+  fi
+  [[ -e "$link" ]] || ln -s "$venv/bin/$bin" "$link" || die "failed to link $link"
+  log "$src CLI ready: $link -> $venv/bin/$bin"
 }
+
+install_download_clis() {
+  install_cli hf huggingface_hub
+  install_cli modelscope modelscope
+}
+
+if [[ $INSTALL_CLI -eq 1 ]]; then
+  install_download_clis
+  exit 0
+fi
 
 # Persist the effective model path so the next start.sh reads it back from .env.
 # DERISKED keeps its own path and is intentionally not persisted.
@@ -102,7 +125,7 @@ probe_source() {
 choose_model_source() {
   case "$MODEL_SOURCE" in
     hf|modelscope)
-      have_cli "$MODEL_SOURCE" || die "MODEL_SOURCE=$MODEL_SOURCE but '${MODEL_SOURCE}' CLI is not installed: $(cli_install_hint "$MODEL_SOURCE")"
+      have_cli "$MODEL_SOURCE" || die "MODEL_SOURCE=$MODEL_SOURCE but '${MODEL_SOURCE}' CLI is not installed; run ./scripts/prepare-tp1.sh --install-cli"
       SELECTED_MODEL_SOURCE="$MODEL_SOURCE"; return 0 ;;
     auto) ;;
     *) die "MODEL_SOURCE must be auto, hf, or modelscope (got: $MODEL_SOURCE)" ;;
@@ -112,7 +135,7 @@ choose_model_source() {
   have_cli hf && hf_ok=1
   have_cli modelscope && ms_ok=1
   [[ $hf_ok -eq 0 && $ms_ok -eq 0 ]] && \
-    die "no download CLI found: install 'hf' ($(cli_install_hint hf)) or 'modelscope' ($(cli_install_hint modelscope)), or set MODEL_DIR in scripts/local.sh"
+    die "no download CLI found: run ./scripts/prepare-tp1.sh --install-cli, or set MODEL_DIR in scripts/local.sh"
 
   if [[ $hf_ok -eq 1 ]]; then
     hf_t=$(probe_source hf || true)
@@ -149,14 +172,14 @@ download_model_from_source() {
   mkdir -p "$MODEL_DIR"
   case "$src" in
     hf)
-      command -v hf >/dev/null || die "the Hugging Face CLI ('hf') is not installed: python3 -m venv ~/.venvs/hf && ~/.venvs/hf/bin/pip install -U huggingface_hub && ln -s ~/.venvs/hf/bin/hf ~/.local/bin/hf"
+      command -v hf >/dev/null || die "the Hugging Face CLI ('hf') is not installed; run ./scripts/prepare-tp1.sh --install-cli"
       args=(download "$HF_MODEL_REPO" --local-dir "$MODEL_DIR")
       [[ -z "$HF_MODEL_REVISION" ]] || args+=(--revision "$HF_MODEL_REVISION")
       log "Downloading EXL3 checkpoint $HF_MODEL_REPO from Hugging Face into $MODEL_DIR (~109 GiB; resumes)"
       hf "${args[@]}" || die "failed to download $HF_MODEL_REPO from Hugging Face into $MODEL_DIR"
       ;;
     modelscope)
-      command -v modelscope >/dev/null || die "the ModelScope CLI ('modelscope') is not installed: python3 -m venv ~/.venvs/ms && ~/.venvs/ms/bin/pip install -U modelscope && ln -s ~/.venvs/ms/bin/modelscope ~/.local/bin/modelscope"
+      command -v modelscope >/dev/null || die "the ModelScope CLI ('modelscope') is not installed; run ./scripts/prepare-tp1.sh --install-cli"
       ms_token="${MODELSCOPE_TOKEN:-${MS_TOKEN:-}}"
       args=(download --model "$MS_MODEL_REPO" --local_dir "$MODEL_DIR")
       [[ -z "$MS_MODEL_REVISION" ]] || args+=(--revision "$MS_MODEL_REVISION")
@@ -178,13 +201,13 @@ smoke_download() {
 
   case "$src" in
     hf)
-      command -v hf >/dev/null || die "the Hugging Face CLI ('hf') is not installed: python3 -m venv ~/.venvs/hf && ~/.venvs/hf/bin/pip install -U huggingface_hub && ln -s ~/.venvs/hf/bin/hf ~/.local/bin/hf"
+      command -v hf >/dev/null || die "the Hugging Face CLI ('hf') is not installed; run ./scripts/prepare-tp1.sh --install-cli"
       args=(download "$HF_MODEL_REPO" "$MODEL_SMOKE_FILE" --local-dir "$tmp")
       [[ -z "$HF_MODEL_REVISION" ]] || args+=(--revision "$HF_MODEL_REVISION")
       hf "${args[@]}" >/dev/null || die "smoke download failed: hf $HF_MODEL_REPO $MODEL_SMOKE_FILE"
       ;;
     modelscope)
-      command -v modelscope >/dev/null || die "the ModelScope CLI ('modelscope') is not installed: python3 -m venv ~/.venvs/ms && ~/.venvs/ms/bin/pip install -U modelscope && ln -s ~/.venvs/ms/bin/modelscope ~/.local/bin/modelscope"
+      command -v modelscope >/dev/null || die "the ModelScope CLI ('modelscope') is not installed; run ./scripts/prepare-tp1.sh --install-cli"
       ms_token="${MODELSCOPE_TOKEN:-${MS_TOKEN:-}}"
       args=(download --model "$MS_MODEL_REPO" "$MODEL_SMOKE_FILE" --local_dir "$tmp")
       [[ -z "$MS_MODEL_REVISION" ]] || args+=(--revision "$MS_MODEL_REVISION")
@@ -293,23 +316,35 @@ have_r0=0
 
 if [[ $have_r0 -eq 0 ]]; then
   shards=($ENGRAM_SHARDS)
-  use_local_engram=0
-  if [[ -n "${ENGRAM_SOURCE_DIR:-}" && -d "$ENGRAM_SOURCE_DIR" ]]; then
-    use_local_engram=1
+
+  engram_dir_complete() {
+    local d="$1" f actual
+    [[ -d "$d" ]] || return 1
     for f in model.safetensors.index.json config.json "${shards[@]}"; do
-      if [[ ! -s "$ENGRAM_SOURCE_DIR/$f" ]]; then
-        use_local_engram=0
-        break
-      fi
+      [[ -s "$d/$f" ]] || return 1
       if [[ -n "${ENGRAM_SHARD_SIZE[$f]:-}" ]]; then
-        actual=$(stat -L -c %s "$ENGRAM_SOURCE_DIR/$f")
-        if [[ "$actual" != "${ENGRAM_SHARD_SIZE[$f]}" ]]; then
-          warn "$ENGRAM_SOURCE_DIR/$f is $actual bytes, expected ${ENGRAM_SHARD_SIZE[$f]}; ignoring local ENGRAM_SOURCE_DIR"
-          use_local_engram=0
-          break
-        fi
+        actual=$(stat -L -c %s "$d/$f")
+        [[ "$actual" == "${ENGRAM_SHARD_SIZE[$f]}" ]] || return 1
       fi
     done
+    return 0
+  }
+
+  # Prefer an already-complete local source over re-downloading ~203 GB from HF.
+  if ! engram_dir_complete "${ENGRAM_SOURCE_DIR:-}"; then
+    for cand in "$MODEL_DIR/engram-src" "$MODEL_DIR" \
+                "$(dirname "$MODEL_DIR")/DeepSeek-V4.1-Flash-1214"; do
+      if engram_dir_complete "$cand"; then
+        log "Found local Engram source: $cand"
+        ENGRAM_SOURCE_DIR="$cand"
+        break
+      fi
+    done
+  fi
+
+  use_local_engram=0
+  if engram_dir_complete "${ENGRAM_SOURCE_DIR:-}"; then
+    use_local_engram=1
   fi
 
   mkdir -p "$HEAD_ENGRAM_DIR"
@@ -319,7 +354,7 @@ if [[ $have_r0 -eq 0 ]]; then
       -v "$ENGRAM_SOURCE_DIR:/engram-src:ro" -v "$HEAD_ENGRAM_DIR:/out" \
       "$IMAGE" tf-dsv41-engram-pack pack /engram-src /out --rank 0 --world 1
   else
-    command -v hf >/dev/null || die "the Hugging Face CLI ('hf') is not installed: python3 -m venv ~/.venvs/hf && ~/.venvs/hf/bin/pip install -U huggingface_hub && ln -s ~/.venvs/hf/bin/hf ~/.local/bin/hf"
+    command -v hf >/dev/null || die "the Hugging Face CLI ('hf') is not installed; run ./scripts/prepare-tp1.sh --install-cli"
     inc=(--include model.safetensors.index.json --include config.json)
     for f in "${shards[@]}"; do inc+=(--include "$f"); done
     log "Downloading Engram shards (${ENGRAM_SHARDS// /, }) from $ENGRAM_ID @ ${ENGRAM_REVISION:0:8} (~203 GB; resumes)"
