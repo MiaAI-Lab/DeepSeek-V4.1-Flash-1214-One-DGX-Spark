@@ -69,8 +69,8 @@ have_cli() {
 
 cli_install_hint() {
   case "$1" in
-    hf) echo "pip install --user -U huggingface_hub" ;;
-    modelscope) echo "pip install --user -U modelscope" ;;
+    hf) echo "pip install --user --break-system-packages -U huggingface_hub" ;;
+    modelscope) echo "pip install --user --break-system-packages -U modelscope" ;;
   esac
 }
 
@@ -149,14 +149,14 @@ download_model_from_source() {
   mkdir -p "$MODEL_DIR"
   case "$src" in
     hf)
-      command -v hf >/dev/null || die "the Hugging Face CLI ('hf') is not installed: pip install --user -U huggingface_hub"
+      command -v hf >/dev/null || die "the Hugging Face CLI ('hf') is not installed: pip install --user --break-system-packages -U huggingface_hub"
       args=(download "$HF_MODEL_REPO" --local-dir "$MODEL_DIR")
       [[ -z "$HF_MODEL_REVISION" ]] || args+=(--revision "$HF_MODEL_REVISION")
       log "Downloading EXL3 checkpoint $HF_MODEL_REPO from Hugging Face into $MODEL_DIR (~109 GiB; resumes)"
       hf "${args[@]}" || die "failed to download $HF_MODEL_REPO from Hugging Face into $MODEL_DIR"
       ;;
     modelscope)
-      command -v modelscope >/dev/null || die "the ModelScope CLI ('modelscope') is not installed: pip install --user -U modelscope"
+      command -v modelscope >/dev/null || die "the ModelScope CLI ('modelscope') is not installed: pip install --user --break-system-packages -U modelscope"
       ms_token="${MODELSCOPE_TOKEN:-${MS_TOKEN:-}}"
       args=(download --model "$MS_MODEL_REPO" --local_dir "$MODEL_DIR")
       [[ -z "$MS_MODEL_REVISION" ]] || args+=(--revision "$MS_MODEL_REVISION")
@@ -178,13 +178,13 @@ smoke_download() {
 
   case "$src" in
     hf)
-      command -v hf >/dev/null || die "the Hugging Face CLI ('hf') is not installed: pip install --user -U huggingface_hub"
+      command -v hf >/dev/null || die "the Hugging Face CLI ('hf') is not installed: pip install --user --break-system-packages -U huggingface_hub"
       args=(download "$HF_MODEL_REPO" "$MODEL_SMOKE_FILE" --local-dir "$tmp")
       [[ -z "$HF_MODEL_REVISION" ]] || args+=(--revision "$HF_MODEL_REVISION")
       hf "${args[@]}" >/dev/null || die "smoke download failed: hf $HF_MODEL_REPO $MODEL_SMOKE_FILE"
       ;;
     modelscope)
-      command -v modelscope >/dev/null || die "the ModelScope CLI ('modelscope') is not installed: pip install --user -U modelscope"
+      command -v modelscope >/dev/null || die "the ModelScope CLI ('modelscope') is not installed: pip install --user --break-system-packages -U modelscope"
       ms_token="${MODELSCOPE_TOKEN:-${MS_TOKEN:-}}"
       args=(download --model "$MS_MODEL_REPO" "$MODEL_SMOKE_FILE" --local_dir "$tmp")
       [[ -z "$MS_MODEL_REVISION" ]] || args+=(--revision "$MS_MODEL_REVISION")
@@ -319,7 +319,7 @@ if [[ $have_r0 -eq 0 ]]; then
       -v "$ENGRAM_SOURCE_DIR:/engram-src:ro" -v "$HEAD_ENGRAM_DIR:/out" \
       "$IMAGE" tf-dsv41-engram-pack pack /engram-src /out --rank 0 --world 1
   else
-    command -v hf >/dev/null || die "the Hugging Face CLI ('hf') is not installed: pip install --user -U huggingface_hub"
+    command -v hf >/dev/null || die "the Hugging Face CLI ('hf') is not installed: pip install --user --break-system-packages -U huggingface_hub"
     inc=(--include model.safetensors.index.json --include config.json)
     for f in "${shards[@]}"; do inc+=(--include "$f"); done
     log "Downloading Engram shards (${ENGRAM_SHARDS// /, }) from $ENGRAM_ID @ ${ENGRAM_REVISION:0:8} (~203 GB; resumes)"
