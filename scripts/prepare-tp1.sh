@@ -2,12 +2,14 @@
 # Prepare a single DGX Spark (TP=1) to serve DeepSeek-V4.1-Flash-1214 (EXL3 mul1) with upstream TensorFold:
 #   1. Preflight: local docker and GPU
 #   2. Engine image (zig/Dockerfile) built locally
-#   3. Local EXL3 (mul1) weights at MODEL_DIR verified (auto-downloaded from MODEL_REPO if missing/incomplete; set AUTO_DOWNLOAD=0 to disable)
+#   3. Local EXL3 (mul1) weights at MODEL_DIR verified (auto-downloaded from the faster of Hugging Face / ModelScope when missing/incomplete;
+#      MODEL_SOURCE=auto|hf|modelscope, set AUTO_DOWNLOAD=0 to disable, or --smoke-download to test only one small file)
 #   4. External Engram shards (47 & 48 of deepseek-ai/DeepSeek-V4.1-Flash-1214) packed for world=1
 #      (engram-l{1,14}-r0of1.bin in HEAD_ENGRAM_DIR), reusing local ENGRAM_SOURCE_DIR when present
 #   5. Runtime assets (engram-token-map.bin, rope.bin, sigs.json, aot/ sm_121 Triton cubins for rank 0) generated
 #   6. Prepared marker written
 # Safe to re-run: every step skips work that is already done. Pass --rebuild to force Docker image rebuild.
+# --smoke-download only probes both hubs and downloads one small file from the faster source; it does not build or start anything.
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")/.."
 export TP=1
@@ -15,13 +17,137 @@ source ./scripts/config.sh
 source ./scripts/nodes.sh
 
 REBUILD=0
+SMOKE_DOWNLOAD=0
 for arg in "$@"; do
   case "$arg" in
     --rebuild) REBUILD=1 ;;
+    --smoke-download) SMOKE_DOWNLOAD=1 ;;
     -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
     *) die "unknown argument: $arg" ;;
   esac
 done
+
+# ---------------------------------------------------------------- download source probe
+MODEL_SOURCE="${MODEL_SOURCE:-auto}"
+HF_MODEL_REPO="${HF_MODEL_REPO:-$MODEL_REPO}"
+MS_MODEL_REPO="${MODELSCOPE_REPO:-${MS_MODEL_REPO:-$MODEL_REPO}}"
+HF_MODEL_REVISION="${HF_MODEL_REVISION:-${MODEL_REVISION:-}}"
+MS_MODEL_REVISION="${MODELSCOPE_REVISION:-${MS_MODEL_REVISION:-${MODEL_REVISION:-}}}"
+MODEL_SMOKE_FILE="${MODEL_SMOKE_FILE:-config.json}"
+SOURCE_PROBE_TIMEOUT="${SOURCE_PROBE_TIMEOUT:-10}"
+SELECTED_MODEL_SOURCE=""
+
+url_encode() { python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1"; }
+
+probe_source() {
+  local src="$1" url out code secs hf_endpoint
+  case "$src" in
+    hf)
+      hf_endpoint="${HF_ENDPOINT:-https://huggingface.co}"; hf_endpoint="${hf_endpoint%/}"
+      url="${hf_endpoint}/${HF_MODEL_REPO}/resolve/${HF_MODEL_REVISION:-main}/$(url_encode "$MODEL_SMOKE_FILE")"
+      ;;
+    modelscope)
+      url="https://www.modelscope.cn/api/v1/models/${MS_MODEL_REPO}/repo?Revision=$(url_encode "${MS_MODEL_REVISION:-master}")&FilePath=$(url_encode "$MODEL_SMOKE_FILE")"
+      ;;
+    *) return 1 ;;
+  esac
+  command -v curl >/dev/null || return 1
+  out=$(curl -L -sS --fail --max-time "$SOURCE_PROBE_TIMEOUT" \
+    -A "dsv41-tensorfold-download-probe/1.0" \
+    -o /dev/null -w '%{http_code} %{time_total}' "$url" 2>/dev/null) || return 1
+  read -r code secs <<<"$out"
+  [[ "$code" =~ ^2 ]] || return 1
+  awk -v t="$secs" 'BEGIN { print t }'
+}
+
+choose_model_source() {
+  case "$MODEL_SOURCE" in
+    hf|modelscope) SELECTED_MODEL_SOURCE="$MODEL_SOURCE"; return 0 ;;
+    auto) ;;
+    *) die "MODEL_SOURCE must be auto, hf, or modelscope (got: $MODEL_SOURCE)" ;;
+  esac
+
+  local hf_t="" ms_t="" hf_s="unreachable" ms_s="unreachable" source
+  hf_t=$(probe_source hf || true)
+  [[ -n "$hf_t" ]] && hf_s="${hf_t}s"
+  ms_t=$(probe_source modelscope || true)
+  [[ -n "$ms_t" ]] && ms_s="${ms_t}s"
+
+  if [[ -z "$hf_t" && -z "$ms_t" ]]; then
+    die "neither Hugging Face nor ModelScope answered the $MODEL_SMOKE_FILE probe; set MODEL_SOURCE explicitly or check network/token"
+  elif [[ -z "$ms_t" ]]; then
+    source=hf
+  elif [[ -z "$hf_t" ]]; then
+    source=modelscope
+  elif awk -v a="$hf_t" -v b="$ms_t" 'BEGIN { exit !(a <= b) }'; then
+    source=hf
+  else
+    source=modelscope
+  fi
+
+  SELECTED_MODEL_SOURCE="$source"
+  log "Download probe ($MODEL_SMOKE_FILE): hf=$hf_s, modelscope=$ms_s; selected=$source"
+}
+
+download_model_from_source() {
+  local src="$1" args=() ms_token
+  mkdir -p "$MODEL_DIR"
+  case "$src" in
+    hf)
+      command -v hf >/dev/null || die "the Hugging Face CLI ('hf') is not installed: pip install -U huggingface_hub"
+      args=(download "$HF_MODEL_REPO" --local-dir "$MODEL_DIR")
+      [[ -z "$HF_MODEL_REVISION" ]] || args+=(--revision "$HF_MODEL_REVISION")
+      log "Downloading EXL3 checkpoint $HF_MODEL_REPO from Hugging Face into $MODEL_DIR (~109 GiB; resumes)"
+      hf "${args[@]}" || die "failed to download $HF_MODEL_REPO from Hugging Face into $MODEL_DIR"
+      ;;
+    modelscope)
+      command -v modelscope >/dev/null || die "the ModelScope CLI ('modelscope') is not installed: pip install -U modelscope"
+      ms_token="${MODELSCOPE_TOKEN:-${MS_TOKEN:-}}"
+      args=(download --model "$MS_MODEL_REPO" --local_dir "$MODEL_DIR")
+      [[ -z "$MS_MODEL_REVISION" ]] || args+=(--revision "$MS_MODEL_REVISION")
+      [[ -z "$ms_token" ]] || args+=(--token "$ms_token")
+      log "Downloading EXL3 checkpoint $MS_MODEL_REPO from ModelScope into $MODEL_DIR (~109 GiB; resumes)"
+      modelscope "${args[@]}" || die "failed to download $MS_MODEL_REPO from ModelScope into $MODEL_DIR"
+      ;;
+    *) die "unknown download source: $src" ;;
+  esac
+}
+
+smoke_download() {
+  local src tmp args=() ms_token file
+  mkdir -p "$STATE_DIR"
+  choose_model_source
+  src="$SELECTED_MODEL_SOURCE"
+  tmp=$(mktemp -d "$STATE_DIR/download-smoke.XXXXXX")
+  trap 'rm -rf -- "$tmp"' EXIT
+
+  case "$src" in
+    hf)
+      command -v hf >/dev/null || die "the Hugging Face CLI ('hf') is not installed: pip install -U huggingface_hub"
+      args=(download "$HF_MODEL_REPO" "$MODEL_SMOKE_FILE" --local-dir "$tmp")
+      [[ -z "$HF_MODEL_REVISION" ]] || args+=(--revision "$HF_MODEL_REVISION")
+      hf "${args[@]}" >/dev/null || die "smoke download failed: hf $HF_MODEL_REPO $MODEL_SMOKE_FILE"
+      ;;
+    modelscope)
+      command -v modelscope >/dev/null || die "the ModelScope CLI ('modelscope') is not installed: pip install -U modelscope"
+      ms_token="${MODELSCOPE_TOKEN:-${MS_TOKEN:-}}"
+      args=(download --model "$MS_MODEL_REPO" "$MODEL_SMOKE_FILE" --local_dir "$tmp")
+      [[ -z "$MS_MODEL_REVISION" ]] || args+=(--revision "$MS_MODEL_REVISION")
+      [[ -z "$ms_token" ]] || args+=(--token "$ms_token")
+      modelscope "${args[@]}" >/dev/null || die "smoke download failed: modelscope $MS_MODEL_REPO $MODEL_SMOKE_FILE"
+      ;;
+  esac
+
+  file="$tmp/$MODEL_SMOKE_FILE"
+  [[ -s "$file" ]] || die "smoke download via $src produced no $file"
+  log "Smoke download OK via $src: $MODEL_SMOKE_FILE ($(stat -L -c %s "$file") bytes)"
+  rm -rf -- "$tmp"; trap - EXIT
+}
+
+if [[ $SMOKE_DOWNLOAD -eq 1 ]]; then
+  smoke_download
+  exit 0
+fi
 
 # ---------------------------------------------------------------- 1. preflight
 mkdir -p "$STATE_DIR" "$CACHE_ROOT" "$HF_CACHE/hub" "$PREPARED_DIR" "$SESSIONS_DIR" "$RUNTIME_CACHE_DIR"
@@ -79,16 +205,15 @@ sys.exit(0 if not missing else 1)
 
 if ! model_complete; then
   if [[ "${AUTO_DOWNLOAD:-1}" == 1 ]]; then
-    command -v hf >/dev/null || die "the Hugging Face CLI ('hf') is not installed: pip install -U huggingface_hub
-  (Needed to download $MODEL_REPO into $MODEL_DIR; or download manually / set MODEL_DIR in scripts/local.sh.)"
-    mkdir -p "$MODEL_DIR"
-    log "Downloading EXL3 checkpoint $MODEL_REPO into $MODEL_DIR (~109 GiB; resumes)"
-    hf download "$MODEL_REPO" --local-dir "$MODEL_DIR" \
-      || die "failed to download $MODEL_REPO into $MODEL_DIR"
+    command -v curl >/dev/null || die "curl is required for the Hugging Face / ModelScope latency probe"
+    choose_model_source
+    download_model_from_source "$SELECTED_MODEL_SOURCE"
   else
     die "MODEL_DIR is missing or incomplete: $MODEL_DIR
   Download the EXL3 checkpoint first:
     hf download $MODEL_REPO --local-dir $MODEL_DIR
+  or:
+    modelscope download --model $MS_MODEL_REPO --local_dir $MODEL_DIR
   Or leave AUTO_DOWNLOAD=1 (default) / point MODEL_DIR in scripts/local.sh to your existing checkpoint."
   fi
 fi
