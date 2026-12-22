@@ -17,7 +17,10 @@ Changes:
   of copying it into staging first; misses still fall back to the pageable arena and staging path.
 - dense forms (s.<w>.lanes, s.<w>.T) are transposed/relaid on the device from their trellis with a
   new trellis_to_strips_kernel (dense3.cu) plus to_lanes, instead of a host CPU build.
-- pack reads of <= 8 KiB payloads use the buffered handle instead of opening O_DIRECT.
+- plan admission reads each prefix's 4-byte codebook marker through the pack's already-open buffered
+  handle (page cache) instead of opening a fresh O_DIRECT reader per routed-expert prefix (~22k on
+  this recipe, ~10 s of 8 KiB direct reads -> ~0.1 s); pack.zig is left untouched so the prepared
+  cache key still names the upstream images.
 
 Measured cleared-cache model load (recipe defaults, single DGX Spark FE):
   baseline (patches-upstream 0001-0102): loaded in 242.8 s
@@ -31,12 +34,11 @@ real trellis shapes.
  zig/src/cuda/abi.zig                           |   1 +
  zig/src/cuda/exl3_block_dense.zig              |  16 ++
  zig/src/cuda/memory.zig                        |   6 +
- zig/src/families/deepseek_v41/cuda_model.zig   | 202 ++++++++++++++++--
- zig/src/families/deepseek_v41/cuda_weights.zig |  21 +-
- zig/src/families/deepseek_v41/forms_gpu.zig    |  70 +++++++
- zig/src/families/deepseek_v41/pack.zig         |   3 +-
+ zig/src/families/deepseek_v41/cuda_model.zig   | 209 +++++++++++++++++--
+ zig/src/families/deepseek_v41/cuda_weights.zig |  42 +-
+ zig/src/families/deepseek_v41/forms_gpu.zig    |  77 ++++++++
  zig/src/families/deepseek_v41/prepared.zig     | 278 ++++++++++++++++++++++++-
- 9 files changed, 577 insertions(+), 32 deletions(-)
+ 8 files changed, 608 insertions(+), 33 deletions(-)
 
 diff --git a/zig/kernels/cuda/exl3_block/dense3.cu b/zig/kernels/cuda/exl3_block/dense3.cu
 index 9ace31d2..c43e0b9c 100644
@@ -221,7 +223,7 @@ index d4d87373..3393194e 100644
      /// `open` from the session up: the pack, weights, forward, buffers, assets and serving parts of this rank.
      fn boot(m: *Model, gpa: std.mem.Allocator, io: std.Io, pack_dir: []const u8, assets: []const u8, o: Options) !void {
          const a = m.arena.allocator();
-@@ -264,32 +336,112 @@ pub const Model = struct {
+@@ -264,32 +336,119 @@ pub const Model = struct {
          var t_upload: i96 = 0;
          const t_load = std.Io.Clock.awake.now(io).toNanoseconds();
          const readers = try @import("core").checkpoint_read_ahead.optInReaders();
@@ -285,6 +287,9 @@ index d4d87373..3393194e 100644
 +            for (&slots) |*s| try s.pin.reset();
 +            const loader: Loader = .{ .cache = c, .pack = &m.pack, .cfg = &m.cfg, .io = io, .rank = m.tcfg.rank, .world = world, .gpa = gpa };
 +            const n_layers = m.pl.layers.len;
++            const direct_upload = if (std.c.getenv("TF_DSV41_DIRECT_UPLOAD")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
++            const load_probe = if (std.c.getenv("TF_DSV41_LOAD_PROBE")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else false;
++            if (load_probe) std.log.info("load-probe: direct_upload={}", .{direct_upload});
 +            var cur: ?Filled = null;
 +            if (n_layers > 0) cur = try loader.fill(&slots[0], &m.pl.layers[0], 0);
 +            var inflight: ?std.Io.Future(anyerror!Filled) = null;
@@ -314,18 +319,22 @@ index d4d87373..3393194e 100644
 +                        inflight = f;
 +                    } else |_| {}
 +                }
-+                if (slot.pinned) try m.weights.uploadPinned(&m.driver, &slot.img) else try m.weights.upload(&m.driver, &slot.img);
++                if (slot.pinned and direct_upload) try m.weights.uploadPinned(&m.driver, &slot.img) else try m.weights.upload(&m.driver, &slot.img);
 +                const t2 = std.Io.Clock.awake.now(io).toNanoseconds();
 +                t_build += if (got.hit) got.ns else t1 - t0;
 +                t_upload += t2 - t1;
++                var wait_ns: i96 = 0;
 +                if (i + 1 < n_layers) {
 +                    if (inflight) |*f| {
++                        const tw = std.Io.Clock.awake.now(io).toNanoseconds();
 +                        cur = try f.await(io);
++                        wait_ns = std.Io.Clock.awake.now(io).toNanoseconds() - tw;
 +                        inflight = null;
 +                    } else {
 +                        cur = try loader.fill(&slots[(i + 1) & 1], &m.pl.layers[i + 1], i + 1);
 +                    }
 +                }
++                if (load_probe) std.log.info("load-probe: {s} get {d:.0} ms (wait {d:.0} ms), upload {d:.0} ms {s}, t {d:.0} ms", .{ tag, @as(f64, @floatFromInt(if (got.hit) got.ns else t1 - t0)) / 1e6, @as(f64, @floatFromInt(wait_ns)) / 1e6, @as(f64, @floatFromInt(t2 - t1)) / 1e6, if (slot.pinned and direct_upload) "direct" else "staged", @as(f64, @floatFromInt(t2 - t_load)) / 1e6 });
 +            }
 +        } else {
 +            for (m.pl.layers) |*l| {
@@ -356,7 +365,7 @@ index d4d87373..3393194e 100644
          }
          {
              var b: named.Builder = .{ .gpa = gpa, .io = io, .pack = &m.pack };
-@@ -417,13 +569,19 @@ pub const Model = struct {
+@@ -417,13 +576,19 @@ pub const Model = struct {
          try m.runner.bind(&bp);
          tr.step("buffer plan", cuda.usage(false));
          const src: forms.Source = .{ .d = &m.driver, .weights = &m.weights, .plan = &m.pl };
@@ -434,12 +443,48 @@ index 6dc8e7a0..10dd0cfd 100644
              } else {
                  var from: usize = 0;
                  while (from < n.bytes.len) {
+@@ -163,7 +178,7 @@ pub const Weights = struct {
+         for (layer.experts) |projection| switch (projection.form) {
+             .exl3 => |x| for (x.prefixes, x.parts) |prefix, part| {
+-                try admitWidth(try pack.codebook(io, prefix), part.group.k2());
++                try admitWidth(try codebookFast(pack, io, prefix), part.group.k2());
+                 try admitExpertWidths(part.group.k2(), part.group.k2());
+             },
+             .mxfp4 => {},
+         };
+@@ -142,8 +157,25 @@ pub const Weights = struct {
+     @import("core").checkpoint.cache.files(io, pack.dir, pack.files.items);
+ }
++/// `Pack.codebook`'s marker read through the pack's already-open buffered handle (page cache) instead of
++/// a fresh O_DIRECT reader per prefix: plan admission checks every routed-expert prefix (~22k here).
++fn codebookFast(p: *const @import("pack.zig").Pack, io: std.Io, prefix: []const u8) !@import("core").exl3_layout.Codebook {
++    var buf: [256]u8 = undefined;
++    const marker_name = try p.marker(prefix, &buf);
++    if (p.get(try std.fmt.bufPrint(&buf, "{s}.trellis", .{prefix}))) |t| {
++        const g = try @import("core").exl3_layout.Group.fromShape(t.dims());
++        if (g.k2() % 2 != 0 and (marker_name == null or !std.mem.endsWith(u8, marker_name.?, ".mul1"))) return error.BadMarker;
++    }
++    const name = marker_name orelse return .inst3;
++    const info = p.get(name).?;
++    if (info.nbytes < 4) return error.BadMarker;
++    if (info.file >= p.handles.items.len) return error.HeaderOnlyPack;
++    var v: [4]u8 = undefined;
++    if (try p.handles.items[info.file].readPositionalAll(io, &v, info.start) != 4) return error.BadMarker;
++    return @import("core").exl3_layout.fromMarker(std.mem.readInt(u32, &v, .little));
++}
+ fn admitGroup(pack: *const @import("pack.zig").Pack, io: std.Io, group: @import("plan.zig").GroupPlan) !void {
+     if (group.form != .exl3) return; // release forms: dtypes, shapes and 32-blocks checked when planned (plan_release.zig)
+-    try admitWidth(try pack.codebook(io, group.prefix), group.form.exl3.part.group.k2());
++    try admitWidth(try codebookFast(pack, io, group.prefix), group.form.exl3.part.group.k2());
+     if (std.mem.indexOfScalar(u32, &cuda.qlinear.block.dense.linear_k2s, group.form.exl3.part.group.k2()) == null)
+         return error.UnsupportedCudaWidth;
+ }
 diff --git a/zig/src/families/deepseek_v41/forms_gpu.zig b/zig/src/families/deepseek_v41/forms_gpu.zig
 new file mode 100644
 index 00000000..da20e4d9
 --- /dev/null
 +++ b/zig/src/families/deepseek_v41/forms_gpu.zig
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,77 @@
 +//! Dense forms (s.<w>.lanes / s.<w>.T) built on the device from their trellis: dense3's
 +//! trellis_to_strips_kernel writes the 8-column strip layout (into a scratch image for .lanes, straight
 +//! into the form for .T), then dense3's to_lanes kernel for .lanes. Byte-identical to
@@ -492,7 +537,10 @@ index 00000000..da20e4d9
 +        const blocks = nt / 8;
 +        const bytes = try std.math.mul(usize, blocks, strip);
 +        if (t.len != bytes or bytes % 16 != 0) return false;
-+        if (lanes) {
++        // TF_DSV41_FORMS_INPLACE binds a form over its own trellis (dst == t.ptr): the strips write must go
++        // through the scratch image, never read and write the same trellis in place.
++        const aliases = if (dst >= t.ptr) dst - t.ptr < t.len else t.ptr - dst < bytes;
++        if (lanes or aliases) {
 +            if (b.scratch == null or b.scratch.?.len < bytes) {
 +                if (b.scratch) |*s| {
 +                    try b.dense.s.synchronize();
@@ -503,27 +551,17 @@ index 00000000..da20e4d9
 +            }
 +            const sc = b.scratch.?.ptr;
 +            try b.dense.trellisToStrips(t.ptr, sc, bytes, kt, nt, @intCast(k2));
-+            try b.dense.relayout(sc, dst, bytes / 4, @intCast(k2), kt * 16, true);
++            if (lanes) {
++                try b.dense.relayout(sc, dst, bytes / 4, @intCast(k2), kt * 16, true);
++            } else {
++                try b.driver.check(b.driver.api.cuMemcpyDtoDAsync_v2(dst, sc, bytes, b.dense.s.handle), "cuMemcpyDtoDAsync");
++            }
 +        } else {
 +            try b.dense.trellisToStrips(t.ptr, dst, bytes, kt, nt, @intCast(k2));
 +        }
 +        return true;
 +    }
 +};
-diff --git a/zig/src/families/deepseek_v41/pack.zig b/zig/src/families/deepseek_v41/pack.zig
-index 9ea71172..52a640bc 100644
---- a/zig/src/families/deepseek_v41/pack.zig
-+++ b/zig/src/families/deepseek_v41/pack.zig
-@@ -312,7 +312,8 @@ pub const Pack = struct {
-             for (0..@intCast(span.count)) |i| @memcpy(out[i * len ..][0..len], src[@intCast(span.at(i))..][0..len]);
-             return;
-         }
--        var file = if (info.file < p.handles.items.len and !core.direct_io.enabled())
-+        const small = bytes <= 8192;
-+        var file = if (info.file < p.handles.items.len and (!core.direct_io.enabled() or small))
-             reads.Reader.fromHandle(std.heap.page_allocator, io, p.handles.items[info.file])
-         else blk: {
-             if (p.dir.len == 0) return error.HeaderOnlyPack;
 diff --git a/zig/src/families/deepseek_v41/prepared.zig b/zig/src/families/deepseek_v41/prepared.zig
 index 814a71bd..05f659f4 100644
 --- a/zig/src/families/deepseek_v41/prepared.zig
