@@ -8,7 +8,7 @@
 #      (engram-l{1,14}-r0of1.bin in HEAD_ENGRAM_DIR), reusing local ENGRAM_SOURCE_DIR when present
 #   5. Runtime assets (engram-token-map.bin, sigs.json, aot/ sm_121 Triton cubins for rank 0) generated;
 #      RoPE tables are generated in memory by the engine (no rope.bin), and 5b bakes aot/ + calibration
-#      into a same-tag image for the direct no-cache-write route (start-nocache.sh)
+#      into a same-tag image for the direct no-cache-write route (start.sh)
 #   6. Prepared marker written
 # Safe to re-run: every step skips work that is already done. Pass --rebuild to force Docker image rebuild.
 # --install-cli installs hf and modelscope into isolated venvs and links them into ~/.local/bin.
@@ -389,7 +389,7 @@ fi
 TP=1 ./scripts/generate_assets.sh
 
 # ---------------------------------------------------------------- 5b. direct-route assets baked into the image
-# start-nocache.sh runs this image with no cache directory and no asset build: /opt/dsv41-assets must hold
+# ./start.sh (default direct route) runs this image with no cache directory and no asset build: /opt/dsv41-assets must hold
 # the Triton AOT cubins and draft calibration (the Engram token map is generated in memory). The bake is a
 # same-tag derivation carrying the tf.hash label so the idempotence check above stays true.
 log "Baking direct-route assets into $IMAGE (/opt/dsv41-assets: AOT cubins, calibration; token map is generated in memory)"

@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Serve DeepSeek-V4.1-Flash-1214 (EXL3 mul1) on a single DGX Spark (TP=1, this machine only) with upstream TensorFold:
 #   - Rank 0 (this Spark): tensorfold-dsv41 serve /model ... (OpenAI/Anthropic API on PORT)
+# Default route: no cache, no asset build, no large-file writes. RoPE tables and the Engram token map are
+# generated in memory by the engine; the Triton AOT cubins and draft calibration are baked into the image
+# under /opt/dsv41-assets; Engram rows are read in place (O_DIRECT) from ENGRAM_SOURCE_DIR's FP8 safetensors.
 # Usage: ./start.sh [restart] [extra tensorfold-dsv41 serve args]
 #   DRY_RUN=1 ./start.sh       # print docker command without starting anything
 #   FOREGROUND=1 ./start.sh    # stay attached to rank 0 logs (for systemd)
-#   PREPARE=0 ./start.sh       # skip automatic scripts/prepare-tp1.sh check
+#   DSV41_CACHED=1 ./start.sh  # optional prepared-cache route (runs scripts/prepare-tp1.sh; off by default)
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 export TP=1
@@ -81,40 +84,87 @@ await_local_memory() {
   done
 }
 
+running_matches() {
+  local want_args have_args have_env kv
+  local -a env_all
+  local -A kvmap=()
+  want_args=$(printf '%s\n' "${SERVE[@]}")
+  have_args=$(docker inspect -f '{{range .Args}}{{println .}}{{end}}' "$CONTAINER_NAME" 2>/dev/null) || return 1
+  [[ "$want_args" == "$have_args" ]] || return 1
+  [[ "$(docker inspect -f '{{.Image}}' "$CONTAINER_NAME" 2>/dev/null)" == \
+     "$(docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null)" ]] || return 1
+  dsv41_engine_env env_all
+  for kv in "${env_all[@]}"; do kvmap["${kv%%=*}"]="$kv"; done
+  kvmap[TF_TP_DEVICE]="TF_TP_DEVICE=0"
+  kvmap[TF_TP_RANK]="TF_TP_RANK=0"
+  kvmap[TF_DSV41_PREPARED]="TF_DSV41_PREPARED="
+  kvmap[TF_DSV41_PREPARED_WRITE]="TF_DSV41_PREPARED_WRITE=0"
+  kvmap[TF_LOAD_DIRECT]="TF_LOAD_DIRECT=0"
+  kvmap[TF_LOAD_PREFETCH]="TF_LOAD_PREFETCH=16"
+  kvmap[TF_DSV41_ASSETS]="TF_DSV41_ASSETS=/opt/dsv41-assets"
+  kvmap[TF_DSV41_CALIB_DIR]="TF_DSV41_CALIB_DIR=/opt/dsv41-assets/calib"
+  have_env=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$CONTAINER_NAME" 2>/dev/null) || return 1
+  for kv in "${kvmap[@]}"; do
+    grep -Fxq -- "$kv" <<<"$have_env" || return 1
+  done
+  return 0
+}
+
 if (( ! DRY )) && [[ "$MODE" == start ]] && running_here; then
-  state=$(prepared_state) || die "cannot compute prepared_state"
-  [[ "$state" == "$(cat "$PREPARED_MARKER" 2>/dev/null)" ]] || \
-    die "requested configuration differs from running server; run ./start.sh restart"
+  if [[ "${DSV41_CACHED:-0}" == 1 ]]; then
+    state=$(prepared_state) || die "cannot compute prepared_state"
+    [[ "$state" == "$(cat "$PREPARED_MARKER" 2>/dev/null)" ]] || \
+      die "requested configuration differs from running server; run ./start.sh restart"
+  else
+    running_matches || die "requested configuration differs from running server; run ./start.sh restart"
+  fi
   log "$CONTAINER_NAME is already running on this Spark (port $PORT). Use ./start.sh restart or ./stop.sh."
   exit 0
 fi
 
 # ---------------------------------------------------------------- 1. setup
-step 1 "Setup (TP=1): image, mul1 weights, packed Engram shards, and Triton AOT assets"
-need_prepare=0
-case "${PREPARE:-auto}" in
-  1) need_prepare=1 ;;
-  0) ;;
-  *) state=$(prepared_state) || die "cannot compute prepared_state"
-     [[ "$state" == "$(cat "$PREPARED_MARKER" 2>/dev/null)" ]] || need_prepare=1 ;;
-esac
-if (( need_prepare )); then
-  if (( DRY )); then
-    log "DRY_RUN: scripts/prepare-tp1.sh would run now"
-    if [[ ! -s "$MODEL_DIR/model.safetensors.index.json" && "${AUTO_DOWNLOAD:-1}" == 1 ]]; then
-      log "DRY_RUN: would auto-download $MODEL_REPO -> $MODEL_DIR"
+if [[ "${DSV41_CACHED:-0}" == 1 ]]; then
+  step 1 "Setup (TP=1): image, mul1 weights, packed Engram shards, and Triton AOT assets"
+  need_prepare=0
+  case "${PREPARE:-auto}" in
+    1) need_prepare=1 ;;
+    0) ;;
+    *) state=$(prepared_state) || die "cannot compute prepared_state"
+       [[ "$state" == "$(cat "$PREPARED_MARKER" 2>/dev/null)" ]] || need_prepare=1 ;;
+  esac
+  if (( need_prepare )); then
+    if (( DRY )); then
+      log "DRY_RUN: scripts/prepare-tp1.sh would run now"
+      if [[ ! -s "$MODEL_DIR/model.safetensors.index.json" && "${AUTO_DOWNLOAD:-1}" == 1 ]]; then
+        log "DRY_RUN: would auto-download $MODEL_REPO -> $MODEL_DIR"
+      fi
+    else
+      if running_here; then
+        log "Stopping running server before preparation"
+        stop_local
+      fi
+      ./scripts/prepare-tp1.sh
     fi
   else
-    if running_here; then
-      log "Stopping running server before preparation"
-      stop_local
-    fi
-    ./scripts/prepare-tp1.sh
+    log "Ready: $IMAGE, $MODEL_NAME, packed TP=1 Engram shards, and assets"
   fi
+  docker image inspect "$IMAGE" >/dev/null 2>&1 || (( DRY )) || die "image $IMAGE missing"
 else
-  log "Ready: $IMAGE, $MODEL_NAME, packed TP=1 Engram shards, and assets"
+  step 1 "Setup (TP=1): image, mul1 weights, and direct Engram source (no cache writes)"
+  if (( DRY )); then
+    log "DRY_RUN: nothing is prepared or written; weights and Engram rows are read directly"
+  else
+    docker image inspect "$IMAGE" >/dev/null 2>&1 || die "image $IMAGE missing (it must carry /opt/dsv41-assets: Triton AOT cubins; run scripts/prepare-tp1.sh once)"
+    for f in config.json tokenizer.json model.safetensors.index.json; do
+      [[ -s "$MODEL_DIR/$f" ]] || die "MODEL_DIR incomplete: $MODEL_DIR/$f"
+    done
+    [[ -n "${ENGRAM_SOURCE_DIR:-}" && -d "$ENGRAM_SOURCE_DIR" ]] || die "ENGRAM_SOURCE_DIR must point at the checkpoint's Engram safetensors shards (47 & 48 + index + config)"
+    for f in config.json model.safetensors.index.json model-00047-of-00048.safetensors model-00048-of-00048.safetensors; do
+      [[ -s "$ENGRAM_SOURCE_DIR/$f" ]] || die "ENGRAM_SOURCE_DIR incomplete: $ENGRAM_SOURCE_DIR/$f"
+    done
+    log "Ready (direct, no cache writes): $IMAGE, $MODEL_NAME, Engram source $ENGRAM_SOURCE_DIR"
+  fi
 fi
-docker image inspect "$IMAGE" >/dev/null 2>&1 || (( DRY )) || die "image $IMAGE missing"
 
 # ---------------------------------------------------------------- 2. checks
 step 2 "Checks: previous server, port, memory (local only)"
@@ -222,11 +272,14 @@ fi
 
 here=(docker run -d --name "$CONTAINER_NAME" $RUN_ARGS $SECCOMP_ARG_LOCAL
       -v "$MODEL_DIR:/model:ro"
-      -v "$HEAD_ENGRAM_DIR:/engram:ro"
-      -v "$ASSETS_DIR:/assets:ro"
       -v "$PREPARED_DIR:/prepared"
       -v "$SESSIONS_DIR:/sessions"
       -v "$RUNTIME_CACHE_DIR:/cache")
+if [[ "${DSV41_CACHED:-0}" == 1 ]]; then
+  here+=(-v "$HEAD_ENGRAM_DIR:/engram:ro" -v "$ASSETS_DIR:/assets:ro")
+else
+  here+=(-v "$ENGRAM_SOURCE_DIR:/engram:ro")
+fi
 if [[ "$API_KEY" == 1 ]]; then here+=(-v "$API_KEY_FILE:$API_KEY_IN_CONTAINER:ro"); fi
 if (( ATTIC_ENABLED )); then
   log "Display carveout (spark-attic): enabled (${ATTIC_MIB} MiB via $ATTIC_SOCKET)"
@@ -239,6 +292,9 @@ if (( ATTIC_ENABLED )); then
          -e "TF_CUDA_CARVEOUT_MIB=$ATTIC_MIB")
 fi
 for x in "${ENGINE_ENV[@]}" "TF_TP_RANK=0"; do here+=(-e "$x"); done
+if [[ "${DSV41_CACHED:-0}" != 1 ]]; then
+  here+=(-e "TF_DSV41_PREPARED=" -e "TF_DSV41_PREPARED_WRITE=0" -e "TF_LOAD_DIRECT=0" -e "TF_LOAD_PREFETCH=16" -e "TF_DSV41_ASSETS=/opt/dsv41-assets" -e "TF_DSV41_CALIB_DIR=/opt/dsv41-assets/calib")
+fi
 here+=("$IMAGE" "${SERVE[@]}")
 
 if (( DRY )); then

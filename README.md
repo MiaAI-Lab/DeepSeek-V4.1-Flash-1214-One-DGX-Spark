@@ -66,17 +66,15 @@ MODELSCOPE_REPO=<owner>/<repo> ./start.sh
 ./start.sh
 ```
 
-`start.sh` 会自动调用 `scripts/prepare-tp1.sh`：构建镜像、应用 `zig/patches-upstream/` 中的 patch、准备权重、打包 Engram 分片、生成 Triton AOT 资源。首次启动耗时较长。
+`start.sh` 默认走免 cache 直读路线：不运行 `scripts/prepare-tp1.sh`，不打包 Engram 分片，也不写 `rope.bin` 或任何大文件。RoPE 表与 Engram token map 由引擎在内存生成，Engram 行直接从 `ENGRAM_SOURCE_DIR` 的 FP8 源 safetensors（`model-00047-of-00048.safetensors` / `model-00048-of-00048.safetensors`）按偏移 O_DIRECT 直读。镜像内只读挂载的 `/opt/dsv41-assets`（143 个 Triton AOT cubin 与 draft 校准 JSON）由 `prepare-tp1.sh` 第 5b 步烘入；首次使用前需先构建好该镜像。`./start.sh restart` 重启服务。
 
-### 4.1 免 cache 直读（不构建资产、不打包 Engram）
+清空缓存（`./clean-cache.sh` 选 8，再 `bash ~/Downloads/clearmem.sh`）后实测：模型 `loaded in 17.9 s`（weights 14.95 s），缓存目录仅 28 KB；greedy 输出与带 cache 路径逐字符一致，4 路并发与约 9k token 长提示正常。
+
+需要旧的 prepared-cache 路线时可显式开启（默认关闭）：
 
 ```bash
-./start-nocache.sh
+DSV41_CACHED=1 ./start.sh
 ```
-
-该路线不运行 `scripts/prepare-tp1.sh`，不打包 Engram 分片，也不写 `rope.bin` 或任何大文件：RoPE 表与 Engram token map 由引擎在内存生成，Engram 行直接从 `ENGRAM_SOURCE_DIR` 的 FP8 源 safetensors（`model-00047-of-00048.safetensors` / `model-00048-of-00048.safetensors`）按偏移 O_DIRECT 直读。镜像内只读挂载的 `/opt/dsv41-assets`（143 个 Triton AOT cubin 与 draft 校准 JSON）由 `prepare-tp1.sh` 第 5b 步烘入。`./start-nocache.sh restart` 重启服务。
-
-清空缓存（`./clean-cache.sh` 选 8，再 `bash ~/Downloads/clearmem.sh`）后实测：模型 `loaded in 17.9 s`（weights 14.95 s），缓存目录仅 28 KB；greedy 输出与带 cache 路径逐字符一致，4 路并发与约 9k token 长提示正常。带 cache 的 `./start.sh` 路线保持不变。
 
 使用 DERISKED 权重：
 
@@ -105,7 +103,6 @@ applying /opt/tf-patches-upstream/0107-dsv41-load-acceleration.patch
 
 ```bash
 ./start.sh restart
-./start-nocache.sh restart
 ./stop.sh
 ./clean-cache.sh
 docker logs -f dsv41-1017-exl3-tf
