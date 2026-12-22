@@ -34,11 +34,11 @@ real trellis shapes.
  zig/src/cuda/abi.zig                           |   1 +
  zig/src/cuda/exl3_block_dense.zig              |  16 ++
  zig/src/cuda/memory.zig                        |   6 +
- zig/src/families/deepseek_v41/cuda_model.zig   | 209 +++++++++++++++++--
+ zig/src/families/deepseek_v41/cuda_model.zig   | 202 ++++++++++++++++--
  zig/src/families/deepseek_v41/cuda_weights.zig |  42 +-
  zig/src/families/deepseek_v41/forms_gpu.zig    |  77 ++++++++
  zig/src/families/deepseek_v41/prepared.zig     | 278 ++++++++++++++++++++++++-
- 8 files changed, 608 insertions(+), 33 deletions(-)
+ 8 files changed, 601 insertions(+), 33 deletions(-)
 
 diff --git a/zig/kernels/cuda/exl3_block/dense3.cu b/zig/kernels/cuda/exl3_block/dense3.cu
 index 9ace31d2..c43e0b9c 100644
@@ -223,7 +223,7 @@ index d4d87373..3393194e 100644
      /// `open` from the session up: the pack, weights, forward, buffers, assets and serving parts of this rank.
      fn boot(m: *Model, gpa: std.mem.Allocator, io: std.Io, pack_dir: []const u8, assets: []const u8, o: Options) !void {
          const a = m.arena.allocator();
-@@ -264,32 +336,119 @@ pub const Model = struct {
+@@ -264,32 +336,112 @@ pub const Model = struct {
          var t_upload: i96 = 0;
          const t_load = std.Io.Clock.awake.now(io).toNanoseconds();
          const readers = try @import("core").checkpoint_read_ahead.optInReaders();
@@ -287,9 +287,6 @@ index d4d87373..3393194e 100644
 +            for (&slots) |*s| try s.pin.reset();
 +            const loader: Loader = .{ .cache = c, .pack = &m.pack, .cfg = &m.cfg, .io = io, .rank = m.tcfg.rank, .world = world, .gpa = gpa };
 +            const n_layers = m.pl.layers.len;
-+            const direct_upload = if (std.c.getenv("TF_DSV41_DIRECT_UPLOAD")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
-+            const load_probe = if (std.c.getenv("TF_DSV41_LOAD_PROBE")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else false;
-+            if (load_probe) std.log.info("load-probe: direct_upload={}", .{direct_upload});
 +            var cur: ?Filled = null;
 +            if (n_layers > 0) cur = try loader.fill(&slots[0], &m.pl.layers[0], 0);
 +            var inflight: ?std.Io.Future(anyerror!Filled) = null;
@@ -319,22 +316,18 @@ index d4d87373..3393194e 100644
 +                        inflight = f;
 +                    } else |_| {}
 +                }
-+                if (slot.pinned and direct_upload) try m.weights.uploadPinned(&m.driver, &slot.img) else try m.weights.upload(&m.driver, &slot.img);
++                if (slot.pinned) try m.weights.uploadPinned(&m.driver, &slot.img) else try m.weights.upload(&m.driver, &slot.img);
 +                const t2 = std.Io.Clock.awake.now(io).toNanoseconds();
 +                t_build += if (got.hit) got.ns else t1 - t0;
 +                t_upload += t2 - t1;
-+                var wait_ns: i96 = 0;
 +                if (i + 1 < n_layers) {
 +                    if (inflight) |*f| {
-+                        const tw = std.Io.Clock.awake.now(io).toNanoseconds();
 +                        cur = try f.await(io);
-+                        wait_ns = std.Io.Clock.awake.now(io).toNanoseconds() - tw;
 +                        inflight = null;
 +                    } else {
 +                        cur = try loader.fill(&slots[(i + 1) & 1], &m.pl.layers[i + 1], i + 1);
 +                    }
 +                }
-+                if (load_probe) std.log.info("load-probe: {s} get {d:.0} ms (wait {d:.0} ms), upload {d:.0} ms {s}, t {d:.0} ms", .{ tag, @as(f64, @floatFromInt(if (got.hit) got.ns else t1 - t0)) / 1e6, @as(f64, @floatFromInt(wait_ns)) / 1e6, @as(f64, @floatFromInt(t2 - t1)) / 1e6, if (slot.pinned and direct_upload) "direct" else "staged", @as(f64, @floatFromInt(t2 - t_load)) / 1e6 });
 +            }
 +        } else {
 +            for (m.pl.layers) |*l| {
