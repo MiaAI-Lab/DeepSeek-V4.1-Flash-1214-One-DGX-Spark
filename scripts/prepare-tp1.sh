@@ -6,7 +6,9 @@
 #      MODEL_SOURCE=auto|hf|modelscope, set AUTO_DOWNLOAD=0 to disable, or --smoke-download to test only one small file)
 #   4. External Engram shards (47 & 48 of deepseek-ai/DeepSeek-V4.1-Flash-1214) packed for world=1
 #      (engram-l{1,14}-r0of1.bin in HEAD_ENGRAM_DIR), reusing local ENGRAM_SOURCE_DIR when present
-#   5. Runtime assets (engram-token-map.bin, rope.bin, sigs.json, aot/ sm_121 Triton cubins for rank 0) generated
+#   5. Runtime assets (engram-token-map.bin, sigs.json, aot/ sm_121 Triton cubins for rank 0) generated;
+#      RoPE tables are generated in memory by the engine (no rope.bin), and 5b bakes aot/ + calibration
+#      into a same-tag image for the direct no-cache-write route (start-nocache.sh)
 #   6. Prepared marker written
 # Safe to re-run: every step skips work that is already done. Pass --rebuild to force Docker image rebuild.
 # --install-cli installs hf and modelscope into isolated venvs and links them into ~/.local/bin.
@@ -383,8 +385,27 @@ else
   log "Packed TP=1 Engram shards already present in $HEAD_ENGRAM_DIR"
 fi
 
-# ---------------------------------------------------------------- 5. runtime assets (token map, rope.bin, Triton AOT)
+# ---------------------------------------------------------------- 5. runtime assets (token map, Triton AOT)
 TP=1 ./scripts/generate_assets.sh
+
+# ---------------------------------------------------------------- 5b. direct-route assets baked into the image
+# start-nocache.sh runs this image with no cache directory and no asset build: /opt/dsv41-assets must hold
+# the Triton AOT cubins and draft calibration (the Engram token map is generated in memory). The bake is a
+# same-tag derivation carrying the tf.hash label so the idempotence check above stays true.
+log "Baking direct-route assets into $IMAGE (/opt/dsv41-assets: AOT cubins, calibration; token map is generated in memory)"
+bake_ctx=$(mktemp -d "$STATE_DIR/bake.XXXXXX")
+trap 'rm -rf -- "$bake_ctx"' EXIT
+printf 'FROM %s\nCOPY dsv41-assets /opt/dsv41-assets\n' "$IMAGE" > "$bake_ctx/Dockerfile"
+mkdir -p "$bake_ctx/dsv41-assets"
+cp -a "$ASSETS_DIR/aot" "$bake_ctx/dsv41-assets/"
+mkdir -p "$bake_ctx/dsv41-assets/calib"
+if [[ -d "$RUNTIME_CACHE_DIR/calib" ]] && compgen -G "$RUNTIME_CACHE_DIR/calib/*.json" >/dev/null; then
+  cp -a "$RUNTIME_CACHE_DIR/calib/." "$bake_ctx/dsv41-assets/calib/"
+elif [[ -d "zig/dsv41-assets/calib" ]]; then
+  cp -a "zig/dsv41-assets/calib/." "$bake_ctx/dsv41-assets/calib/"
+fi
+docker build --label "tf.hash=$hash" --label "tf.engine=zig-dsv41" -t "$IMAGE" -f "$bake_ctx/Dockerfile" "$bake_ctx" >/dev/null
+rm -rf -- "$bake_ctx"; trap - EXIT
 
 # ---------------------------------------------------------------- 6. prepared marker
 write_prepared_marker

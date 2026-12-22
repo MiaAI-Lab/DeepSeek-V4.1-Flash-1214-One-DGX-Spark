@@ -454,6 +454,11 @@ dsv41_engine_env() {
     "TF_DSV41_FLOOR_HARD_GIB=$FLOOR_HARD_GIB"
     "TF_DSV41_MEMORY_GUARD=$MEMORY_GUARD"
   )
+  # DSV41_NO_CACHE=1 keeps the prepared-cache route untouched but loads straight from
+  # the pack with coalesced read-ahead; the default still uses the cached acceleration.
+  if [[ "${DSV41_NO_CACHE:-0}" == 1 ]]; then
+    _out+=("TF_DSV41_PREPARED=" "TF_DSV41_PREPARED_WRITE=0" "TF_LOAD_DIRECT=${TF_LOAD_DIRECT:-0}" "TF_LOAD_PREFETCH=${TF_LOAD_PREFETCH:-16}")
+  fi
   [[ -z "${EX_STACKS:-${TF_DSV41_EX_STACKS:-}}" ]] || _out+=("TF_DSV41_EX_STACKS=${EX_STACKS:-$TF_DSV41_EX_STACKS}")
   [[ -z "${ARENA:-${TF_DSV41_ARENA:-}}" ]] || _out+=("TF_DSV41_ARENA=${ARENA:-$TF_DSV41_ARENA}")
   [[ -z "${PREFILL_ROWS:-${TF_DSV41_PREFILL_ROWS:-}}" ]] || _out+=("TF_DSV41_PREFILL_ROWS=${PREFILL_ROWS:-$TF_DSV41_PREFILL_ROWS}")
