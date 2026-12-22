@@ -11,8 +11,8 @@ TensorFold
   https://github.com/ashhart/TensorFold (commit 83b5b7f186570f74066f31454b43f499d54a8628)
   Copyright 2026 TensorFold contributors. Apache License, Version 2.0. TensorFold's NOTICE reads: "TensorFold /
   Copyright 2026 TensorFold contributors / https://github.com/ashhart/TensorFold".
-  zig/Dockerfile builds upstream TensorFold and applies zig/patches-upstream/0001 to 0102 (Apache-2.0; code
-  modified and quoted as diff context stays under its authors' license).
+  zig/Dockerfile builds upstream TensorFold and applies zig/patches-upstream/0001 to 0102, plus 0107 in this fork
+  (Apache-2.0; code modified and quoted as diff context stays under its authors' license).
 
 DeepSeek-V4.1-Flash (model, Engram tables, and reference vision/encoding code)
   https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214
@@ -52,3 +52,9 @@ xgrammar (v0.2.8)
 
 NVIDIA PyTorch container (nvcr.io/nvidia/pytorch:26.07-py3)
   The image's base, under NVIDIA's container license and its components' own licenses.
+
+Changes in this fork (Apache-2.0, section 4)
+  - Added zig/patches-upstream/0107-dsv41-load-acceleration.patch (CUDA model-load acceleration).
+  - Modified scripts/prepare-tp1.sh for latency-based Hugging Face / ModelScope checkpoint source selection
+    and --smoke-download.
+  - Replaced README.md with a minimal installation guide; removed INSTALL.md.

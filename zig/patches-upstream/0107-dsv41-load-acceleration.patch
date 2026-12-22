@@ -1,0 +1,4027 @@
+diff --git a/zig/build/dsv41_assets.zig b/zig/build/dsv41_assets.zig
+index b658d5bf..48c5e79d 100644
+--- a/zig/build/dsv41_assets.zig
++++ b/zig/build/dsv41_assets.zig
+@@ -6,11 +6,13 @@ pub fn steps(b: *std.Build) void {
+     const asset_module = @import("dsv41_cuda.zig").moduleAt(b, b.graph.host, .ReleaseSafe, "asset_main.zig", false);
+     const assets = b.addExecutable(.{ .name = "tf-dsv41-assets", .root_module = asset_module });
+     step.dependOn(&b.addInstallArtifact(assets, .{}).step);
++    const token_map_tok = b.createModule(.{ .root_source_file = b.path("zig/src/core/tokenizer/tokenizer.zig"), .target = b.graph.host, .optimize = .ReleaseSafe, .link_libc = true });
+     const token_map = b.addExecutable(.{ .name = "tf-dsv41-token-map", .root_module = b.createModule(.{
+         .root_source_file = b.path("zig/dsv41_token_map.zig"),
+         .target = b.graph.host,
+         .optimize = .ReleaseSafe,
+         .link_libc = true,
++        .imports = &.{.{ .name = "tokenizer", .module = token_map_tok }},
+     }) });
+     step.dependOn(&b.addInstallArtifact(token_map, .{}).step);
+     const tests = b.addRunArtifact(b.addTest(.{ .root_module = @import("dsv41_cuda.zig").module(b, b.graph.host, "asset_main.zig", false) }));
+diff --git a/zig/build/dsv41_shared.zig b/zig/build/dsv41_shared.zig
+index f599252e..9a99f3ce 100644
+--- a/zig/build/dsv41_shared.zig
++++ b/zig/build/dsv41_shared.zig
+@@ -40,7 +40,8 @@ pub fn steps(b: *std.Build) void {
+     const cross = b.addTest(.{ .root_module = module(b, linux_target, "shared_test.zig") });
+     _ = cross.getEmittedBin();
+     b.step("compile-dsv41-shared", "Compile shared tests for Linux without executing").dependOn(&cross.step);
+-    const builder = b.createModule(.{ .root_source_file = b.path("zig/dsv41_token_map.zig"), .target = b.graph.host, .optimize = .Debug, .link_libc = true });
++    const builder_tok = b.createModule(.{ .root_source_file = b.path("zig/src/core/tokenizer/tokenizer.zig"), .target = b.graph.host, .optimize = .Debug, .link_libc = true });
++    const builder = b.createModule(.{ .root_source_file = b.path("zig/dsv41_token_map.zig"), .target = b.graph.host, .optimize = .Debug, .link_libc = true, .imports = &.{.{ .name = "tokenizer", .module = builder_tok }} });
+     const token_tests = b.addRunArtifact(b.addTest(.{ .root_module = builder }));
+     b.step("test-dsv41-token-map", "PCG64 and Unicode normalization without Metal").dependOn(&token_tests.step);
+     const tool = b.addExecutable(.{ .name = "tf-dsv41-token-map", .root_module = builder });
+diff --git a/zig/dsv41_token_map.zig b/zig/dsv41_token_map.zig
+index 0bbd2008..b03c0561 100644
+--- a/zig/dsv41_token_map.zig
++++ b/zig/dsv41_token_map.zig
+@@ -1,14 +1,10 @@
+-//! Builds the canonical Engram token map from the release tokenizer and typed configuration.
++//! CLI for the canonical Engram token map (`zig/src/families/deepseek_v41/engram_token_map.zig`).
++//! The engine builds the same bytes in memory; this tool writes the map and its manifest to disk.
+ 
+-// Algorithm: DeepSeek AI inference/engram.py, MIT; the pinned revision is retained in source below.
++// Algorithm: DeepSeek AI inference/engram.py, MIT; the pinned revision is retained in the family module.
+ const std = @import("std");
+-const tok = @import("src/core/tokenizer/tokenizer.zig");
+-const unicode = @import("src/core/tokenizer/unicode.zig");
+-const nfkd_data = @import("src/core/tokenizer/nfkd_data.zig");
+-
+-const Layer = struct { layer_id: u64, rows: u64, primes: [24]u32, offsets: [24]u32, multipliers: [4]u64 };
+-const magic = "DSENGR01";
+-const source = "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/2cba9e42aa026125f3ed06c6d98c1db82f7ca027/inference/engram.py";
++const gen = @import("src/families/deepseek_v41/engram_token_map.zig");
++const Layer = gen.Layer;
+ 
+ pub fn main(init: std.process.Init) !void {
+     const a = init.gpa;
+@@ -22,120 +18,18 @@ pub fn main(init: std.process.Init) !void {
+     defer a.free(tokenizer_bytes);
+     const config_bytes = try std.Io.Dir.cwd().readFileAlloc(io, config_path.?, a, .limited(16 << 20));
+     defer a.free(config_bytes);
+-    var t = try tok.loadTokenizer(io, a, tokenizer_path.?);
+-    defer t.deinit();
+-
+-    const config = try @import("src/families/deepseek_v41/config.zig").Config.parseMetadata(a, config_bytes);
+-
+-    // Decode, fall back to the raw token on U+FFFD, normalize, then deduplicate keys in first-seen order.
+-    var key_arena = std.heap.ArenaAllocator.init(a);
+-    defer key_arena.deinit();
+-    const ka = key_arena.allocator();
+-    var keys: std.StringArrayHashMapUnmanaged(u32) = .empty;
+-    defer keys.deinit(a);
+-    const raw_vocab: usize = config.vocab;
+-    const compressed_expected: usize = config.engram_compressed_vocab;
+-    const lookup = try a.alloc(u32, raw_vocab);
+-    defer a.free(lookup);
+-    for (0..raw_vocab) |id| {
+-        const text = try t.decode(a, &.{@intCast(id)}, false);
+-        defer a.free(text);
+-        const key = if (std.mem.indexOfScalar(u8, text, 0xEF) != null and std.mem.indexOf(u8, text, "\u{fffd}") != null)
+-            try ka.dupe(u8, t.id_to_token.get(@intCast(id)) orelse return error.MissingTokenizerEntry)
+-        else
+-            try normalizeKey(ka, text);
+-        const gop = try keys.getOrPut(a, key);
+-        if (!gop.found_existing) {
+-            gop.value_ptr.* = @intCast(keys.count() - 1);
+-            gop.key_ptr.* = key;
+-        }
+-        lookup[id] = gop.value_ptr.*;
+-    }
+-    if (keys.count() != compressed_expected) {
+-        std.log.err("tokenizer mismatch: compressed keys {d} != {d}", .{ keys.count(), compressed_expected });
+-        return error.TokenizerMismatch;
+-    }
+-
+-    const order: u64 = config.engram_max_ngram;
+-    const heads: u64 = config.engram_heads;
+-    if (order != 4 or heads != 8) return error.UnsupportedEngramShape;
+-    const compressed = keys.count();
+-    const bound: u64 = @max(1, ((@as(u64, 1) << 63) - 1) / compressed / 2);
+-
+-    // Each layer owns 24 distinct prime buckets; PCG64 multipliers use seed 10007 * layer.
+-    var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+-    defer seen.deinit(a);
+-    const layer_count = config.engram_layers.len;
+-    const layers = try a.alloc(Layer, layer_count);
+-    defer a.free(layers);
+-    const engram_vocab_size = config.engram_vocab;
+-    for (config.engram_layers.items(), config.engram_rows.items(), 0..) |layer_id, rows, li| {
+-        var primes: [24]u32 = undefined;
+-        var offsets: [24]u32 = undefined;
+-        var n: usize = 0;
+-        var current: u64 = engram_vocab_size - 1;
+-        while (n < (order - 1) * heads) : (n += 1) {
+-            current += 1;
+-            while (true) {
+-                if (isPrime(current)) {
+-                    const gop = try seen.getOrPut(a, current);
+-                    if (!gop.found_existing) break;
+-                }
+-                current += 1;
+-            }
+-            var sum: u64 = 0;
+-            for (primes[0..n]) |p| sum += p;
+-            offsets[n] = @intCast(sum);
+-            primes[n] = @intCast(current);
+-        }
+-        var sum: u64 = 0;
+-        for (primes) |p| sum += p;
+-        if (sum != rows) {
+-            std.log.err("layer {d}: prime buckets sum {d} != table rows {d}", .{ layer_id, sum, rows });
+-            return error.ConfigMismatch;
+-        }
+-        var rng = Pcg64.init(10007 * layer_id);
+-        var multipliers: [4]u64 = undefined;
+-        for (&multipliers) |*m| m.* = rng.boundedBelow(bound) * 2 + 1;
+-        layers[li] = .{ .layer_id = layer_id, .rows = rows, .primes = primes, .offsets = offsets, .multipliers = multipliers };
+-    }
+-
+-    const pad_id: usize = config.engram_pad;
+-    const pad = lookup[pad_id];
+ 
+-    // LE layout: magic, geometry, provenance hashes, layer blocks, then the token lookup array.
+-    var packed_buf: std.ArrayList(u8) = .empty;
+-    defer packed_buf.deinit(a);
+-    try packed_buf.appendSlice(a, magic);
+-    try appendU32(&packed_buf, a, raw_vocab);
+-    try appendU32(&packed_buf, a, compressed);
+-    try appendU32(&packed_buf, a, pad);
+-    try appendU32(&packed_buf, a, order);
+-    try appendU32(&packed_buf, a, heads);
+-    try appendU32(&packed_buf, a, layer_count);
+-    var tokenizer_sha: [32]u8 = undefined;
+-    std.crypto.hash.sha2.Sha256.hash(tokenizer_bytes, &tokenizer_sha, .{});
+-    var config_sha: [32]u8 = undefined;
+-    std.crypto.hash.sha2.Sha256.hash(config_bytes, &config_sha, .{});
+-    try packed_buf.appendSlice(a, &tokenizer_sha);
+-    try packed_buf.appendSlice(a, &config_sha);
+-    for (layers) |layer| {
+-        try appendU32(&packed_buf, a, layer.layer_id);
+-        try appendU32(&packed_buf, a, layer.rows);
+-        for (layer.multipliers) |m| try appendU64(&packed_buf, a, m);
+-        for (layer.primes) |p| try appendU32(&packed_buf, a, p);
+-        for (layer.offsets) |o| try appendU32(&packed_buf, a, o);
+-    }
+-    for (lookup) |v| try appendU32(&packed_buf, a, v);
++    var map = try gen.generate(a, tokenizer_bytes, config_bytes);
++    defer map.deinit(a);
+ 
+     var out_file = try std.Io.Dir.cwd().createFile(io, output_path.?, .{});
+     defer out_file.close(io);
+-    try out_file.writeStreamingAll(io, packed_buf.items);
++    try out_file.writeStreamingAll(io, map.bytes);
+ 
+     // Manifest beside the map, matching the Python tool's fields.
+     var packed_sha: [32]u8 = undefined;
+-    std.crypto.hash.sha2.Sha256.hash(packed_buf.items, &packed_sha, .{});
+-    const manifest = try writeManifest(a, tokenizer_sha, config_sha, packed_sha, raw_vocab, compressed, pad, order, heads, layers);
++    std.crypto.hash.sha2.Sha256.hash(map.bytes, &packed_sha, .{});
++    const manifest = try gen.writeManifest(a, map.tokenizer_sha, map.config_sha, packed_sha, map.raw_vocab, map.compressed, map.pad, map.order, map.heads, map.layers);
+     defer a.free(manifest);
+     const manifest_path = try std.fmt.allocPrint(a, "{s}.json", .{output_path.?});
+     defer a.free(manifest_path);
+@@ -143,23 +37,9 @@ pub fn main(init: std.process.Init) !void {
+     defer m_file.close(io);
+     try m_file.writeStreamingAll(io, manifest);
+ 
+-    std.debug.print("token map: {d} raw ids -> {d} keys, {d} layers, {d} bytes written to {s}\n", .{ raw_vocab, compressed, layer_count, packed_buf.items.len, output_path.? });
++    std.debug.print("token map: {d} raw ids -> {d} keys, {d} layers, {d} bytes written to {s}\n", .{ map.raw_vocab, map.compressed, map.layers.len, map.bytes.len, output_path.? });
+ }
+ 
+-fn writeManifest(a: std.mem.Allocator, tokenizer_sha: [32]u8, config_sha: [32]u8, packed_sha: [32]u8, raw_vocab: usize, compressed: usize, pad: usize, order: u64, heads: u64, layers: []const Layer) ![]u8 {
+-    return std.json.Stringify.valueAlloc(a, .{
+-        .source = source,
+-        .tokenizer_sha256 = std.fmt.bytesToHex(tokenizer_sha, .lower),
+-        .config_sha256 = std.fmt.bytesToHex(config_sha, .lower),
+-        .packed_sha256 = std.fmt.bytesToHex(packed_sha, .lower),
+-        .raw_vocab = raw_vocab,
+-        .compressed_vocab = compressed,
+-        .pad = pad,
+-        .order = order,
+-        .heads = heads,
+-        .layers = layers,
+-    }, .{});
+-}
+ const Paths = struct { tokenizer: []const u8, config: []const u8, output: []const u8 };
+ fn parseArgs(args: []const []const u8) !Paths {
+     if (args.len != 7) return error.InvalidArguments;
+@@ -173,283 +53,12 @@ fn parseArgs(args: []const []const u8) !Paths {
+     return .{ .tokenizer = paths[0] orelse return error.InvalidArguments, .config = paths[1] orelse return error.InvalidArguments, .output = paths[2] orelse return error.InvalidArguments };
+ }
+ 
+-fn appendU32(list: *std.ArrayList(u8), a: std.mem.Allocator, v: u64) !void {
+-    const tail = try list.addManyAsSlice(a, 4);
+-    std.mem.writeInt(u32, tail[0..4], @intCast(v), .little);
+-}
+-
+-fn appendU64(list: *std.ArrayList(u8), a: std.mem.Allocator, v: u64) !void {
+-    const tail = try list.addManyAsSlice(a, 8);
+-    std.mem.writeInt(u64, tail[0..8], v, .little);
+-}
+-
+-fn isPrime(n: u64) bool {
+-    if (n < 2 or n % 2 == 0) return n == 2;
+-    var d: u64 = 3;
+-    while (d * d <= n) : (d += 2) {
+-        if (n % d == 0) return false;
+-    }
+-    return true;
+-}
+-
+-// Rust normalization composes to NFKD, mark stripping, lowercase, whitespace replacement and trimming.
+-
+-const sentinel: u21 = 0xE000;
+-
+-fn normalizeKey(a: std.mem.Allocator, text: []const u8) ![]u8 {
+-    var cps: std.ArrayList(u21) = .empty;
+-    defer cps.deinit(a);
+-    var i: usize = 0;
+-    while (i < text.len) {
+-        const d = unicode.decodeAt(text, i);
+-        try decomposeFull(d.cp, &cps, a);
+-        i += d.len;
+-    }
+-    orderCanonical(cps.items);
+-    var kept: std.ArrayList(u21) = .empty;
+-    defer kept.deinit(a);
+-    for (cps.items) |cp| {
+-        if (!isMark(cp)) try kept.append(a, cp);
+-    }
+-    var low: std.ArrayList(u21) = .empty;
+-    defer low.deinit(a);
+-    for (kept.items) |cp| {
+-        if (lowerOf(cp)) |seq| try low.appendSlice(a, seq) else try low.append(a, cp);
+-    }
+-    // Replace([ \t\r\n]+, " "): collapse runs of the four regex chars.
+-    var col: std.ArrayList(u21) = .empty;
+-    defer col.deinit(a);
+-    var k: usize = 0;
+-    while (k < low.items.len) : (k += 1) {
+-        if (isRegexSpace(low.items[k])) {
+-            try col.append(a, ' ');
+-            while (k + 1 < low.items.len and isRegexSpace(low.items[k + 1])) k += 1;
+-        } else try col.append(a, low.items[k]);
+-    }
+-    // Replace(^ $, U+E000): the whole string being a single space.
+-    if (col.items.len == 1 and col.items[0] == ' ') col.items[0] = sentinel;
+-    // Strip: trim White_Space at both ends (Rust char::is_whitespace's set).
+-    var lo: usize = 0;
+-    var hi: usize = col.items.len;
+-    while (lo < hi and unicode.isSpace(col.items[lo])) lo += 1;
+-    while (hi > lo and unicode.isSpace(col.items[hi - 1])) hi -= 1;
+-    // Replace(U+E000, " ").
+-    var out: std.ArrayList(u8) = .empty;
+-    errdefer out.deinit(a);
+-    var wrote = false;
+-    for (col.items[lo..hi]) |cp| {
+-        try unicode.appendCodepoint(&out, a, if (cp == sentinel) ' ' else cp);
+-        wrote = true;
+-    }
+-    if (!wrote) return a.dupe(u8, text);
+-    return out.toOwnedSlice(a);
+-}
+-
+-fn isRegexSpace(cp: u21) bool {
+-    return cp == 0x20 or cp == 0x09 or cp == 0x0D or cp == 0x0A;
+-}
+-
+-fn decomposeFull(cp: u21, out: *std.ArrayList(u21), a: std.mem.Allocator) !void {
+-    if (decompOf(cp)) |seq| {
+-        for (seq) |c| try out.append(a, c);
+-    } else try out.append(a, cp);
+-}
+-
+-fn decompOf(cp: u21) ?[]const u21 {
+-    var lo: usize = 0;
+-    var hi: usize = nfkd_data.decompositions.len;
+-    while (lo < hi) {
+-        const mid = (lo + hi) / 2;
+-        const e = nfkd_data.decompositions[mid];
+-        if (e.cp == cp) return nfkd_data.sequences[e.start..][0..e.len];
+-        if (e.cp < cp) lo = mid + 1 else hi = mid;
+-    }
+-    return null;
+-}
+-
+-fn orderCanonical(items: []u21) void {
+-    var start: usize = 0;
+-    while (start < items.len) : (start += 1) {
+-        if (combiningClass(items[start]) == 0) continue;
+-        var end = start;
+-        while (end < items.len and combiningClass(items[end]) != 0) end += 1;
+-        std.sort.insertion(u21, items[start..end], {}, struct {
+-            fn lt(_: void, x: u21, y: u21) bool {
+-                return combiningClass(x) < combiningClass(y);
+-            }
+-        }.lt);
+-        start = end - 1;
+-    }
+-}
+-
+-fn combiningClass(cp: u21) u8 {
+-    if (cp < 0x300) return 0;
+-    var lo: usize = 0;
+-    var hi: usize = nfkd_data.cccs.len;
+-    while (lo < hi) {
+-        const mid = (lo + hi) / 2;
+-        const run = nfkd_data.cccs[mid];
+-        if (cp < run[0]) hi = mid else if (cp > run[1]) lo = mid + 1 else return @intCast(run[2]);
+-    }
+-    return 0;
+-}
+-
+-fn isMark(cp: u21) bool {
+-    var lo: usize = 0;
+-    var hi: usize = nfkd_data.marks.len;
+-    while (lo < hi) {
+-        const mid = (lo + hi) / 2;
+-        const v = nfkd_data.marks[mid];
+-        if (v == cp) return true;
+-        if (v < cp) lo = mid + 1 else hi = mid;
+-    }
+-    return false;
+-}
+-
+-fn lowerOf(cp: u21) ?[]const u21 {
+-    var lo: usize = 0;
+-    var hi: usize = nfkd_data.lowercases.len;
+-    while (lo < hi) {
+-        const mid = (lo + hi) / 2;
+-        const e = nfkd_data.lowercases[mid];
+-        if (e.cp == cp) return nfkd_data.lower_sequences[e.start..][0..e.len];
+-        if (e.cp < cp) lo = mid + 1 else hi = mid;
+-    }
+-    return null;
+-}
+-
+-// numpy Generator.integers: SeedSequence, PCG64, then Lemire bounded integers.
+-
+-const Pcg64 = struct {
+-    state: u128,
+-    inc: u128,
+-
+-    const multiplier: u128 = 0x2360ED051FC65DA44385DF649FCCF645;
+-
+-    /// PCG seeding: step from zero, add initstate, step again; inc = (initseq << 1) | 1 modulo 2^128.
+-    fn init(seed: u64) Pcg64 {
+-        const w = seedSequenceWords(seed);
+-        const initstate: u128 = (@as(u128, w[0]) << 64) | @as(u128, w[1]);
+-        const initseq: u128 = (@as(u128, w[2]) << 64) | @as(u128, w[3]);
+-        const inc: u128 = (initseq << 1) | 1;
+-        var state: u128 = 0;
+-        state = state *% multiplier +% inc;
+-        state +%= initstate;
+-        state = state *% multiplier +% inc;
+-        return .{ .state = state, .inc = inc };
+-    }
+-
+-    fn next64(self: *Pcg64) u64 {
+-        self.state = self.state *% multiplier +% self.inc;
+-        const hi: u64 = @truncate(self.state >> 64);
+-        const lo: u64 = @truncate(self.state);
+-        const rot: u6 = @intCast(hi >> 58);
+-        return std.math.rotr(u64, lo ^ hi, rot);
+-    }
+-
+-    /// Lemire's bounded generator, numpy's masked=false path for Generator.integers.
+-    fn boundedBelow(self: *Pcg64, bound: u64) u64 {
+-        const threshold = (0 -% bound) % bound;
+-        while (true) {
+-            const x = self.next64();
+-            const m = @as(u128, x) * @as(u128, bound);
+-            if (@as(u64, @truncate(m)) >= threshold) return @intCast(m >> 64);
+-        }
+-    }
+-};
+-
+-/// SeedSequence hashes into four words, draws eight words with a second hash, then pairs them little endian.
+-fn seedSequenceWords(seed: u64) [4]u64 {
+-    const entropy = [1]u32{@truncate(seed)};
+-    var mixer = [4]u32{ 0, 0, 0, 0 };
+-    var hc: u32 = 0x43b0d7e5;
+-    for (&mixer, 0..) |*slot, i| {
+-        slot.* = hashmix(if (i < entropy.len) entropy[i] else 0, &hc);
+-    }
+-    for (0..mixer.len) |i_src| {
+-        for (0..mixer.len) |i_dst| {
+-            if (i_src != i_dst) mixer[i_dst] = mixWords(mixer[i_dst], hashmix(mixer[i_src], &hc));
+-        }
+-    }
+-    var out: [8]u32 = undefined;
+-    var hcb: u32 = 0x8b51f9dd;
+-    for (&out, 0..) |*slot, i| {
+-        var dv = mixer[i % mixer.len];
+-        dv ^= hcb;
+-        hcb = hcb *% 0x58f38ded;
+-        dv = dv *% hcb;
+-        dv ^= dv >> 16;
+-        slot.* = dv;
+-    }
+-    var w: [4]u64 = undefined;
+-    for (0..4) |i| w[i] = @as(u64, out[2 * i]) | (@as(u64, out[2 * i + 1]) << 32);
+-    return w;
+-}
+-
+-fn hashmix(value: u32, hc: *u32) u32 {
+-    var v = value ^ hc.*;
+-    hc.* = hc.* *% 0x931e8875;
+-    v = v *% hc.*;
+-    v ^= v >> 16;
+-    return v;
+-}
+-
+-fn mixWords(x: u32, y: u32) u32 {
+-    var result = 0xca01f9dd *% x -% 0x4973f715 *% y;
+-    result ^= result >> 16;
+-    return result;
+-}
+-
+-test "pcg64 draws match the release's recorded multipliers" {
+-    // From exl3-2.9bpw/engram-token-map.bin, multipliers (m-1)/2 per layer.
+-    var rng1 = Pcg64.init(10007);
+-    try std.testing.expectEqual(@as(u64, 38316048023122), rng1.boundedBelow(46539438283891));
+-    try std.testing.expectEqual(@as(u64, 2419938046656), rng1.boundedBelow(46539438283891));
+-    try std.testing.expectEqual(@as(u64, 17979836159674), rng1.boundedBelow(46539438283891));
+-    try std.testing.expectEqual(@as(u64, 36993668729195), rng1.boundedBelow(46539438283891));
+-    var rng14 = Pcg64.init(140098);
+-    try std.testing.expectEqual(@as(u64, 33858405369630), rng14.boundedBelow(46539438283891));
+-    try std.testing.expectEqual(@as(u64, 25755403400457), rng14.boundedBelow(46539438283891));
+-    try std.testing.expectEqual(@as(u64, 15460673601360), rng14.boundedBelow(46539438283891));
+-    try std.testing.expectEqual(@as(u64, 41309613242795), rng14.boundedBelow(46539438283891));
+-}
+-
+-test "the normalizer chain matches the release's recorded behavior" {
+-    const a = std.testing.allocator;
+-    const cases = [_]struct { in: []const u8, want: []const u8 }{
+-        .{ .in = "é", .want = "e" },
+-        .{ .in = "ﬁ", .want = "fi" },
+-        .{ .in = "İ", .want = "i" },
+-        .{ .in = "가", .want = "가" },
+-        .{ .in = "Äffin", .want = "affin" },
+-        .{ .in = "ǅ", .want = "dz" },
+-        .{ .in = "ẞ", .want = "ß" },
+-        .{ .in = " ", .want = " " },
+-        .{ .in = " a ", .want = "a" },
+-        .{ .in = "a\t\tb", .want = "a b" },
+-        .{ .in = "ﬄ", .want = "ffl" },
+-        .{ .in = "Ⅷ", .want = "viii" },
+-        .{ .in = "½", .want = "1⁄2" },
+-        .{ .in = "㍿", .want = "株式会社" },
+-        .{ .in = "Ω", .want = "ω" },
+-        .{ .in = "K", .want = "k" },
+-        .{ .in = "a\u{0301}\u{0328}", .want = "a" },
+-        .{ .in = "x\u{200b}\u{00ad}y", .want = "x\u{200b}\u{00ad}y" },
+-        .{ .in = "😀", .want = "😀" },
+-    };
+-    for (cases) |c| {
+-        const got = try normalizeKey(a, c.in);
+-        defer a.free(got);
+-        try std.testing.expectEqualStrings(c.want, got);
+-    }
+-}
+-
+ test "export manifest parses strictly with complete arrays and digests" {
+     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+     defer arena.deinit();
+     const a = arena.allocator();
+     const layer: Layer = .{ .layer_id = 1, .rows = 24, .primes = @splat(3), .offsets = @splat(7), .multipliers = .{ 11, 13, 17, 19 } };
+-    const bytes = try writeManifest(a, @splat(1), @splat(2), @splat(3), 129280, 99092, 2, 4, 8, &.{layer});
++    const bytes = try gen.writeManifest(a, @splat(1), @splat(2), @splat(3), 129280, 99092, 2, 4, 8, &.{layer});
+     const parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+     defer parsed.deinit();
+     const top = parsed.value.object;
+diff --git a/zig/kernels/cuda/exl3_block/dense3.cu b/zig/kernels/cuda/exl3_block/dense3.cu
+index 9ace31d2..d85e7172 100644
+--- a/zig/kernels/cuda/exl3_block/dense3.cu
++++ b/zig/kernels/cuda/exl3_block/dense3.cu
+@@ -322,6 +322,18 @@ __global__ void to_strips_kernel(const uint32_t* __restrict__ src, uint32_t* __r
+     dst[i] = out;
+ }
+ 
++// Trellis [KT, NT, words int16] -> strips [NT/8, KT, 8 tiles] (the 2D copy loop it replaces): a thread a 16-byte chunk.
++__global__ void trellis_to_strips_kernel(const uint4* __restrict__ src, uint4* __restrict__ dst, long long chunks, int KT,
++                                         int NT, int K2) {
++    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= chunks) return;
++    const int rc = 8 * K2;
++    const long long row = i / rc;
++    const int c = (int)(i - row * rc);
++    const long long nb = row / KT, k = row - nb * KT;
++    dst[i] = src[(k * NT + nb * 8) * K2 + c];
++}
++
+ // W_q [K, N] fp16 from the lanes layout (upstream unpack_kernel's values): one warp a (16-column tile, k step)
+ template <int K2, int CB>
+ __global__ void __launch_bounds__(32) lanes_unpack_kernel(const uint32_t* __restrict__ T, half* __restrict__ W, int N,
+@@ -343,6 +355,99 @@ __global__ void __launch_bounds__(32) lanes_unpack_kernel(const uint32_t* __rest
+ 
+ }  // namespace dsv41_dense3
+ 
++// Direct no-cache loader (cuda_direct_load.zig): copy raw pack bytes from host-mapped (pinned, write-combined) memory
++// straight into device weight buffers, and convert native tensors on the way. Both are plain pointer kernels with
++// no tensor library dependency, exported with C linkage so the module lookup uses their plain names.
++struct Dsv41DirectCopyOp {
++    unsigned long long src, dst, bytes, run_len, run_stride, chunk_start, chunk_count;
++};
++
++extern "C" __global__ void dsv41_direct_copy_kernel(const Dsv41DirectCopyOp* __restrict__ ops, long long nops) {
++    const unsigned long long c = blockIdx.x;
++    long long lo = 0, hi = nops - 1;
++    while (lo < hi) {
++        const long long mid = (lo + hi + 1) >> 1;
++        if (ops[mid].chunk_start <= c) lo = mid; else hi = mid - 1;
++    }
++    const Dsv41DirectCopyOp op = ops[lo];
++    const unsigned long long base = (c - op.chunk_start) * 16384ull;
++    const unsigned long long rem = op.bytes - base;
++    const unsigned int len = (unsigned int)(rem < 16384ull ? rem : 16384ull);
++    const unsigned char* src = (const unsigned char*)(uintptr_t)op.src;
++    unsigned char* dst = (unsigned char*)(uintptr_t)op.dst + base;
++    const unsigned int tid = threadIdx.x;
++    if (op.run_len == op.bytes) {
++        src += base;
++        if ((((uintptr_t)src | (uintptr_t)dst) & 15) == 0 && (len & 15) == 0) {
++            for (unsigned int i = tid * 16; i < len; i += blockDim.x * 16)
++                *reinterpret_cast<uint4*>(dst + i) = *reinterpret_cast<const uint4*>(src + i);
++        } else if ((((uintptr_t)src | (uintptr_t)dst) & 7) == 0 && (len & 7) == 0) {
++            for (unsigned int i = tid * 8; i < len; i += blockDim.x * 8)
++                *reinterpret_cast<unsigned long long*>(dst + i) = *reinterpret_cast<const unsigned long long*>(src + i);
++        } else if ((((uintptr_t)src | (uintptr_t)dst) & 3) == 0 && (len & 3) == 0) {
++            for (unsigned int i = tid * 4; i < len; i += blockDim.x * 4)
++                *reinterpret_cast<unsigned int*>(dst + i) = *reinterpret_cast<const unsigned int*>(src + i);
++        } else {
++            for (unsigned int i = tid; i < len; i += blockDim.x) dst[i] = src[i];
++        }
++    } else {
++        const unsigned long long rl = op.run_len, rs = op.run_stride;
++        if ((((uintptr_t)src | (uintptr_t)dst | rl | rs) & 15) == 0 && (len & 15) == 0) {
++            for (unsigned int i = tid * 16; i < len; i += blockDim.x * 16) {
++                const unsigned long long b = base + i;
++                const unsigned long long run = b / rl, off = b - run * rl;
++                *reinterpret_cast<uint4*>(dst + i) = *reinterpret_cast<const uint4*>(src + run * rs + off);
++            }
++        } else if ((((uintptr_t)src | (uintptr_t)dst | rl | rs) & 3) == 0 && (len & 3) == 0) {
++            for (unsigned int i = tid * 4; i < len; i += blockDim.x * 4) {
++                const unsigned long long b = base + i;
++                const unsigned long long run = b / rl, off = b - run * rl;
++                *reinterpret_cast<unsigned int*>(dst + i) = *reinterpret_cast<const unsigned int*>(src + run * rs + off);
++            }
++        } else {
++            for (unsigned int i = tid; i < len; i += blockDim.x) {
++                const unsigned long long b = base + i;
++                const unsigned long long run = b / rl, off = b - run * rl;
++                dst[i] = src[run * rs + off];
++            }
++        }
++    }
++}
++
++__device__ __forceinline__ unsigned short dsv41_direct_bf16_bits(float v) {
++    const unsigned int u = __float_as_uint(v);
++    if (isnan(v)) return (unsigned short)((u >> 16) | 0x40u);
++    return (unsigned short)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
++}
++
++__device__ __forceinline__ float dsv41_direct_load(unsigned long long base, unsigned long long i, int dt) {
++    const unsigned char* s = (const unsigned char*)(uintptr_t)base;
++    if (dt == 0) return reinterpret_cast<const float*>(s)[i];
++    if (dt == 1) return __uint_as_float(((unsigned int)reinterpret_cast<const unsigned short*>(s)[i]) << 16);
++    return __half2float(reinterpret_cast<const __half*>(s)[i]);
++}
++
++// out_kind: 0 fp32, 1 bf16, 2 fp32 holding bf16-rounded values, 3 bf16 bits only (plain projections), 4 qk = q * k.
++extern "C" __global__ void dsv41_direct_native_kernel(unsigned long long src, unsigned long long dst, unsigned long long count,
++                                                     unsigned long long src2, int in_dtype, int in_dtype2, int out_kind) {
++    const unsigned long long stride = (unsigned long long)gridDim.x * blockDim.x;
++    unsigned char* d = (unsigned char*)(uintptr_t)dst;
++    for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
++        float x = dsv41_direct_load(src, i, in_dtype);
++        if (out_kind == 4) {
++            const float y = dsv41_direct_load(src2, i, in_dtype2);
++            reinterpret_cast<float*>(d)[i] = x * y;
++        } else if (out_kind == 0) {
++            reinterpret_cast<float*>(d)[i] = x;
++        } else if (out_kind == 1 || out_kind == 3) {
++            reinterpret_cast<unsigned short*>(d)[i] = dsv41_direct_bf16_bits(x);
++        } else {
++            const unsigned short h = dsv41_direct_bf16_bits(x);
++            reinterpret_cast<float*>(d)[i] = __uint_as_float(((unsigned int)h) << 16);
++        }
++    }
++}
++
+ #ifndef DSV41_DENSE3_NO_TORCH
+ 
+ using namespace dsv41_dense3;
+diff --git a/zig/src/core/tokenizer/tokenizer.zig b/zig/src/core/tokenizer/tokenizer.zig
+index 2ad371a6..7bcc8bc5 100644
+--- a/zig/src/core/tokenizer/tokenizer.zig
++++ b/zig/src/core/tokenizer/tokenizer.zig
+@@ -2,6 +2,7 @@
+ const std = @import("std");
+ pub const kimi_tiktoken = @import("tiktoken.zig");
+ pub const unicode = @import("unicode.zig");
++pub const nfkd_data = @import("nfkd_data.zig");
+ const steps = @import("steps.zig");
+ const regex = @import("regex.zig");
+ const models = @import("model.zig");
+diff --git a/zig/src/cuda/abi.zig b/zig/src/cuda/abi.zig
+index 2204420a..0b54b891 100644
+--- a/zig/src/cuda/abi.zig
++++ b/zig/src/cuda/abi.zig
+@@ -22,6 +22,7 @@ pub const stream_non_blocking: c_uint = 1;
+ pub const event_disable_timing: c_uint = 2;
+ pub const host_alloc_portable: c_uint = 1;
+ pub const host_alloc_devicemap: c_uint = 2;
++pub const host_alloc_writecombined: c_uint = 4;
+ pub const host_register_portable: c_uint = 1;
+ pub const host_register_devicemap: c_uint = 2;
+ pub const host_register_iomemory: c_uint = 4; // the range is device or I/O memory, not RAM
+diff --git a/zig/src/cuda/exl3_block_dense.zig b/zig/src/cuda/exl3_block_dense.zig
+index 5f1c0d94..08f6528b 100644
+--- a/zig/src/cuda/exl3_block_dense.zig
++++ b/zig/src/cuda/exl3_block_dense.zig
+@@ -262,6 +262,10 @@ pub const Functions = struct {
+     lanes_unpack: [dense3_k2s.len]cuda.Function,
+     to_lanes: cuda.Function,
+     to_strips: cuda.Function,
++    trellis_to_strips: cuda.Function,
++    /// cuda_direct_load.zig: raw host-mapped bytes to device buffers, and native conversions
++    direct_copy: cuda.Function,
++    direct_native: cuda.Function,
+     /// TF_DSV41_LIN2: the two-tile variants, set by Kernels.load when the knob asks for them
+     lin2: ?Lin2 = null,
+ 
+@@ -292,6 +296,9 @@ pub const Functions = struct {
+         }
+         f.to_lanes = try dense3.function("_ZN12dsv41_dense315to_lanes_kernelEPKjPjxii");
+         f.to_strips = try dense3.function("_ZN12dsv41_dense316to_strips_kernelEPKjPjxii");
++        f.trellis_to_strips = try dense3.function("_ZN12dsv41_dense324trellis_to_strips_kernelEPK5uint4PS0_xiii");
++        f.direct_copy = try dense3.function("dsv41_direct_copy_kernel");
++        f.direct_native = try dense3.function("dsv41_direct_native_kernel");
+         return f;
+     }
+ };
+@@ -466,6 +473,44 @@ pub const Ops = struct {
+         try go(if (lanes) o.f.to_lanes else o.f.to_strips, o.s, .{ (words + 255) / 256, 1, 1 }, 256, 0, false, &a);
+     }
+ 
++    /// The trellis [KT, NT, words int16] as the strips layout [NT/8, KT, 8 tiles] (dense3 trellis_to_strips_kernel).
++    pub fn trellisToStrips(o: Ops, src: u64, dst: u64, bytes: usize, kt: usize, nt: usize, k2: u32) !void {
++        if (bytes == 0 or bytes % 16 != 0) return error.Shape;
++        const chunks = bytes / 16;
++        var a: cuda.Args = .{};
++        a.add(src);
++        a.add(dst);
++        a.add(@as(i64, @intCast(chunks)));
++        a.add(int(kt));
++        a.add(int(nt));
++        a.add(@as(c_int, @intCast(k2)));
++        try go(o.f.trellis_to_strips, o.s, .{ (chunks + 255) / 256, 1, 1 }, 256, 0, false, &a);
++    }
++
++    /// dsv41_direct_copy_kernel: copy ops in device memory (from host-mapped source slabs) into device buffers.
++    pub fn directCopy(o: Ops, ops_dev: u64, nops: usize, chunks: usize) !void {
++        if (nops == 0 or chunks == 0) return;
++        var a: cuda.Args = .{};
++        a.add(ops_dev);
++        a.add(@as(i64, @intCast(nops)));
++        try go(o.f.direct_copy, o.s, .{ chunks, 1, 1 }, 256, 0, false, &a);
++    }
++
++    /// dsv41_direct_native_kernel: convert `count` elements of a host-mapped stored tensor into the device form.
++    pub fn directNative(o: Ops, src: u64, dst: u64, count: usize, src2: u64, in_dtype: c_int, in_dtype2: c_int, out_kind: c_int) !void {
++        if (count == 0) return;
++        const blocks = @min((count + 255) / 256, @as(usize, 1) << 20);
++        var a: cuda.Args = .{};
++        a.add(src);
++        a.add(dst);
++        a.add(@as(u64, @intCast(count)));
++        a.add(src2);
++        a.add(in_dtype);
++        a.add(in_dtype2);
++        a.add(out_kind);
++        try go(o.f.direct_native, o.s, .{ blocks, 1, 1 }, 256, 0, false, &a);
++    }
++
+     /// dsv41_dense3_unpack_cuda: W_q [K, N] fp16 from lanes-layout words.
+     pub fn lanesUnpack(o: Ops, T: u64, W: u64, K: usize, N: usize, stride_k: i64, stride_nb: i64, k2: u32) !void {
+         const ki = std.mem.indexOfScalar(u32, &dense3_k2s, k2) orelse return error.Unsupported;
+diff --git a/zig/src/cuda/memory.zig b/zig/src/cuda/memory.zig
+index 3685228a..42d5ba3d 100644
+--- a/zig/src/cuda/memory.zig
++++ b/zig/src/cuda/memory.zig
+@@ -278,6 +278,18 @@ pub const HostBuffer = struct {
+         return allocFlags(d, len, abi.host_alloc_portable | abi.host_alloc_devicemap);
+     }
+ 
++    /// Write-combined pinned memory: faster to allocate (no zero fill) and as fast to DMA from; the host must
++    /// not read it back byte by byte (load-time slabs only write it with O_DIRECT reads and DMA it out).
++    pub fn allocWriteCombined(d: *const Driver, len: usize) Error!HostBuffer {
++        return allocFlags(d, len, abi.host_alloc_portable | abi.host_alloc_writecombined);
++    }
++
++    /// Write-combined and mapped into the device's address space: the host only writes it (O_DIRECT fills),
++    /// kernels read it directly (the direct loader's source slab).
++    pub fn allocMappedWriteCombined(d: *const Driver, len: usize) Error!HostBuffer {
++        return allocFlags(d, len, abi.host_alloc_portable | abi.host_alloc_devicemap | abi.host_alloc_writecombined);
++    }
++
+     /// The device address of a mapped buffer.
+     pub fn device(self: HostBuffer) Error!abi.DevicePtr {
+         var p: abi.DevicePtr = 0;
+diff --git a/zig/src/families/deepseek_v41/boot_mem.zig b/zig/src/families/deepseek_v41/boot_mem.zig
+index b57267e7..0af449d1 100644
+--- a/zig/src/families/deepseek_v41/boot_mem.zig
++++ b/zig/src/families/deepseek_v41/boot_mem.zig
+@@ -10,10 +10,22 @@ const MiB: f64 = 1 << 20;
+ pub const rope_header = 16;
+ 
+ /// Reads `path` into scratch memory, gives each table's `want` bytes to `sink.table(i, bytes)`, then `sink.done()`.
++/// With no rope.bin, the two tables are generated here exactly (rope_tables.zig): no asset file is written or read.
+ pub fn uploadRope(gpa: std.mem.Allocator, io: std.Io, path: []const u8, want: usize, sink: anytype) !void {
+     var scratch = std.heap.ArenaAllocator.init(gpa);
+     defer scratch.deinit();
+-    const rope = try std.Io.Dir.cwd().readFileAlloc(io, path, scratch.allocator(), .unlimited);
++    const rope = std.Io.Dir.cwd().readFileAlloc(io, path, scratch.allocator(), .unlimited) catch |err| switch (err) {
++        error.FileNotFound => {
++            if (want % 256 != 0) return error.RopeTooShort;
++            const gen = try scratch.allocator().alloc(u8, 2 * want);
++            @import("rope_tables.zig").fillTable(gen[0..want], 0, 0, want / 256);
++            @import("rope_tables.zig").fillTable(gen[want..][0..want], 1, 0, want / 256);
++            for (0..2) |i| try sink.table(i, gen[i * want ..][0..want]);
++            try sink.done();
++            return;
++        },
++        else => return err,
++    };
+     const half = (rope.len -| rope_header) / 2;
+     if (half < want) {
+         log.err("rope.bin holds {d} positions, the limit needs {d} (dsv41_rope_tables.py --rows)", .{ half / 256, want / 256 });
+diff --git a/zig/src/families/deepseek_v41/cuda_direct_load.zig b/zig/src/families/deepseek_v41/cuda_direct_load.zig
+new file mode 100644
+index 00000000..54fdbd5f
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/cuda_direct_load.zig
+@@ -0,0 +1,829 @@
++//! No-cache direct loader on the GPU: the raw safetensors shards are O_DIRECT-read into page-locked,
++//! device-mapped (write-combined) host slabs, and GPU kernels assemble the device weight buffers straight
++//! from those slabs. The CPU only plans descriptors, issues the reads and launches kernels; no weight
++//! bytes are copied or transformed on the host, and nothing is written to disk.
++//!
++//! The output tensor list (names, shapes, kinds, order, plain-projection bf16 shortening, expert stacks)
++//! matches `named.Builder` and `cuda_weights.uploadFrom` byte for byte; only the assembly moves to the GPU.
++
++const std = @import("std");
++const cuda = @import("cuda");
++const dk = @import("dsv41_kernels");
++const core = @import("core");
++const named = @import("named.zig");
++const names = @import("names.zig");
++const plan = @import("plan.zig");
++const partition = @import("partition.zig");
++const pack_mod = @import("pack.zig");
++const Pack = pack_mod.Pack;
++const Config = @import("config.zig").Config;
++const weights_mod = @import("cuda_weights.zig");
++const direct = core.direct_io;
++
++/// Bytes one copy kernel block moves.
++const chunk: u64 = 16384;
++/// Ranges closer than this are read as one span (alignment padding between tensors).
++const merge_gap: u64 = 4096;
++
++const CopyOp = extern struct {
++    src: u64,
++    dst: u64,
++    bytes: u64,
++    run_len: u64,
++    run_stride: u64,
++    chunk_start: u64,
++    chunk_count: u64,
++};
++
++pub const Stats = struct {
++    total_ns: i96 = 0,
++    read_ns: i96 = 0,
++    plan_ns: i96 = 0,
++    init_ns: i96 = 0,
++    wait_ns: i96 = 0,
++    schema_ns: i96 = 0,
++    specs_ns: i96 = 0,
++    alloc_ns: i96 = 0,
++    ops_ns: i96 = 0,
++    htod_ns: i96 = 0,
++    launch_ns: i96 = 0,
++    final_ns: i96 = 0,
++    max_read_ns: i96 = 0,
++    max_alloc_ns: i96 = 0,
++    sections: usize = 0,
++    read_bytes: u64 = 0,
++    copy_ops: usize = 0,
++};
++
++// -- Rules mirrored from named.zig (kept in sync; named.zig's are private and its bytes are part of the cache key) --
++
++const Out = enum { f32, bf16, f32_via_bf16, qk };
++const Rule = struct { suffix: []const u8, name: []const u8, out: Out };
++
++const rules = [_]Rule{
++    .{ .suffix = "attn_norm.weight", .name = "attn_norm", .out = .f32 },
++    .{ .suffix = "ffn_norm.weight", .name = "ffn_norm", .out = .f32 },
++    .{ .suffix = "hc_attn_fn", .name = "hc_attn.fn", .out = .f32 },
++    .{ .suffix = "hc_attn_base", .name = "hc_attn.base", .out = .f32 },
++    .{ .suffix = "hc_attn_scale", .name = "hc_attn.scale", .out = .f32 },
++    .{ .suffix = "hc_ffn_fn", .name = "hc_ffn.fn", .out = .f32 },
++    .{ .suffix = "hc_ffn_base", .name = "hc_ffn.base", .out = .f32 },
++    .{ .suffix = "hc_ffn_scale", .name = "hc_ffn.scale", .out = .f32 },
++    .{ .suffix = "attn.q_norm.weight", .name = "attn.q_norm", .out = .f32 },
++    .{ .suffix = "attn.kv_norm.weight", .name = "attn.kv_norm", .out = .f32 },
++    .{ .suffix = "attn.attn_sink", .name = "attn.sink", .out = .f32 },
++    .{ .suffix = "attn.compressor.norm.weight", .name = "attn.comp_norm", .out = .f32 },
++    .{ .suffix = "attn.indexer.k_norm.weight", .name = "attn.ix_knorm", .out = .f32 },
++    .{ .suffix = "attn.indexer.weights_proj.weight", .name = "attn.ix_wp", .out = .f32_via_bf16 },
++    .{ .suffix = "attn.wq_a.weight", .name = "attn.wq_a.plain", .out = .f32_via_bf16 },
++    .{ .suffix = "attn.compressor.wkv.weight", .name = "attn.comp_wkv.plain", .out = .f32_via_bf16 },
++    .{ .suffix = "attn.compressor.wgate.weight", .name = "attn.comp_wgate.plain", .out = .f32_via_bf16 },
++    .{ .suffix = "attn.indexer.wk.weight", .name = "attn.ix_wk.plain", .out = .f32_via_bf16 },
++    .{ .suffix = "attn.indexer.wq_b.weight", .name = "attn.ix_wq_b.plain", .out = .f32_via_bf16 },
++    .{ .suffix = "engram.wkv.weight", .name = "engram.wkv.plain", .out = .f32_via_bf16 },
++    .{ .suffix = "ffn.gate.weight", .name = "moe.gate", .out = .bf16 },
++    .{ .suffix = "ffn.gate.bias", .name = "moe.bias", .out = .f32 },
++    .{ .suffix = "engram.q_weight", .name = "engram.qk", .out = .qk },
++    .{ .suffix = "engram.k_weight", .name = "engram.qk", .out = .qk },
++};
++
++fn ruleOf(suffix: []const u8) ?Rule {
++    for (rules) |r| if (std.mem.eql(u8, r.suffix, suffix)) return r;
++    return null;
++}
++
++fn groupField(buf: []u8, proj: names.Proj, slice: u32, first_group: u32) ![]const u8 {
++    return switch (proj) {
++        .wq_a => "attn.wq_a",
++        .wkv => "attn.wkv",
++        .wq_b => "attn.wq_b",
++        .wo_a => std.fmt.bufPrint(buf, "attn.wo_a.{d}", .{slice - first_group}),
++        .wo_b => "attn.wo_b",
++        .comp_wkv => "attn.comp_wkv",
++        .comp_wgate => "attn.comp_wgate",
++        .ix_wq_b => "attn.ix_wq_b",
++        .ix_wk => "attn.ix_wk",
++        .shared_w1 => "moe.shared.0.w1",
++        .shared_w2 => "moe.shared.0.w2",
++        .shared_w3 => "moe.shared.0.w3",
++        .engram_wkv => "engram.wkv",
++    };
++}
++
++/// `cuda_weights.isPlainF32`: an fp32-named output stored on the device as bf16 bits.
++fn plainStored(name: []const u8, kind: named.Kind, len: usize) bool {
++    return kind == .f32 and (std.mem.endsWith(u8, name, ".plain") or std.mem.endsWith(u8, name, ".ix_wp")) and (len & 3) == 0;
++}
++
++fn dtypeOk(dt: pack_mod.DType) bool {
++    return dt == .f32 or dt == .bf16 or dt == .f16;
++}
++
++fn dtypeCode(dt: pack_mod.DType) !c_int {
++    return switch (dt) {
++        .f32 => 0,
++        .bf16 => 1,
++        .f16 => 2,
++        else => error.UnexpectedDtype,
++    };
++}
++
++/// TF_DSV41_GPU_LOAD (default on): the cache-miss loader assembles on the GPU; 0 falls back to the host arena path.
++pub fn enabled() !bool {
++    return @import("sys").environment.read(bool, "TF_DSV41_GPU_LOAD", true);
++}
++
++fn groupEligible(g: plan.GroupPlan) bool {
++    return g.form == .exl3;
++}
++
++fn layerEligible(l: *const plan.LayerPlan) bool {
++    for (l.groups) |g| if (!groupEligible(g)) return false;
++    for (l.experts) |x| if (x.form != .exl3) return false;
++    for (l.natives) |v| {
++        const suffix = v.name[l.prefix.len + 1 ..];
++        if (ruleOf(suffix) == null or !dtypeOk(v.info.dtype)) return false;
++    }
++    return true;
++}
++
++/// Whether this plan and pack can take the GPU direct loader (EXL3 groups and experts, known native forms, a folder pack).
++pub fn eligible(gpa: std.mem.Allocator, cfg: *const Config, pack: *const Pack, pl: *const plan.Plan) !bool {
++    _ = gpa;
++    if (!try enabled()) return false;
++    if (cfg.format != .exl3) return false;
++    if (pack.bound != null) return false;
++    if (pack.dir.len == 0 or pack.files.items.len == 0) return false;
++    if (pl.leftovers.len != 0 or pack.missing != 0) return false;
++    for (pl.layers) |*l| if (!layerEligible(l)) return false;
++    for (pl.top) |v| if (!dtypeOk(v.info.dtype)) return false;
++    if (pl.head) |h| if (!groupEligible(h)) return false;
++    if (pl.dspark) |d| {
++        if (!groupEligible(d.main_proj)) return false;
++        for (d.natives) |v| if (!dtypeOk(v.info.dtype)) return false;
++        if (d.confidence) |c| if (!dtypeOk(c.info.dtype)) return false;
++    }
++    return true;
++}
++
++// -- Loader state ---------------------------------------------------------------------------------------------
++
++const Range = struct { file: u32, lo: u64, hi: u64 };
++const Seg = struct {
++    file: u32,
++    lo: u64,
++    hi: u64,
++    /// aligned file offset of the read (host_off in the slab holds this byte)
++    base: u64,
++    read_len: usize,
++    host_off: usize,
++};
++const Section = struct {
++    layer: ?usize,
++    segments: []Seg,
++    host_bytes: usize,
++};
++const Slot = struct {
++    buf: ?cuda.HostBuffer = null,
++    dev: u64 = 0,
++    desc: ?cuda.HostBuffer = null,
++    op_dev: ?cuda.DeviceBuffer = null,
++    event: ?cuda.Event = null,
++    used: bool = false,
++    ops_cap: usize = 0,
++};
++const SrcSlice = struct {
++    info: pack_mod.Info,
++    off: u64,
++    len: u64,
++    count: u64,
++    dt: c_int,
++};
++const OpWriter = struct {
++    list: []CopyOp,
++    n: usize = 0,
++    chunks: u64 = 0,
++
++    fn push(w: *OpWriter, op: CopyOp) !void {
++        if (w.n >= w.list.len) return error.TooManyCopyOps;
++        w.list[w.n] = op;
++        w.n += 1;
++    }
++};
++
++const Loader = struct {
++    gpa: std.mem.Allocator,
++    io: std.Io,
++    d: *const cuda.Driver,
++    stream: cuda.Stream,
++    dense: dk.dense.Ops,
++    w: *weights_mod.Weights,
++    pack: *const Pack,
++    cfg: *const Config,
++    pl: *const plan.Plan,
++    rank: u32,
++    world: u32,
++    o_groups: u32,
++    engram_rank: u32,
++    engram_world: u32,
++    prep: std.heap.ArenaAllocator,
++    handles: []?direct.File = &.{},
++    slots: [2]Slot = .{ .{}, .{} },
++    sections: []Section = &.{},
++    pipe: ReadPipe = .{},
++
++    fn deinit(l: *Loader) void {
++        for (l.handles) |*h| if (h.*) |*f| f.close();
++        if (l.handles.len > 0) l.gpa.free(l.handles);
++        for (&l.slots) |*s| {
++            if (s.event) |*e| e.deinit();
++            if (s.op_dev) |*b| b.free();
++            if (s.desc) |*b| b.free();
++            if (s.buf) |*b| b.free();
++        }
++        l.prep.deinit();
++    }
++
++    fn now(l: *const Loader) i96 {
++        return std.Io.Clock.awake.now(l.io).toNanoseconds();
++    }
++
++    fn handleFor(l: *Loader, file: u32) !*direct.File {
++        if (l.handles[file] == null) {
++            const name = l.pack.files.items[file];
++            const pa = std.heap.page_allocator;
++            const path = try pa.allocSentinel(u8, l.pack.dir.len + 1 + name.len, 0);
++            defer pa.free(path[0..path.len]);
++            @memcpy(path[0..l.pack.dir.len], l.pack.dir);
++            path[l.pack.dir.len] = '/';
++            @memcpy(path[l.pack.dir.len + 1 ..][0..name.len], name);
++            l.handles[file] = try direct.File.open(path);
++        }
++        return &l.handles[file].?;
++    }
++
++    fn dstPtr(l: *const Loader, name: []const u8) !u64 {
++        const t = l.w.get(name) orelse return error.MissingOutput;
++        return t.ptr;
++    }
++
++    fn hostPtr(l: *const Loader, segs: []const Seg, slot_dev: u64, file: u32, abs: u64) !u64 {
++        _ = l;
++        for (segs) |s| {
++            if (s.file == file and abs >= s.lo and abs < s.hi) {
++                return slot_dev + @as(u64, @intCast(s.host_off)) + (abs - s.base);
++            }
++        }
++        return error.SourceNotRead;
++    }
++};
++
++fn nowAt(io: std.Io) i96 {
++    return std.Io.Clock.awake.now(io).toNanoseconds();
++}
++
++// -- Source ranges --------------------------------------------------------------------------------------------
++
++fn addTensorRange(l: *Loader, ranges: *std.ArrayList(Range), info: pack_mod.Info, off: u64, len: u64) !void {
++    if (len == 0) return;
++    const lo = try std.math.add(u64, info.start, off);
++    const hi = try std.math.add(u64, lo, len);
++    try ranges.append(l.gpa, .{ .file = info.file, .lo = lo, .hi = hi });
++}
++
++fn addSpanRange(l: *Loader, ranges: *std.ArrayList(Range), info: pack_mod.Info, span: @import("core").exl3_layout.Span) !void {
++    if (span.count == 0 or span.len == 0) return;
++    const first = span.at(0);
++    const last = try std.math.add(u64, span.at(span.count - 1), span.len);
++    try addTensorRange(l, ranges, info, first, last - first);
++}
++
++/// The stored byte slice a native tensor reads: its TP slice, and for a plain Engram projection its row shard.
++fn nativeSlice(l: *const Loader, v: plan.NativePlan, out_name: []const u8) !SrcSlice {
++    const info = v.info;
++    const rows: u64 = if (info.shape[0] != 0) info.shape[0] else 1;
++    const row_bytes: u64 = info.nbytes / rows;
++    var off: u64 = 0;
++    var len: u64 = v.bytes;
++    switch (v.slice) {
++        .whole => {},
++        .vocab_rows => {
++            const part = try partition.share(@intCast(info.shape[0]), l.rank, l.world);
++            off = row_bytes * part.lo;
++            len = row_bytes * part.len;
++        },
++        .heads => {
++            const part = try partition.outputShare(@intCast(info.shape[0]), l.o_groups, l.rank, l.world);
++            off = row_bytes * part.lo;
++            len = row_bytes * part.len;
++        },
++    }
++    const engram_slice = l.engram_world > 1 and v.slice == .whole and info.rank == 2 and std.mem.endsWith(u8, out_name, ".engram.wkv.plain");
++    if (engram_slice) {
++        const part = try partition.share(@intCast(info.shape[0]), l.engram_rank, l.engram_world);
++        off += row_bytes * part.lo;
++        len = row_bytes * part.len;
++    }
++    const size = info.dtype.size();
++    if (size == 0 or len % size != 0) return error.UnexpectedTensor;
++    return .{ .info = info, .off = off, .len = len, .count = len / size, .dt = try dtypeCode(info.dtype) };
++}
++
++fn collectPartRanges(l: *Loader, ranges: *std.ArrayList(Range), prefix: []const u8, p: @import("core").exl3_layout.Part) !void {
++    var buf: [256]u8 = undefined;
++    try addSpanRange(l, ranges, try l.pack.need(try std.fmt.bufPrint(&buf, "{s}.trellis", .{prefix})), p.trellis);
++    try addSpanRange(l, ranges, try l.pack.need(try std.fmt.bufPrint(&buf, "{s}.suh", .{prefix})), p.suh);
++    try addSpanRange(l, ranges, try l.pack.need(try std.fmt.bufPrint(&buf, "{s}.svh", .{prefix})), p.svh);
++}
++
++fn collectGroupRanges(l: *Loader, ranges: *std.ArrayList(Range), g: plan.GroupPlan) !void {
++    try collectPartRanges(l, ranges, g.prefix, g.form.exl3.part);
++}
++
++fn collectLayerRanges(l: *Loader, ranges: *std.ArrayList(Range), lyr: *const plan.LayerPlan) !void {
++    var eb: [192]u8 = undefined;
++    for (lyr.groups) |g| try collectGroupRanges(l, ranges, g);
++    for (lyr.natives) |v| {
++        const suffix = v.name[lyr.prefix.len + 1 ..];
++        const rule = ruleOf(suffix) orelse return error.UnnamedNative;
++        const out_name = if (rule.out == .qk) "engram.qk" else try std.fmt.bufPrint(&eb, "L{d}.{s}", .{ lyr.index, rule.name });
++        const s = try nativeSlice(l, v, out_name);
++        try addTensorRange(l, ranges, s.info, s.off, s.len);
++    }
++    for (lyr.experts) |x| {
++        const ex = x.form.exl3;
++        for (ex.parts, ex.prefixes) |p, prefix| try collectPartRanges(l, ranges, prefix, p);
++    }
++}
++
++fn collectTopRanges(l: *Loader, ranges: *std.ArrayList(Range)) !void {
++    for (l.pl.top) |v| {
++        const out_name = if (std.mem.eql(u8, v.name, "embed.weight")) "embed" else "norm";
++        const s = try nativeSlice(l, v, out_name);
++        try addTensorRange(l, ranges, s.info, s.off, s.len);
++    }
++    if (l.pl.head) |h| try collectGroupRanges(l, ranges, h);
++    if (l.pl.dspark) |d| {
++        try collectGroupRanges(l, ranges, d.main_proj);
++        for (d.natives) |v| {
++            const s = try nativeSlice(l, v, "dspark");
++            try addTensorRange(l, ranges, s.info, s.off, s.len);
++        }
++        if (d.confidence) |c| {
++            const s = try nativeSlice(l, c, "dspark.conf");
++            try addTensorRange(l, ranges, s.info, s.off, s.len);
++        }
++    }
++}
++
++fn lessRange(_: void, a: Range, b: Range) bool {
++    if (a.file != b.file) return a.file < b.file;
++    if (a.lo != b.lo) return a.lo < b.lo;
++    return a.hi < b.hi;
++}
++
++fn makeSection(l: *Loader, ranges: []Range) !Section {
++    if (ranges.len == 0) return .{ .layer = null, .segments = &.{}, .host_bytes = 0 };
++    std.mem.sort(Range, ranges, {}, lessRange);
++    var merged: std.ArrayList(Range) = .empty;
++    defer merged.deinit(l.gpa);
++    for (ranges) |r| {
++        if (r.hi <= r.lo) continue;
++        if (merged.items.len > 0) {
++            const c = &merged.items[merged.items.len - 1];
++            if (c.file == r.file and r.lo <= c.hi + merge_gap) {
++                c.hi = @max(c.hi, r.hi);
++                continue;
++            }
++        }
++        try merged.append(l.gpa, r);
++    }
++    var segs: std.ArrayList(Seg) = .empty;
++    defer segs.deinit(l.gpa);
++    var host_off: usize = 0;
++    const alignment = direct.alignment;
++    for (merged.items) |r| {
++        const base = std.mem.alignBackward(u64, r.lo, alignment);
++        const end = std.mem.alignForward(u64, r.hi, alignment);
++        const read_len: usize = @intCast(end - base);
++        try segs.append(l.gpa, .{ .file = r.file, .lo = r.lo, .hi = r.hi, .base = base, .read_len = read_len, .host_off = host_off });
++        host_off = std.mem.alignForward(usize, host_off + read_len, alignment);
++    }
++    return .{ .layer = null, .segments = try l.prep.allocator().dupe(Seg, segs.items), .host_bytes = host_off };
++}
++
++fn estimateLayerOps(l: *const plan.LayerPlan) usize {
++    var n: usize = l.groups.len * 3 + 16;
++    for (l.experts) |x| {
++        if (x.form == .exl3) n += x.form.exl3.layout.count() * 3;
++    }
++    return n;
++}
++
++fn estimateTopOps(pl: *const plan.Plan) usize {
++    var n: usize = 16;
++    if (pl.head != null) n += 3;
++    if (pl.dspark != null) n += 3;
++    return n;
++}
++
++// -- Descriptor building --------------------------------------------------------------------------------------
++
++fn addSpanOp(l: *Loader, ops: *OpWriter, segs: []const Seg, slot_dev: u64, dst: u64, info: pack_mod.Info, span: @import("core").exl3_layout.Span) !void {
++    if (span.count == 0 or span.len == 0) return;
++    const bytes = try std.math.mul(u64, span.len, span.count);
++    if (bytes == 0) return;
++    const src = try l.hostPtr(segs, slot_dev, info.file, try std.math.add(u64, info.start, span.offset));
++    const contiguous = span.count <= 1;
++    const cc = (bytes + chunk - 1) / chunk;
++    const op: CopyOp = .{
++        .src = src,
++        .dst = dst,
++        .bytes = bytes,
++        .run_len = if (contiguous) bytes else span.len,
++        .run_stride = if (contiguous) 0 else span.stride,
++        .chunk_start = ops.chunks,
++        .chunk_count = cc,
++    };
++    try ops.push(op);
++    ops.chunks += cc;
++}
++
++fn groupPartOp(l: *Loader, ops: *OpWriter, segs: []const Seg, slot_dev: u64, base: []const u8, pfx: []const u8, part: []const u8, span: @import("core").exl3_layout.Span) !void {
++    if (span.count == 0 or span.len == 0) return;
++    var tb: [256]u8 = undefined;
++    var sb: [256]u8 = undefined;
++    const out_name = try std.fmt.bufPrint(&tb, "{s}.{s}", .{ base, part });
++    const info = try l.pack.need(try std.fmt.bufPrint(&sb, "{s}.{s}", .{ pfx, part }));
++    try addSpanOp(l, ops, segs, slot_dev, try l.dstPtr(out_name), info, span);
++}
++
++fn groupOps(l: *Loader, ops: *OpWriter, segs: []const Seg, slot_dev: u64, base: []const u8, g: plan.GroupPlan) !void {
++    const p = g.form.exl3.part;
++    try groupPartOp(l, ops, segs, slot_dev, base, g.prefix, "trellis", p.trellis);
++    try groupPartOp(l, ops, segs, slot_dev, base, g.prefix, "suh", p.suh);
++    try groupPartOp(l, ops, segs, slot_dev, base, g.prefix, "svh", p.svh);
++}
++
++fn launchNative(l: *Loader, segs: []const Seg, slot_dev: u64, out_name: []const u8, s: SrcSlice, src2: u64, dt2: c_int, out_kind: c_int) !void {
++    const dp = try l.dstPtr(out_name);
++    const sp = try l.hostPtr(segs, slot_dev, s.info.file, try std.math.add(u64, s.info.start, s.off));
++    try l.dense.directNative(sp, dp, @intCast(s.count), src2, s.dt, dt2, out_kind);
++}
++
++fn layerNativeOps(l: *Loader, ops: *OpWriter, segs: []const Seg, slot_dev: u64, lyr: *const plan.LayerPlan) !void {
++    _ = ops;
++    var ob: [192]u8 = undefined;
++    var pending_q: ?SrcSlice = null;
++    for (lyr.natives) |v| {
++        const suffix = v.name[lyr.prefix.len + 1 ..];
++        const rule = ruleOf(suffix) orelse return error.UnnamedNative;
++        const out_name = try std.fmt.bufPrint(&ob, "L{d}.{s}", .{ lyr.index, rule.name });
++        if (rule.out == .qk) {
++            const s = try nativeSlice(l, v, out_name);
++            if (std.mem.endsWith(u8, suffix, "q_weight")) {
++                pending_q = s;
++                continue;
++            }
++            const q = pending_q orelse return error.EngramHalf;
++            pending_q = null;
++            if (q.count != s.count) return error.UnexpectedTensor;
++            const qp = try l.hostPtr(segs, slot_dev, q.info.file, try std.math.add(u64, q.info.start, q.off));
++            const kp = try l.hostPtr(segs, slot_dev, s.info.file, try std.math.add(u64, s.info.start, s.off));
++            const dp = try l.dstPtr(out_name);
++            try l.dense.directNative(qp, dp, @intCast(q.count), kp, q.dt, s.dt, 4);
++            continue;
++        }
++        const s = try nativeSlice(l, v, out_name);
++        const out_kind: c_int = switch (rule.out) {
++            .bf16 => 1,
++            .f32 => 0,
++            .f32_via_bf16 => if (plainStored(out_name, .f32, @intCast(4 * s.count))) 3 else 2,
++            .qk => unreachable,
++        };
++        try launchNative(l, segs, slot_dev, out_name, s, 0, 0, out_kind);
++    }
++    if (pending_q != null) return error.EngramHalf;
++}
++
++fn layerOps(l: *Loader, ops: *OpWriter, segs: []const Seg, slot_dev: u64, lyr: *const plan.LayerPlan) !void {
++    var fb: [32]u8 = undefined;
++    var nb: [192]u8 = undefined;
++    const first_group = (try partition.outputGroups(l.o_groups, l.rank, l.world)).lo;
++    for (lyr.groups) |g| {
++        const base = try std.fmt.bufPrint(&nb, "L{d}.{s}", .{ lyr.index, try groupField(&fb, g.proj, g.slice, first_group) });
++        try groupOps(l, ops, segs, slot_dev, base, g);
++    }
++    try layerNativeOps(l, ops, segs, slot_dev, lyr);
++    for (&lyr.experts, [_][]const u8{ "w1", "w2", "w3" }) |*xp, wname| {
++        const ex = xp.form.exl3;
++        const lay = &ex.layout;
++        const ecount = lay.count();
++        if (ecount == 0) return error.NoExperts;
++        const kpart: usize = 32 * @as(usize, lay.k_tiles);
++        const npart: usize = 32 * @as(usize, lay.n_tiles);
++        var tb: [256]u8 = undefined;
++        var sb: [256]u8 = undefined;
++        const tname = try std.fmt.bufPrint(&tb, "L{d}.moe.{s}.{s}", .{ lyr.index, wname, if (lay.kind == .stack) "trellis" else "data" });
++        const tr_dst = try l.dstPtr(tname);
++        const suh_dst = try l.dstPtr(try std.fmt.bufPrint(&tb, "L{d}.moe.{s}.suh", .{ lyr.index, wname }));
++        const svh_dst = try l.dstPtr(try std.fmt.bufPrint(&tb, "L{d}.moe.{s}.svh", .{ lyr.index, wname }));
++        for (ex.parts, ex.prefixes, 0..) |p, prefix, e| {
++            const info_t = try l.pack.need(try std.fmt.bufPrint(&sb, "{s}.trellis", .{prefix}));
++            try addSpanOp(l, ops, segs, slot_dev, tr_dst + lay.byteOffset(e), info_t, p.trellis);
++            const info_u = try l.pack.need(try std.fmt.bufPrint(&sb, "{s}.suh", .{prefix}));
++            try addSpanOp(l, ops, segs, slot_dev, suh_dst + @as(u64, e) * kpart, info_u, p.suh);
++            const info_v = try l.pack.need(try std.fmt.bufPrint(&sb, "{s}.svh", .{prefix}));
++            try addSpanOp(l, ops, segs, slot_dev, svh_dst + @as(u64, e) * npart, info_v, p.svh);
++        }
++    }
++}
++
++fn topNativeOp(l: *Loader, segs: []const Seg, slot_dev: u64, out_name: []const u8, v: plan.NativePlan, out_kind: c_int) !void {
++    const s = try nativeSlice(l, v, out_name);
++    try launchNative(l, segs, slot_dev, out_name, s, 0, 0, out_kind);
++}
++
++fn topOps(l: *Loader, ops: *OpWriter, segs: []const Seg, slot_dev: u64) !void {
++    for (l.pl.top) |v| {
++        if (std.mem.eql(u8, v.name, "embed.weight")) {
++            try topNativeOp(l, segs, slot_dev, "embed", v, 1);
++        } else {
++            try topNativeOp(l, segs, slot_dev, "norm", v, 0);
++        }
++    }
++    if (l.pl.head) |h| try groupOps(l, ops, segs, slot_dev, "head", h);
++    if (l.pl.dspark) |d| {
++        try groupOps(l, ops, segs, slot_dev, "dspark.main_proj", d.main_proj);
++        const out_names = [_][]const u8{ "dspark.main_norm", "dspark.norm", "dspark.markov.w1", "dspark.markov.w2" };
++        const outs = [_]c_int{ 0, 0, 1, 1 };
++        for (d.natives, out_names, outs) |v, nm, okind| try topNativeOp(l, segs, slot_dev, nm, v, okind);
++        if (d.confidence) |c| try topNativeOp(l, segs, slot_dev, "dspark.conf", c, 0);
++    }
++}
++
++// -- Per-section load -----------------------------------------------------------------------------------------
++
++fn allocOutputs(l: *Loader, sec: *const Section, stats: *Stats) !void {
++    const ts0 = l.now();
++    var arena = std.heap.ArenaAllocator.init(l.gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var schema: named.Builder = .{ .gpa = a, .io = l.io, .pack = l.pack, .metadata_only = true };
++    defer schema.deinit();
++    if (sec.layer) |li| {
++        try schema.layer(&l.pl.layers[li], l.o_groups, l.rank, l.world);
++    } else {
++        try schema.top(l.pl);
++        try schema.dspark(l.pl);
++    }
++    const ts1 = l.now();
++    const specs = try a.alloc(weights_mod.Weights.DirectOut, schema.out.items.len);
++    for (schema.out.items, specs) |n, *sp| {
++        var shape = n.shape;
++        var len: usize = n.kind.size();
++        for (n.shape[0..n.rank]) |d| len = try std.math.mul(usize, len, d);
++        if (n.kind == .f32 and n.rank == 2 and std.mem.endsWith(u8, n.name, ".engram.wkv.plain") and l.engram_world > 1) {
++            const part = try partition.share(@intCast(n.shape[0]), l.engram_rank, l.engram_world);
++            const rows: usize = if (n.shape[0] != 0) n.shape[0] else 1;
++            shape[0] = part.len;
++            len = try std.math.mul(usize, len / rows, part.len);
++        }
++        if (plainStored(n.name, n.kind, len)) len /= 2;
++        sp.* = .{ .name = n.name, .kind = n.kind, .shape = shape, .rank = n.rank, .len = len };
++    }
++    const ts2 = l.now();
++    try l.w.allocDirect(l.d, specs);
++    const ts3 = l.now();
++    stats.schema_ns += ts1 - ts0;
++    stats.specs_ns += ts2 - ts1;
++    stats.alloc_ns += ts3 - ts2;
++    stats.max_alloc_ns = @max(stats.max_alloc_ns, ts3 - ts0);
++}
++
++fn readSeg(l: *Loader, slot: *Slot, seg: Seg) !void {
++    const h = try l.handleFor(seg.file);
++    const base = slot.buf.?.bytes.ptr + seg.host_off;
++    if (@intFromPtr(base) % direct.alignment != 0) return error.BadHostAlignment;
++    const p: [*]align(direct.alignment) u8 = @alignCast(base);
++    const buf: direct.Buffer = p[0..seg.read_len];
++    const want: usize = @intCast(seg.hi - seg.lo);
++    _ = try h.read(buf, seg.lo, want);
++}
++
++// -- The reader thread ----------------------------------------------------------------------------------------
++// The disk is the slow part (about 12 GB/s: ~230 ms a section), the device allocations cost ~60 ms a section and
++// the GPU copy ~20 ms: one thread streams each section into the slab of its slot while the main thread allocates
++// the next section's outputs and launches the copy of the one before. `allow` keeps the reader off a slab the
++// GPU is still copying out of; `done` says a section's bytes are in its slab.
++
++const ReadPipe = struct {
++    mutex: std.Io.Mutex = .init,
++    cond: std.Io.Condition = .init,
++    allow: usize = 0, // sections 0..allow-1 may be read
++    done: usize = 0, // sections 0..done-1 sit in their slabs
++    stop: bool = false,
++    err: ?anyerror = null,
++    read_ns: i96 = 0,
++    max_read_ns: i96 = 0,
++    read_bytes: u64 = 0,
++};
++
++var pipe_io: std.Io.Threaded = .init_single_threaded;
++
++fn pipeLock(p: *ReadPipe) void {
++    p.mutex.lockUncancelable(pipe_io.io());
++}
++fn pipeUnlock(p: *ReadPipe) void {
++    p.mutex.unlock(pipe_io.io());
++}
++fn pipeWait(p: *ReadPipe) void {
++    p.cond.waitUncancelable(pipe_io.io(), &p.mutex);
++}
++fn pipeWake(p: *ReadPipe) void {
++    p.cond.broadcast(pipe_io.io());
++}
++
++fn readerMain(l: *Loader) void {
++    const n = l.sections.len;
++    var k: usize = 0;
++    while (k < n) {
++        pipeLock(&l.pipe);
++        while (!l.pipe.stop and l.pipe.allow <= k) pipeWait(&l.pipe);
++        if (l.pipe.stop) {
++            pipeUnlock(&l.pipe);
++            return;
++        }
++        pipeUnlock(&l.pipe);
++        const slot = &l.slots[k & 1];
++        const t0 = l.now();
++        var failed: ?anyerror = null;
++        for (l.sections[k].segments) |seg| readSeg(l, slot, seg) catch |e| {
++            failed = e;
++            break;
++        };
++        const t1 = l.now();
++        pipeLock(&l.pipe);
++        if (failed) |e| {
++            l.pipe.err = e;
++            pipeWake(&l.pipe);
++            pipeUnlock(&l.pipe);
++            return;
++        }
++        l.pipe.read_ns += t1 - t0;
++        l.pipe.max_read_ns = @max(l.pipe.max_read_ns, t1 - t0);
++        for (l.sections[k].segments) |seg| l.pipe.read_bytes += seg.hi - seg.lo;
++        l.pipe.done = k + 1;
++        pipeWake(&l.pipe);
++        pipeUnlock(&l.pipe);
++        k += 1;
++    }
++}
++
++fn launchSection(l: *Loader, sec: *const Section, slot_idx: usize, stats: *Stats) !void {
++    const slot = &l.slots[slot_idx];
++    const t2 = l.now();
++    const list_ptr: [*]CopyOp = @ptrCast(@alignCast(slot.desc.?.bytes.ptr));
++    var ops: OpWriter = .{ .list = list_ptr[0..slot.ops_cap], .n = 0, .chunks = 0 };
++    if (sec.layer) |li| {
++        try layerOps(l, &ops, sec.segments, slot.dev, &l.pl.layers[li]);
++    } else {
++        try topOps(l, &ops, sec.segments, slot.dev);
++    }
++    const t3 = l.now();
++    stats.ops_ns += t3 - t2;
++    if (ops.n > 0) {
++        const bytes = ops.n * @sizeOf(CopyOp);
++        try l.d.check(l.d.api.cuMemcpyHtoDAsync_v2(slot.op_dev.?.ptr, slot.desc.?.bytes.ptr, bytes, l.stream.handle), "cuMemcpyHtoDAsync");
++        const t4 = l.now();
++        stats.htod_ns += t4 - t3;
++        try l.dense.directCopy(slot.op_dev.?.ptr, ops.n, @intCast(ops.chunks));
++        const t5 = l.now();
++        stats.launch_ns += t5 - t4;
++        stats.copy_ops += ops.n;
++    }
++    try slot.event.?.record(l.stream);
++    slot.used = true;
++    stats.sections += 1;
++}
++
++fn initSlots(l: *Loader, max_host: usize, max_ops: usize) !void {
++    const host_cap = @max(max_host, 4096);
++    const op_bytes = @max(max_ops * @sizeOf(CopyOp) + 4096, 4096);
++    for (&l.slots) |*s| {
++        s.buf = try cuda.HostBuffer.allocMappedWriteCombined(l.d, host_cap);
++        s.dev = try s.buf.?.device();
++        s.desc = try cuda.HostBuffer.allocMapped(l.d, op_bytes);
++        s.op_dev = try cuda.DeviceBuffer.alloc(l.d, op_bytes);
++        s.event = try cuda.Event.init(l.d, false);
++        s.ops_cap = max_ops;
++        s.used = false;
++    }
++}
++
++/// Loads every layer and the top (head, embedding, DSpark) from the raw pack on the GPU. The weights map is filled
++/// exactly as the host image path fills it; the caller then treats it as an ordinary completed load.
++pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: cuda.Stream, dense: dk.dense.Ops, w: *weights_mod.Weights, pack: *const Pack, cfg: *const Config, pl: *const plan.Plan, rank: u32, world: u32) !Stats {
++    const t_start = nowAt(io);
++    var stats: Stats = .{};
++    var l: Loader = .{
++        .gpa = gpa,
++        .io = io,
++        .d = d,
++        .stream = stream,
++        .dense = dense,
++        .w = w,
++        .pack = pack,
++        .cfg = cfg,
++        .pl = pl,
++        .rank = rank,
++        .world = world,
++        .o_groups = cfg.o_groups,
++        .engram_rank = w.engram_shard_rank,
++        .engram_world = w.engram_shard_world,
++        .prep = std.heap.ArenaAllocator.init(gpa),
++    };
++    defer l.deinit();
++    l.handles = try gpa.alloc(?direct.File, pack.files.items.len);
++    for (l.handles) |*h| h.* = null;
++
++    const t_plan0 = t_start;
++    // Plan every layer's and the top's source segments and the widest slab/descriptor needs.
++    l.sections = try l.prep.allocator().alloc(Section, pl.layers.len + 1);
++    var ranges: std.ArrayList(Range) = .empty;
++    defer ranges.deinit(gpa);
++    var max_host: usize = 0;
++    var max_ops: usize = 0;
++    for (pl.layers, 0..) |*lyr, i| {
++        ranges.clearRetainingCapacity();
++        try collectLayerRanges(&l, &ranges, lyr);
++        var sec = try makeSection(&l, ranges.items);
++        sec.layer = i;
++        l.sections[i] = sec;
++        max_host = @max(max_host, sec.host_bytes);
++        max_ops = @max(max_ops, estimateLayerOps(lyr));
++    }
++    {
++        ranges.clearRetainingCapacity();
++        try collectTopRanges(&l, &ranges);
++        const sec = try makeSection(&l, ranges.items);
++        l.sections[pl.layers.len] = .{ .layer = null, .segments = sec.segments, .host_bytes = sec.host_bytes };
++        max_host = @max(max_host, sec.host_bytes);
++        max_ops = @max(max_ops, estimateTopOps(pl));
++    }
++    const t_plan1 = l.now();
++    stats.plan_ns = t_plan1 - t_plan0;
++    try initSlots(&l, max_host, max_ops);
++    const t_init1 = l.now();
++    stats.init_ns = t_init1 - t_plan1;
++
++    // One thread streams the sections off disk into their slabs; this thread allocates each section's device
++    // outputs while the reader works on the next one and the GPU copies the one before out of the other slab.
++    const nsec = l.sections.len;
++    l.pipe.allow = @min(2, nsec);
++    const reader = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, readerMain, .{&l});
++    var joined = false;
++    errdefer {
++        if (!joined) {
++            pipeLock(&l.pipe);
++            l.pipe.stop = true;
++            l.pipe.allow = nsec;
++            pipeWake(&l.pipe);
++            pipeUnlock(&l.pipe);
++            reader.join();
++        }
++    }
++    try allocOutputs(&l, &l.sections[0], &stats);
++    for (l.sections, 0..) |*sec, i| {
++        const tw0 = l.now();
++        pipeLock(&l.pipe);
++        while (l.pipe.done <= i and l.pipe.err == null) pipeWait(&l.pipe);
++        const perr = l.pipe.err;
++        const ready = l.pipe.done > i;
++        pipeUnlock(&l.pipe);
++        stats.wait_ns += l.now() - tw0;
++        if (perr) |e| return e;
++        if (!ready) return error.ReadStopped;
++        try launchSection(&l, sec, i & 1, &stats);
++        // The slot can be refilled once the copy just launched (the GPU's last reader of it) is done.
++        if (i + 2 < nsec) {
++            try l.slots[i & 1].event.?.synchronize();
++            pipeLock(&l.pipe);
++            l.pipe.allow = i + 3;
++            pipeWake(&l.pipe);
++            pipeUnlock(&l.pipe);
++        }
++        if (i + 1 < nsec) try allocOutputs(&l, &l.sections[i + 1], &stats);
++    }
++    reader.join();
++    joined = true;
++    const t_wait0 = l.now();
++    try stream.synchronize();
++    const t_end = l.now();
++    stats.final_ns = t_end - t_wait0;
++    stats.read_ns = l.pipe.read_ns;
++    stats.max_read_ns = l.pipe.max_read_ns;
++    stats.read_bytes = l.pipe.read_bytes;
++    stats.total_ns = nowAt(io) - t_start;
++    return stats;
++}
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index d4d87373..1eb677b2 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -11,8 +11,10 @@ const plan = @import("plan.zig");
+ const named = @import("named.zig");
+ const load = @import("cuda_weights.zig");
+ const prepared = @import("prepared.zig");
++const cuda_direct = @import("cuda_direct_load.zig");
+ const buffers = @import("buffers.zig");
+ const forms = @import("forms.zig");
++const forms_gpu = @import("forms_gpu.zig");
+ const forms_inplace = @import("forms_inplace.zig");
+ const ex_stacks = @import("ex_stacks.zig");
+ const longpf = @import("longpf.zig");
+@@ -43,7 +45,7 @@ pub const asset_names = struct {
+     pub const rope = "rope.bin";
+     pub const token_map = "engram-token-map.bin";
+     pub const aot = "aot";
+-    pub const unset = "TF_DSV41_ASSETS: the dir with " ++ rope ++ ", " ++ token_map ++ " and " ++ aot ++ "/ (cuda_model.zig)";
++    pub const unset = "TF_DSV41_ASSETS: the dir with " ++ token_map ++ " and " ++ aot ++ "/ (cuda_model.zig); " ++ rope ++ " is generated in memory";
+ };
+ 
+ pub const Options = struct {
+@@ -222,6 +224,77 @@ pub const Model = struct {
+         if (m.ctx.synchronize()) |_| m.session.bootFailed(err) else |_| {}
+     }
+ 
++    /// Bump allocator over one page-locked HostBuffer: prepared images are O_DIRECT-read into it and
++    /// `Weights.uploadPinned` DMAs them straight to the device (no host staging copy in between).
++    const PinnedArena = struct {
++        d: *const cuda.Driver,
++        cap: usize,
++        buf: ?cuda.HostBuffer = null,
++        used: usize = 0,
++
++        fn reset(a: *PinnedArena) !void {
++            if (a.buf == null) a.buf = try cuda.HostBuffer.allocWriteCombined(a.d, a.cap);
++            a.used = 0;
++        }
++        fn deinit(a: *PinnedArena) void {
++            if (a.buf) |*b| b.free();
++            a.* = undefined;
++        }
++        fn allocator(a: *PinnedArena) std.mem.Allocator {
++            return .{ .ptr = a, .vtable = &vtable };
++        }
++        fn cast(ctx: *anyopaque) *PinnedArena {
++            return @ptrCast(@alignCast(ctx));
++        }
++        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
++            const a = cast(ctx);
++            const b = a.buf orelse return null;
++            const start = std.mem.alignForward(usize, a.used, alignment.toByteUnits());
++            if (start > a.cap or len > a.cap - start) return null;
++            a.used = start + len;
++            return b.bytes.ptr + start;
++        }
++        fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
++            return false;
++        }
++        fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
++            return null;
++        }
++        fn free(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize) void {}
++        const vtable: std.mem.Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
++    };
++
++    /// Bytes one prepared image needs in a pinned slab: each tensor rounded up as `prepared.readInto` allocates it.
++    fn imageSpan(schema: *const named.Builder) !usize {
++        var total: usize = 0;
++        for (schema.out.items) |n| {
++            var elems: usize = 1;
++            for (n.shape[0..n.rank]) |d| elems = try std.math.mul(usize, elems, d);
++            const span = std.mem.alignForward(usize, try std.math.mul(usize, elems, n.kind.size()), 4096);
++            total = try std.math.add(usize, total, span);
++        }
++        return total;
++    }
++
++    /// The largest image among the layers and top: the pinned slab size both slots share.
++    fn slabBytes(m: *const Model, gpa: std.mem.Allocator, io: std.Io, world: u32) !usize {
++        var cap: usize = 0;
++        for (m.pl.layers) |*l| {
++            var schema: named.Builder = .{ .gpa = gpa, .io = io, .pack = &m.pack, .metadata_only = true };
++            defer schema.deinit();
++            try schema.layer(l, m.cfg.o_groups, m.tcfg.rank, world);
++            cap = @max(cap, try imageSpan(&schema));
++        }
++        {
++            var schema: named.Builder = .{ .gpa = gpa, .io = io, .pack = &m.pack, .metadata_only = true };
++            defer schema.deinit();
++            try schema.top(&m.pl);
++            try schema.dspark(&m.pl);
++            cap = @max(cap, try imageSpan(&schema));
++        }
++        return cap;
++    }
++
+     /// `open` from the session up: the pack, weights, forward, buffers, assets and serving parts of this rank.
+     fn boot(m: *Model, gpa: std.mem.Allocator, io: std.Io, pack_dir: []const u8, assets: []const u8, o: Options) !void {
+         const a = m.arena.allocator();
+@@ -262,36 +335,133 @@ pub const Model = struct {
+         defer if (cache) |*c| c.deinit();
+         var t_build: i96 = 0;
+         var t_upload: i96 = 0;
++        var direct_stats: ?cuda_direct.Stats = null;
+         const t_load = std.Io.Clock.awake.now(io).toNanoseconds();
+         const readers = try @import("core").checkpoint_read_ahead.optInReaders();
+-        for (m.pl.layers, 0..) |*l, i| {
+-            var reading: @import("core").checkpoint_read_ahead.Scope = .{};
+-            defer reading.deinit();
+-            var b: named.Builder = .{ .gpa = gpa, .io = io, .pack = &m.pack };
++        if (cache) |*c| {
++            // Each layer's images live in a per-slot page-locked slab reset per layer: the same pages are
++            // reused every layer, each tensor is read in place with O_DIRECT into its rounded buffer, and
++            // the next layer's read runs while this layer uploads. uploadPinned DMAs the image straight
++            // from the slab to the device (no staging copy in between).
++            const Slot = struct { arena: std.heap.ArenaAllocator, img: named.Builder, pin: PinnedArena, pinned: bool = false };
++            const Filled = struct { hit: bool, ns: i96 };
++            const Loader = struct {
++                cache: *prepared.Cache,
++                pack: *Pack,
++                cfg: *const Config,
++                io: std.Io,
++                rank: u32,
++                world: u32,
++                gpa: std.mem.Allocator,
++
++                fn fill(l: *const @This(), slot: *Slot, lyr: *const plan.LayerPlan, i: usize) anyerror!Filled {
++                    try slot.pin.reset();
++                    slot.pinned = true;
++                    slot.img = .{ .gpa = slot.pin.allocator(), .io = l.io, .pack = l.pack };
++                    var tag_buf: [16]u8 = undefined;
++                    const tag = try std.fmt.bufPrint(&tag_buf, "L{d}", .{i});
++                    var schema: named.Builder = .{ .gpa = l.gpa, .io = l.io, .pack = l.pack, .metadata_only = true };
++                    defer schema.deinit();
++                    try schema.layer(lyr, l.cfg.o_groups, l.rank, l.world);
++                    const t0 = std.Io.Clock.awake.now(l.io).toNanoseconds();
++                    const hit = try l.cache.getIn(&slot.img, tag, schema.out.items, .{ .page_slab = true });
++                    if (!hit) {
++                        // a miss rebuilds from the pack into the pageable arena and uploads through staging
++                        slot.pinned = false;
++                        _ = slot.arena.reset(.retain_capacity);
++                        slot.img = .{ .gpa = slot.arena.allocator(), .io = l.io, .pack = l.pack };
++                    }
++                    return .{ .hit = hit, .ns = std.Io.Clock.awake.now(l.io).toNanoseconds() - t0 };
++                }
++            };
++            const slab_cap = try m.slabBytes(gpa, io, world) + (1 << 20);
++            var slots: [2]Slot = .{
++                .{ .arena = std.heap.ArenaAllocator.init(gpa), .img = undefined, .pin = .{ .d = &m.driver, .cap = slab_cap } },
++                .{ .arena = std.heap.ArenaAllocator.init(gpa), .img = undefined, .pin = .{ .d = &m.driver, .cap = slab_cap } },
++            };
++            defer for (&slots) |*s| {
++                s.pin.deinit();
++                s.arena.deinit();
++            };
++            for (&slots) |*s| try s.pin.reset();
++            const loader: Loader = .{ .cache = c, .pack = &m.pack, .cfg = &m.cfg, .io = io, .rank = m.tcfg.rank, .world = world, .gpa = gpa };
++            const n_layers = m.pl.layers.len;
++            var cur: ?Filled = null;
++            if (n_layers > 0) cur = try loader.fill(&slots[0], &m.pl.layers[0], 0);
++            var inflight: ?std.Io.Future(anyerror!Filled) = null;
++            errdefer if (inflight) |*f| {
++                if (f.cancel(io)) |_| {} else |_| {}
++            };
++            for (m.pl.layers, 0..) |*l, i| {
++                var reading: @import("core").checkpoint_read_ahead.Scope = .{};
++                defer reading.deinit();
++                const slot = &slots[i & 1];
++                var tag_buf: [16]u8 = undefined;
++                const tag = try std.fmt.bufPrint(&tag_buf, "L{d}", .{i});
++                if (cur == null) cur = try loader.fill(slot, l, i);
++                const got = cur.?;
++                cur = null;
++                const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
++                if (!got.hit) {
++                    reading = try @import("cuda_load_prefetch.zig").begin(gpa, io, &m.pack, &m.cfg, l.index, readers);
++                    try slot.img.layer(l, m.cfg.o_groups, m.tcfg.rank, world);
++                    _ = try reading.check();
++                    c.put(&slot.img, tag) catch |e| if (!quiet) std.log.warn("dsv41 prepared: {s} not written ({t})", .{ tag, e });
++                }
++                const t1 = std.Io.Clock.awake.now(io).toNanoseconds();
++                // the next layer's read starts now so it runs under this layer's upload
++                if (got.hit and i + 1 < n_layers) {
++                    if (io.concurrent(Loader.fill, .{ &loader, &slots[(i + 1) & 1], &m.pl.layers[i + 1], i + 1 })) |f| {
++                        inflight = f;
++                    } else |_| {}
++                }
++                if (slot.pinned) try m.weights.uploadPinned(&m.driver, &slot.img) else try m.weights.upload(&m.driver, &slot.img);
++                const t2 = std.Io.Clock.awake.now(io).toNanoseconds();
++                t_build += if (got.hit) got.ns else t1 - t0;
++                t_upload += t2 - t1;
++                if (i + 1 < n_layers) {
++                    if (inflight) |*f| {
++                        cur = try f.await(io);
++                        inflight = null;
++                    } else {
++                        cur = try loader.fill(&slots[(i + 1) & 1], &m.pl.layers[i + 1], i + 1);
++                    }
++                }
++            }
++        } else if (try cuda_direct.eligible(gpa, &m.cfg, &m.pack, &m.pl)) {
++            // No-cache GPU path: raw shards are O_DIRECT-read into mapped pinned slabs and GPU kernels
++            // assemble the device weights in place; nothing is transformed on the host or written to disk.
++            direct_stats = try cuda_direct.load(gpa, io, &m.driver, m.stream, m.kernels.linears(m.stream), &m.weights, &m.pack, &m.cfg, &m.pl, m.tcfg.rank, world);
++        } else {
++            // No-cache path: rebuild each layer straight from the pack. b.layer() is
++            // untouched, so the bytes are identical to the cached path; no prepared
++            // image is written. One arena rides out the whole loop: every layer asks
++            // for the same buffer shapes, so reset(.retain_capacity) hands the same
++            // mapped pages back instead of faulting and zeroing ~2.4 GiB fresh per
++            // layer. Upload stays on this thread (CUDA context is thread-bound and
++            // Weights owns mutable maps).
++            var arena = std.heap.ArenaAllocator.init(gpa);
++            defer arena.deinit();
++            var b: named.Builder = .{ .gpa = arena.allocator(), .io = io, .pack = &m.pack };
+             defer b.deinit();
+-            var tag_buf: [16]u8 = undefined;
+-            const tag = try std.fmt.bufPrint(&tag_buf, "L{d}", .{i});
+-            const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
+-            var schema: named.Builder = .{ .gpa = gpa, .io = io, .pack = &m.pack, .metadata_only = true };
+-            defer schema.deinit();
+-            if (cache != null) try schema.layer(l, m.cfg.o_groups, m.tcfg.rank, world);
+-            if (cache == null or !try cache.?.get(&b, tag, schema.out.items)) {
+-                reading = try @import("cuda_load_prefetch.zig").begin(gpa, io, &m.pack, &m.cfg, l.index, readers);
++            for (m.pl.layers) |*l| {
++                var reading: @import("core").checkpoint_read_ahead.Scope = .{};
++                defer reading.deinit();
++                const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
++                reading = try @import("fast_prefetch.zig").begin(gpa, io, &m.pack, &m.cfg, l.index, readers);
+                 try b.layer(l, m.cfg.o_groups, m.tcfg.rank, world);
+                 _ = try reading.check();
+-                if (cache) |*c| c.put(&b, tag) catch |e| if (!quiet) std.log.warn("dsv41 prepared: {s} not written ({t})", .{ tag, e });
++                const t1 = std.Io.Clock.awake.now(io).toNanoseconds();
++                try m.weights.upload(&m.driver, &b);
++                const t2 = std.Io.Clock.awake.now(io).toNanoseconds();
++                t_build += t1 - t0;
++                t_upload += t2 - t1;
++                // hand the layer's tensors back: the arena rewinds and re-carves them
++                b.out = .empty;
++                _ = arena.reset(.retain_capacity);
+             }
+-            const t1 = std.Io.Clock.awake.now(io).toNanoseconds();
+-            // the next prepared file read ahead by the kernel while this layer uploads
+-            if (cache) |*c| {
+-                var next_buf: [16]u8 = undefined;
+-                c.willNeed(if (i + 1 < m.pl.layers.len) std.fmt.bufPrint(&next_buf, "L{d}", .{i + 1}) catch "" else "top");
+-            }
+-            try m.weights.upload(&m.driver, &b);
+-            t_build += t1 - t0;
+-            t_upload += std.Io.Clock.awake.now(io).toNanoseconds() - t1;
+         }
+-        {
++        if (direct_stats == null) {
+             var b: named.Builder = .{ .gpa = gpa, .io = io, .pack = &m.pack };
+             defer b.deinit();
+             const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
+@@ -317,7 +487,7 @@ pub const Model = struct {
+                 return @as(f64, @floatFromInt(ns)) / 1e6;
+             }
+         }.of;
+-        if (cache) |c| std.log.info("dsv41 load: weights {d:.0} ms ({d:.0} ms images, {d:.0} ms upload + digest), {d:.1} GiB; prepared {s}: {d} read ({d:.1} GiB in {d:.0} ms), {d} built, {d} written ({d:.0} ms)", .{ ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load), ms(t_build), ms(t_upload), @as(f64, @floatFromInt(m.weights.bytes)) / (1 << 30), c.root, c.stats.hits, @as(f64, @floatFromInt(c.stats.read_bytes)) / (1 << 30), ms(c.stats.read_ns), c.stats.misses, c.stats.written, ms(c.stats.write_ns) }) else std.log.info("dsv41 load: weights {d:.0} ms ({d:.0} ms images from the pack, {d:.0} ms upload + digest), {d:.1} GiB; TF_DSV41_PREPARED unset", .{ ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load), ms(t_build), ms(t_upload), @as(f64, @floatFromInt(m.weights.bytes)) / (1 << 30) });
++        if (direct_stats) |st| std.log.info("dsv41 load: weights {d:.0} ms (plan {d:.0}, init {d:.0}, read {d:.0} [max {d:.0}], schema {d:.0}, specs {d:.0}, alloc {d:.0}, ops {d:.0}, htod {d:.0}, launch {d:.0}, wait {d:.0}, final {d:.0}; {d} sections), {d:.1} GiB ({d:.1} GiB read, {d} copy ops); TF_DSV41_PREPARED unset (gpu direct)", .{ ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load), ms(st.plan_ns), ms(st.init_ns), ms(st.read_ns), ms(st.max_read_ns), ms(st.schema_ns), ms(st.specs_ns), ms(st.alloc_ns), ms(st.ops_ns), ms(st.htod_ns), ms(st.launch_ns), ms(st.wait_ns), ms(st.final_ns), st.sections, @as(f64, @floatFromInt(m.weights.bytes)) / (1 << 30), @as(f64, @floatFromInt(st.read_bytes)) / (1 << 30), st.copy_ops }) else if (cache) |c| std.log.info("dsv41 load: weights {d:.0} ms ({d:.0} ms images, {d:.0} ms upload + digest), {d:.1} GiB; prepared {s}: {d} read ({d:.1} GiB in {d:.0} ms), {d} built, {d} written ({d:.0} ms)", .{ ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load), ms(t_build), ms(t_upload), @as(f64, @floatFromInt(m.weights.bytes)) / (1 << 30), c.root, c.stats.hits, @as(f64, @floatFromInt(c.stats.read_bytes)) / (1 << 30), ms(c.stats.read_ns), c.stats.misses, c.stats.written, ms(c.stats.write_ns) }) else std.log.info("dsv41 load: weights {d:.0} ms ({d:.0} ms images from the pack, {d:.0} ms upload + digest), {d:.1} GiB; TF_DSV41_PREPARED unset", .{ ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load), ms(t_build), ms(t_upload), @as(f64, @floatFromInt(m.weights.bytes)) / (1 << 30) });
+         tr.step("weights", cuda.usage(false));
+         m.aot = try cuda.aot.Set.load(gpa, io, &m.driver, m.ctx.device, try std.fs.path.join(a, &.{ assets, asset_names.aot }));
+         try @import("aot_trace.zig").attach(gpa, io, &m.aot, @import("aot_trace.zig").pathFromEnv());
+@@ -405,8 +575,8 @@ pub const Model = struct {
+         tr.plan(bp.totals());
+         const rope_want: usize = @intCast(m.f.opts.rope_rows * 64 * 4);
+         if ((try paged_rope_mod.enabled()) and m.f.opts.rope_rows > 65536) {
+-            const rope_path = try std.fs.path.join(a, &.{ assets, asset_names.rope });
+-            const pr = try paged_rope_mod.PagedRope.init(gpa, &m.driver, m.ctx.device, rope_path, rope_want, try paged_rope_mod.poolMibEnv());
++            // the tables are generated in memory (rope_tables.zig): no rope.bin asset is needed
++            const pr = try paged_rope_mod.PagedRope.init(gpa, &m.driver, m.ctx.device, null, rope_want, try paged_rope_mod.poolMibEnv());
+             errdefer pr.deinit();
+             try m.runner.external("s.rope.main", pr.mainAddr());
+             try m.runner.external("s.rope.comp", pr.compAddr());
+@@ -417,13 +587,19 @@ pub const Model = struct {
+         try m.runner.bind(&bp);
+         tr.step("buffer plan", cuda.usage(false));
+         const src: forms.Source = .{ .d = &m.driver, .weights = &m.weights, .plan = &m.pl };
++        var form_gpu: forms_gpu.Builder = .{ .driver = &m.driver, .weights = &m.weights, .dense = .{ .f = &m.runner.kernels.dense, .s = m.runner.stream } };
++        defer form_gpu.deinit();
+         for (bp.sizes.keys()) |role| {
+             if (buffers.scopeOf(role) != .persistent) continue;
++            if (m.runner.addressOf(role)) |addr| {
++                if (try form_gpu.build(role, addr)) continue;
++            }
+             var ra = std.heap.ArenaAllocator.init(gpa);
+             defer ra.deinit();
+             const bytes = (try forms.build(ra.allocator(), &src, role)) orelse continue;
+             try m.f.upload(m.runner.addressOf(role).?, bytes);
+         }
++        try m.runner.stream.synchronize();
+         tr.step("forms", cuda.usage(false));
+         // TF_DSV41_L2PF: the prefetch tables from the bound weights and forms (the expert tables above), every rank
+         m.l2pf = try l2pf_mod.install(gpa, &m.f, &m.weights);
+@@ -434,7 +610,19 @@ pub const Model = struct {
+         // release the 64 MiB pinned boot upload stage now that forms and RoPE are uploaded
+         try m.f.uploads.close();
+         tr.step("l2pf and rope", cuda.usage(false));
+-        const ehb = try cwd.readFileAllocOptions(io, try std.fs.path.join(a, &.{ assets, asset_names.token_map }), a, .limited(1 << 26), .@"4", null);
++        // the baked token map, or the same DSENGR01 bytes generated in memory from the release tokenizer/config
++        const ehb = cwd.readFileAllocOptions(io, try std.fs.path.join(a, &.{ assets, asset_names.token_map }), a, .limited(1 << 26), .@"4", null) catch |err| switch (err) {
++            error.FileNotFound => blk: {
++                const tokenizer_bytes = try cwd.readFileAlloc(io, try std.fs.path.join(a, &.{ pack_dir, "tokenizer.json" }), a, .limited(64 << 20));
++                const config_bytes = try cwd.readFileAlloc(io, try std.fs.path.join(a, &.{ pack_dir, "config.json" }), a, .limited(16 << 20));
++                const map = try @import("engram_token_map.zig").generate(a, tokenizer_bytes, config_bytes);
++                const map_bytes = try a.alignedAlloc(u8, .@"4", map.bytes.len);
++                @memcpy(map_bytes, map.bytes);
++                if (!quiet) std.log.scoped(.dsv41).info("engram token map: generated in memory ({d} bytes, {d} keys, {d} layers)", .{ map_bytes.len, map.compressed, map.layers.len });
++                break :blk map_bytes;
++            },
++            else => return err,
++        };
+         m.host = try eh.Host.load(ehb, m.cfg.engram_heads, m.cfg.engram_pad, m.cfg.engram_vocab, &m.lbuf);
+         m.f.engram = &m.host;
+         if (world > 1) m.f.link = &m.session.plan;
+diff --git a/zig/src/families/deepseek_v41/cuda_weights.zig b/zig/src/families/deepseek_v41/cuda_weights.zig
+index 6dc8e7a0..15d205c3 100644
+--- a/zig/src/families/deepseek_v41/cuda_weights.zig
++++ b/zig/src/families/deepseek_v41/cuda_weights.zig
+@@ -3,6 +3,7 @@ const std = @import("std");
+ const cuda = @import("cuda");
+ const named = @import("named.zig");
+ const stacks = @import("ex_stacks.zig");
++
+ pub const Tensor = struct {
+     ptr: u64,
+     len: usize,
+@@ -44,6 +45,14 @@ pub const Weights = struct {
+     }
+     /// A failure closes admission. Host copy sources and device buffers remain owned until a successful drain.
+     pub fn upload(w: *Weights, d: *const cuda.Driver, b: *const named.Builder) !void {
++        return w.uploadFrom(d, b, false);
++    }
++    /// As `upload` for images held in page-locked host memory (a pinned slot): each tensor is DMA'd straight
++    /// from the source slice instead of being copied into a staging buffer first.
++    pub fn uploadPinned(w: *Weights, d: *const cuda.Driver, b: *const named.Builder) !void {
++        return w.uploadFrom(d, b, true);
++    }
++    fn uploadFrom(w: *Weights, d: *const cuda.Driver, b: *const named.Builder, pinned: bool) !void {
+         if (w.poisoned) return error.UploadPoisoned;
+         if (w.driver != null and w.driver.? != d) return error.WrongDriver;
+         w.driver = d;
+@@ -67,13 +76,13 @@ pub const Weights = struct {
+             defer w.gpa.free(pairs);
+             for (pairs) |pair| {
+                 if (paired.contains(pair[0]) or paired.contains(pair[1])) return error.DuplicateWeight;
+-                try w.transfer(d, &.{ b.out.items[pair[0]], b.out.items[pair[1]] });
++                try w.transfer(d, &.{ b.out.items[pair[0]], b.out.items[pair[1]] }, pinned);
+                 paired.putAssumeCapacity(pair[0], {});
+                 paired.putAssumeCapacity(pair[1], {});
+             }
+         }
+         for (b.out.items, 0..) |n, i| if (!paired.contains(i)) {
+-            try w.transfer(d, &.{n});
++            try w.transfer(d, &.{n}, pinned);
+         };
+         try w.finish();
+     }
+@@ -98,7 +107,7 @@ pub const Weights = struct {
+         if (try w.plainSlice(n)) |sl| return sl.byte_len / 2;
+         return if (isPlainF32(n)) n.bytes.len / 2 else n.bytes.len;
+     }
+-    fn transfer(w: *Weights, d: *const cuda.Driver, items: []const named.Named) !void {
++    fn transfer(w: *Weights, d: *const cuda.Driver, items: []const named.Named, pinned: bool) !void {
+         var total: usize = 0;
+         for (items, 0..) |n, i| {
+             if (w.map.contains(n.name)) return error.DuplicateWeight;
+@@ -156,6 +165,13 @@ pub const Weights = struct {
+                     from += len;
+                 }
+                 offset += src.len / 2;
++            } else if (pinned) {
++                // the source slice is page-locked: one DMA straight into the device buffer, no staging copy
++                if (n.bytes.len > 0) {
++                    try d.check(d.api.cuMemcpyHtoDAsync_v2(try buf.at(offset), n.bytes.ptr, n.bytes.len, null), "cuMemcpyHtoDAsync");
++                    w.dirty = true;
++                }
++                offset += n.bytes.len;
+             } else {
+                 var from: usize = 0;
+                 while (from < n.bytes.len) {
+@@ -170,6 +186,84 @@ pub const Weights = struct {
+             }
+         }
+     }
++    /// A direct-loaded output: its destination tensor's name, kind, shape and final device byte length.
++    pub const DirectOut = struct {
++        name: []const u8,
++        kind: named.Kind,
++        shape: [4]usize = @splat(1),
++        rank: u8,
++        len: usize,
++    };
++
++    /// Allocates device buffers and publishes the map entries for a layer the GPU assembles in place (cuda_direct_load.zig):
++    /// the same pairing order and buffer layout as `uploadFrom`, with no host copy. The caller writes the bytes on a
++    /// stream and synchronizes before the weights are read.
++    pub fn allocDirect(w: *Weights, d: *const cuda.Driver, items: []const DirectOut) !void {
++        if (w.poisoned) return error.UploadPoisoned;
++        if (w.driver != null and w.driver.? != d) return error.WrongDriver;
++        w.driver = d;
++        errdefer {
++            w.poisoned = true;
++            w.finish() catch {};
++        }
++        var paired: std.AutoHashMapUnmanaged(usize, void) = .empty;
++        defer paired.deinit(w.gpa);
++        try paired.ensureTotalCapacity(w.gpa, @intCast(items.len));
++        const on = w.pair_stacks orelse try stacks.enabled();
++        if (on) {
++            const names = try w.gpa.alloc([]const u8, items.len);
++            defer w.gpa.free(names);
++            const lengths = try w.gpa.alloc(usize, items.len);
++            defer w.gpa.free(lengths);
++            for (items, names, lengths) |it, *name, *len| {
++                name.* = it.name;
++                len.* = it.len;
++            }
++            const pairs = try stacks.pairs(w.gpa, names, lengths);
++            defer w.gpa.free(pairs);
++            for (pairs) |pair| {
++                if (paired.contains(pair[0]) or paired.contains(pair[1])) return error.DuplicateWeight;
++                try w.placeDirect(d, &.{ items[pair[0]], items[pair[1]] });
++                paired.putAssumeCapacity(pair[0], {});
++                paired.putAssumeCapacity(pair[1], {});
++            }
++        }
++        for (items, 0..) |it, i| if (!paired.contains(i)) {
++            try w.placeDirect(d, &.{it});
++        };
++    }
++    fn placeDirect(w: *Weights, d: *const cuda.Driver, items: []const DirectOut) !void {
++        var total: usize = 0;
++        for (items, 0..) |it, i| {
++            if (w.map.contains(it.name)) return error.DuplicateWeight;
++            for (items[0..i]) |old| if (std.mem.eql(u8, old.name, it.name)) return error.DuplicateWeight;
++            total = try std.math.add(usize, total, it.len);
++        }
++        const held = try std.math.add(usize, w.bytes, total);
++        try w.map.ensureUnusedCapacity(w.gpa, @intCast(items.len));
++        try w.bufs.ensureUnusedCapacity(w.gpa, 1);
++        var keys: [2][]u8 = undefined;
++        var made: usize = 0;
++        var published = false;
++        errdefer if (!published) {
++            for (keys[0..made]) |key| w.gpa.free(key);
++        };
++        for (items, 0..) |it, i| {
++            keys[i] = try w.gpa.dupe(u8, it.name);
++            made += 1;
++        }
++        const buf = try cuda.DeviceBuffer.alloc(d, total);
++        w.bufs.appendAssumeCapacity(buf);
++        var offset: usize = 0;
++        for (items, 0..) |it, i| {
++            const sha: [32]u8 = @splat(0);
++            w.map.putAssumeCapacity(keys[i], .{ .ptr = buf.ptr + offset, .len = it.len, .kind = it.kind, .sha256 = sha, .shape = it.shape, .rank = it.rank });
++            offset += it.len;
++        }
++        w.bytes = held;
++        published = true;
++    }
++
+     pub fn get(w: *const Weights, name: []const u8) ?Tensor {
+         return if (w.poisoned) null else w.map.get(name);
+     }
+@@ -196,9 +290,26 @@ pub fn load(w: *Weights, d: *const cuda.Driver, io: std.Io, cfg: *const @import(
+     try w.upload(d, &b);
+     @import("core").checkpoint.cache.files(io, pack.dir, pack.files.items);
+ }
++/// `Pack.codebook`'s marker read through the pack's already-open buffered handle (page cache) instead of
++/// a fresh O_DIRECT reader per prefix: plan admission checks every routed-expert prefix (~22k here).
++fn codebookFast(p: *const @import("pack.zig").Pack, io: std.Io, prefix: []const u8) !@import("core").exl3_layout.Codebook {
++    var buf: [256]u8 = undefined;
++    const marker_name = try p.marker(prefix, &buf);
++    if (p.get(try std.fmt.bufPrint(&buf, "{s}.trellis", .{prefix}))) |t| {
++        const g = try @import("core").exl3_layout.Group.fromShape(t.dims());
++        if (g.k2() % 2 != 0 and (marker_name == null or !std.mem.endsWith(u8, marker_name.?, ".mul1"))) return error.BadMarker;
++    }
++    const name = marker_name orelse return .inst3;
++    const info = p.get(name).?;
++    if (info.nbytes < 4) return error.BadMarker;
++    if (info.file >= p.handles.items.len) return error.HeaderOnlyPack;
++    var v: [4]u8 = undefined;
++    if (try p.handles.items[info.file].readPositionalAll(io, &v, info.start) != 4) return error.BadMarker;
++    return @import("core").exl3_layout.fromMarker(std.mem.readInt(u32, &v, .little));
++}
+ fn admitGroup(pack: *const @import("pack.zig").Pack, io: std.Io, group: @import("plan.zig").GroupPlan) !void {
+     if (group.form != .exl3) return; // release forms: dtypes, shapes and 32-blocks checked when planned (plan_release.zig)
+-    try admitWidth(try pack.codebook(io, group.prefix), group.form.exl3.part.group.k2());
++    try admitWidth(try codebookFast(pack, io, group.prefix), group.form.exl3.part.group.k2());
+     if (std.mem.indexOfScalar(u32, &cuda.qlinear.block.dense.linear_k2s, group.form.exl3.part.group.k2()) == null)
+         return error.UnsupportedCudaWidth;
+ }
+@@ -210,7 +321,7 @@ pub fn admitPlan(io: std.Io, cfg: *const @import("config.zig").Config, pack: *co
+         for (layer.groups) |group| try admitGroup(pack, io, group);
+         for (layer.experts) |projection| switch (projection.form) {
+             .exl3 => |x| for (x.prefixes, x.parts) |prefix, part| {
+-                try admitWidth(try pack.codebook(io, prefix), part.group.k2());
++                try admitWidth(try codebookFast(pack, io, prefix), part.group.k2());
+                 try admitExpertWidths(part.group.k2(), part.group.k2());
+             },
+             .mxfp4 => {},
+diff --git a/zig/src/families/deepseek_v41/dev_arena.zig b/zig/src/families/deepseek_v41/dev_arena.zig
+index 77e7749d..e7982890 100644
+--- a/zig/src/families/deepseek_v41/dev_arena.zig
++++ b/zig/src/families/deepseek_v41/dev_arena.zig
+@@ -87,20 +87,12 @@ pub fn install(gpa: std.mem.Allocator, ctx: *const cuda.Context, rank: u32) !?*I
+     errdefer gpa.destroy(x);
+     x.* = .{ .plain = .{ .d = d }, .backend = .plain };
+     if (m == .pack) {
+-        var total: usize = 0;
+-        try d.check(d.api.cuDeviceTotalMem_v2(&total, ctx.device), "cuDeviceTotalMem");
+         x.backend = .pack;
+-        // a mapping of its own, so every growth follows the last; where VMM fails (logged): cuMemAlloc segments
+-        if (cuda.arena.Vmm.open(d, ctx.device, 2 * total)) |v| {
+-            x.vmm = v;
+-            x.vmm_open = true;
+-            x.pack = cuda.pack.Pack.init(gpa, x.vmm.backend());
+-            x.pack.?.fallback = x.plain.backend();
+-        } else |e| {
+-            log.warn("device arena: rank {d}: no CUDA virtual memory ({t}): packed on cuMemAlloc segments", .{ rank, e });
+-            x.pack = cuda.pack.Pack.init(gpa, x.plain.backend());
+-            x.pack.?.contiguous = false;
+-        }
++        // cuMemAlloc segments: a single cuMemCreate chunk per growth is much slower on this driver, and VMM chunks
++        // slowed sharply once most of the device memory was mapped (6.3 s for 107.6 GiB against 2.5 s).
++        x.pack = cuda.pack.Pack.init(gpa, x.plain.backend());
++        x.pack.?.contiguous = false;
++        x.pack.?.seg_min = 512 << 20;
+         x.pack.?.install();
+         x.pack.?.begin();
+         log.info("device arena: rank {d}: pack, {d} KiB granularity, boot's buffers back to back", .{ rank, x.pack.?.be.granularity >> 10 });
+diff --git a/zig/src/families/deepseek_v41/engram_io.zig b/zig/src/families/deepseek_v41/engram_io.zig
+index 4a7fcb7d..ced4e366 100644
+--- a/zig/src/families/deepseek_v41/engram_io.zig
++++ b/zig/src/families/deepseek_v41/engram_io.zig
+@@ -41,6 +41,23 @@ pub const Batch = struct {
+         const at = e.at + @as(usize, @intCast(header_bytes + (b.rows[k] - lo) * row_bytes - e.off));
+         return b.buf[at..][0..row_bytes];
+     }
++
++    /// Copies `rows[k]`'s 264-byte record (256 E4M3 values, 8 E8M0 scales) into `dst`: from one extent for a shard,
++    /// or assembled from its weight extent `2k` and scale extent `2k + 1` when the table reads safetensors in place.
++    pub fn fillRecord(b: *const Batch, k: usize, t: *const Table, dst: []u8) void {
++        if (t.src_w != 0) {
++            const x = b.rows[k];
++            const ew = b.ext[2 * k];
++            const es = b.ext[2 * k + 1];
++            const wsrc = ew.at + @as(usize, @intCast(t.src_w + x * 256 - ew.off));
++            const ssrc = es.at + @as(usize, @intCast(t.src_s + x * 8 - es.off));
++            @memcpy(dst[0..256], b.buf[wsrc..][0..256]);
++            @memcpy(dst[256..264], b.buf[ssrc..][0..8]);
++        } else {
++            const src = b.record(k, t.h.lo);
++            @memcpy(dst[0..src.len], src);
++        }
++    }
+ };
+ 
+ const Entry = union(enum) { ready: u32, pending: u32 };
+@@ -220,6 +237,9 @@ pub const Table = struct {
+     rehashes: u64 = 0,
+     rehash_ns: u64 = 0,
+     rehash_max_ns: u64 = 0,
++    /// nonzero: direct safetensors mode, absolute file offsets of row 0's 256-byte weight block and 8-byte scale block
++    src_w: u64 = 0,
++    src_s: u64 = 0,
+ 
+     pub fn unlink(t: *Table, s: u32) void {
+         if (t.prev[s] != none) t.next[t.prev[s]] = t.next[s] else t.head = t.next[s];
+@@ -528,6 +548,32 @@ pub fn openTable(gpa: std.mem.Allocator, path: [:0]const u8, cap: u32) !Table {
+     const h = try Header.parse(hb[0..48], st.size);
+     return tableStorage(gpa, fd, direct, h, st.size, cap);
+ }
++/// A layer's weights and scales read in place from `path` (the source safetensors file): no packed shard exists.
++pub fn openSourceTable(gpa: std.mem.Allocator, path: [:0]const u8, layer: u32, src_w: u64, src_s: u64, rows: u64, cap: u32) !Table {
++    var direct = true;
++    var rc = linux.openat(linux.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .DIRECT = true }, 0);
++    if (linux.errno(rc) != .SUCCESS) {
++        direct = false;
++        rc = linux.openat(linux.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
++        if (linux.errno(rc) != .SUCCESS) {
++            std.log.scoped(.dsv41).err("engram: cannot open {s}", .{path});
++            return error.FileNotFound;
++        }
++    }
++    const fd: linux.fd_t = @intCast(rc);
++    errdefer _ = linux.close(fd);
++    var st: linux.Statx = undefined;
++    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .SIZE = true }, &st)) != .SUCCESS) return error.StatFailed;
++    if (rows == 0 or src_w + rows * 256 > st.size or src_s + rows * 8 > st.size) return error.BadEngramShard;
++    const hb = try gpa.alignedAlloc(u8, .fromByteUnits(page), page);
++    defer gpa.free(hb);
++    if (direct) direct = try dio.direct(fd, hb);
++    const h: Header = .{ .layer = layer, .lo = 0, .hi = rows, .total = rows, .row_bytes = row_bytes };
++    var t = try tableStorage(gpa, fd, direct, h, st.size, cap);
++    t.src_w = src_w;
++    t.src_s = src_s;
++    return t;
++}
+ pub fn tableStorage(gpa: std.mem.Allocator, fd: linux.fd_t, direct: bool, h: Header, size: u64, cap: u32) !Table {
+     const recs = try gpa.alloc(u8, try std.math.mul(usize, cap, row_bytes));
+     errdefer gpa.free(recs);
+@@ -576,6 +622,17 @@ pub fn start(r: anytype, ti: u32, rows_in: []const u64, urgent: bool) !u32 {
+     errdefer ext.deinit(gpa);
+     var total: usize = 0;
+     for (rows_in, 0..) |x, k| {
++        if (t.src_w != 0) {
++            // two sector-aligned extents per row: its 256-byte weight block and its 8-byte scale block
++            inline for (.{ .{ t.src_w + x * 256, @as(u64, 256) }, .{ t.src_s + x * 8, @as(u64, 8) } }) |part| {
++                const s0 = part[0] / sector * sector;
++                const s1 = (part[0] + part[1] + sector - 1) / sector * sector;
++                total = std.mem.alignForward(usize, total, page);
++                try ext.append(gpa, .{ .off = s0, .len = s1 - s0, .at = total, .first = @intCast(k), .count = 1 });
++                total += @intCast(s1 - s0);
++            }
++            continue;
++        }
+         const s = header_bytes + (x - t.h.lo) * row_bytes;
+         const s0 = s / sector * sector;
+         const s1 = (s + row_bytes + sector - 1) / sector * sector;
+diff --git a/zig/src/families/deepseek_v41/engram_rows_linux.zig b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+index 34b8e02e..4367e002 100644
+--- a/zig/src/families/deepseek_v41/engram_rows_linux.zig
++++ b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+@@ -13,6 +13,7 @@ const merge_gap = format.merge_gap;
+ const page = format.page;
+ const fillTable = format.fillTable;
+ const engram_io = @import("engram_io.zig");
++const engram_source = @import("engram_source.zig");
+ const Batch = engram_io.Batch;
+ const Table = engram_io.Table;
+ const Pool = engram_io.Pool;
+@@ -43,6 +44,8 @@ pub const Rows = struct {
+     uniq: std.ArrayList(u64) = .empty,
+     recs: std.ArrayList([*]const u8) = .empty,
+     want: std.ArrayList(u32) = .empty,
++    /// scratch for pending rows' 264-byte records in direct safetensors mode
++    pend: std.ArrayList(u8) = .empty,
+     last_io_ns: std.atomic.Value(u64) = .init(0),
+     ka: ?*engram_io.Keepalive = null,
+ 
+@@ -62,8 +65,23 @@ pub const Rows = struct {
+         errdefer {
+             for (r.tables[0..made]) |*t| r.closeTable(t);
+         }
+-        for (layer_ids, r.tables) |l, *t| {
++        var src: ?engram_source.Resolved = try engram_source.resolve(gpa, dir, layer_ids);
++        defer if (src) |*s| s.deinit(gpa);
++        for (layer_ids, r.tables, 0..) |l, *t, ti| {
+             var nb: [4096]u8 = undefined;
++            if (src) |s| {
++                // direct from the checkpoint's safetensors: no packed shards on disk
++                const sl = s.layers[ti];
++                if (rank != 0 or world != 1) return error.UnsupportedEngramLayout;
++                const p = try std.fmt.bufPrint(nb[0 .. nb.len - 1], "{s}/{s}", .{ dir, sl.file });
++                nb[p.len] = 0;
++                const path = nb[0..p.len :0];
++                t.* = try engram_io.openSourceTable(gpa, path, l, sl.w_abs, sl.s_abs, sl.rows, cap);
++                if (t.h.layer != l) return error.BadEngramShard;
++                if (!quiet) std.log.scoped(.dsv41).info("engram: layer {d} direct from {s} ({d} rows, cap={d}, O_DIRECT={})", .{ l, sl.file, sl.rows, cap, t.direct });
++                made += 1;
++                continue;
++            }
+             const p = try std.fmt.bufPrint(nb[0 .. nb.len - 1], "{s}/engram-l{d}-r{d}of{d}.bin", .{ dir, l, rank, world });
+             nb[p.len] = 0;
+             const path = nb[0..p.len :0];
+@@ -143,6 +161,7 @@ pub const Rows = struct {
+         r.uniq.deinit(r.gpa);
+         r.recs.deinit(r.gpa);
+         r.want.deinit(r.gpa);
++        r.pend.deinit(r.gpa);
+         r.gpa.destroy(r.lut);
+         r.gpa.destroy(r);
+     }
+@@ -233,7 +252,7 @@ pub const Rows = struct {
+                     continue;
+                 }
+                 const s = t.take();
+-                @memcpy(t.recs[s * row_bytes ..][0..row_bytes], b.record(k, t.h.lo));
++                b.fillRecord(k, t, t.recs[s * row_bytes ..][0..row_bytes]);
+                 t.ids[s] = x;
+                 t.front(s);
+                 // the entry is this batch's (a row is in one batch at most; evictions only remove ready entries)
+@@ -289,11 +308,17 @@ pub const Rows = struct {
+             b.taken = 0;
+         }
+         r.stats.wait_ns += nowNs() - t0;
++        const rb: usize = @intCast(row_bytes);
++        if (t.src_w != 0) try r.pend.resize(r.gpa, u.len * rb);
+         for (u, 0..) |x, k| switch (t.map.get(x).?) {
+             .ready => {},
+             .pending => |bi| {
+                 const b = &r.batches.items[bi];
+-                r.recs.items[k] = b.record(std.sort.binarySearch(u64, b.rows, x, orderU64).?, t.h.lo).ptr;
++                if (t.src_w != 0) {
++                    const dst = r.pend.items[k * rb ..][0..rb];
++                    b.fillRecord(std.sort.binarySearch(u64, b.rows, x, orderU64).?, t, dst);
++                    r.recs.items[k] = dst.ptr;
++                } else r.recs.items[k] = b.record(std.sort.binarySearch(u64, b.rows, x, orderU64).?, t.h.lo).ptr;
+             },
+         };
+         // every position: its record's values through the table (scale byte of each 32 values, then the e4m3 byte)
+diff --git a/zig/src/families/deepseek_v41/engram_source.zig b/zig/src/families/deepseek_v41/engram_source.zig
+new file mode 100644
+index 00000000..240a05a6
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/engram_source.zig
+@@ -0,0 +1,141 @@
++//! Direct Engram rows from the checkpoint's FP8 safetensors shards: no packed row shards, no disk writes.
++//! A layer's table is `layers.N.engram.embed.weight` (F8_E4M3 [rows, 256]) and `.scale` (F8_E8M0 [rows, 8]);
++//! row x is read in place with two sector-aligned extents (weight 256 B at w_abs + x*256, scale 8 B at s_abs + x*8).
++const std = @import("std");
++const linux = std.os.linux;
++const dio = @import("engram_dio.zig");
++const values = @import("engram_rows.zig").values;
++
++pub const Layer = struct {
++    file: []const u8,
++    w_abs: u64,
++    s_abs: u64,
++    rows: u64,
++};
++
++pub const Resolved = struct {
++    layers: []Layer,
++
++    pub fn deinit(r: *Resolved, gpa: std.mem.Allocator) void {
++        for (r.layers) |l| gpa.free(l.file);
++        gpa.free(r.layers);
++    }
++};
++
++fn openRead(path: [:0]const u8) !linux.fd_t {
++    const rc = linux.openat(linux.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
++    switch (linux.errno(rc)) {
++        .SUCCESS => return @intCast(rc),
++        .NOENT => return error.FileNotFound,
++        else => return error.EngramReadFailed,
++    }
++}
++
++fn fileSize(fd: linux.fd_t) !u64 {
++    var st: linux.Statx = undefined;
++    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .SIZE = true }, &st)) != .SUCCESS) return error.StatFailed;
++    return st.size;
++}
++
++fn readExact(fd: linux.fd_t, out: []u8, off: u64) !void {
++    var done: usize = 0;
++    while (done < out.len) {
++        const rc = dio.pread(fd, out.ptr + done, out.len - done, @intCast(off + done));
++        switch (linux.errno(rc)) {
++            .SUCCESS => {},
++            .INTR => continue,
++            else => return error.EngramReadFailed,
++        }
++        if (rc == 0) return error.EngramShortRead;
++        done += rc;
++    }
++}
++
++fn readAll(a: std.mem.Allocator, path: [:0]const u8, limit: usize) ![]u8 {
++    const fd = try openRead(path);
++    defer _ = linux.close(fd);
++    const size = try fileSize(fd);
++    if (size > limit) return error.FileTooBig;
++    const out = try a.alloc(u8, @intCast(size));
++    try readExact(fd, out, 0);
++    return out;
++}
++
++fn fmtZ(a: std.mem.Allocator, comptime f: []const u8, args: anytype) ![:0]const u8 {
++    const s = try std.fmt.allocPrint(a, f, args);
++    return try a.dupeSentinel(u8, s, 0);
++}
++
++const Loc = struct { abs: u64, rows: u64 };
++
++/// One tensor's absolute payload offset and row count in a safetensors file: header's JSON, dtype and shape checked.
++fn headerLoc(a: std.mem.Allocator, path: [:0]const u8, tensor: []const u8, dtype: []const u8, cols: u64) !Loc {
++    const fd = try openRead(path);
++    defer _ = linux.close(fd);
++    const size = try fileSize(fd);
++    var lb: [8]u8 = undefined;
++    try readExact(fd, &lb, 0);
++    const hlen = std.mem.readInt(u64, &lb, .little);
++    if (hlen == 0 or hlen > 1 << 26 or 8 + hlen > size) return error.BadEngramSafetensors;
++    const hb = try a.alloc(u8, @intCast(hlen));
++    try readExact(fd, hb, 8);
++    const root = std.json.parseFromSliceLeaky(std.json.Value, a, hb, .{}) catch return error.BadEngramSafetensors;
++    if (root != .object) return error.BadEngramSafetensors;
++    const tv = root.object.get(tensor) orelse return error.BadEngramSafetensors;
++    if (tv != .object) return error.BadEngramSafetensors;
++    const dt = tv.object.get("dtype") orelse return error.BadEngramSafetensors;
++    if (dt != .string or !std.mem.eql(u8, dt.string, dtype)) return error.BadEngramSafetensors;
++    const sh = tv.object.get("shape") orelse return error.BadEngramSafetensors;
++    if (sh != .array or sh.array.items.len != 2) return error.BadEngramSafetensors;
++    if (sh.array.items[0] != .integer or sh.array.items[1] != .integer) return error.BadEngramSafetensors;
++    const rows: u64 = @intCast(sh.array.items[0].integer);
++    const ncols: u64 = @intCast(sh.array.items[1].integer);
++    if (rows == 0 or ncols != cols) return error.BadEngramSafetensors;
++    const off = tv.object.get("data_offsets") orelse return error.BadEngramSafetensors;
++    if (off != .array or off.array.items.len != 2) return error.BadEngramSafetensors;
++    if (off.array.items[0] != .integer or off.array.items[1] != .integer) return error.BadEngramSafetensors;
++    const begin: u64 = @intCast(off.array.items[0].integer);
++    const end: u64 = @intCast(off.array.items[1].integer);
++    const payload = std.math.mul(u64, rows, cols) catch return error.BadEngramSafetensors;
++    if (end < begin or end - begin != payload) return error.BadEngramSafetensors;
++    const data_start = 8 + hlen;
++    if (data_start + end > size) return error.BadEngramSafetensors;
++    return .{ .abs = data_start + begin, .rows = rows };
++}
++
++/// `dir`'s Engram layers from `model.safetensors.index.json`; null when the directory has no index (packed shards).
++pub fn resolve(gpa: std.mem.Allocator, dir: []const u8, layer_ids: []const u32) !?Resolved {
++    var arena_state = std.heap.ArenaAllocator.init(gpa);
++    defer arena_state.deinit();
++    const a = arena_state.allocator();
++    const ipath = try fmtZ(a, "{s}/model.safetensors.index.json", .{dir});
++    const text = readAll(a, ipath, 1 << 28) catch |err| switch (err) {
++        error.FileNotFound => return null,
++        else => return err,
++    };
++    const root = std.json.parseFromSliceLeaky(std.json.Value, a, text, .{}) catch return error.BadEngramIndex;
++    if (root != .object) return error.BadEngramIndex;
++    const wm = root.object.get("weight_map") orelse return error.BadEngramIndex;
++    if (wm != .object) return error.BadEngramIndex;
++    const layers = try gpa.alloc(Layer, layer_ids.len);
++    var made: usize = 0;
++    errdefer {
++        for (layers[0..made]) |l| gpa.free(l.file);
++        gpa.free(layers);
++    }
++    for (layer_ids, 0..) |layer, i| {
++        const wkey = try std.fmt.allocPrint(a, "layers.{d}.engram.embed.weight", .{layer});
++        const skey = try std.fmt.allocPrint(a, "layers.{d}.engram.embed.scale", .{layer});
++        const wv = wm.object.get(wkey) orelse return error.EngramSourceMissing;
++        const sv = wm.object.get(skey) orelse return error.EngramSourceMissing;
++        if (wv != .string or sv != .string) return error.BadEngramIndex;
++        if (!std.mem.eql(u8, wv.string, sv.string)) return error.UnsupportedEngramLayout;
++        const path = try fmtZ(a, "{s}/{s}", .{ dir, wv.string });
++        const wloc = try headerLoc(a, path, wkey, "F8_E4M3", values);
++        const sloc = try headerLoc(a, path, skey, "F8_E8M0", 8);
++        if (wloc.rows != sloc.rows) return error.BadEngramSafetensors;
++        layers[i] = .{ .file = try gpa.dupe(u8, wv.string), .w_abs = wloc.abs, .s_abs = sloc.abs, .rows = wloc.rows };
++        made += 1;
++    }
++    return .{ .layers = layers };
++}
+diff --git a/zig/src/families/deepseek_v41/engram_token_map.zig b/zig/src/families/deepseek_v41/engram_token_map.zig
+new file mode 100644
+index 00000000..553078c0
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/engram_token_map.zig
+@@ -0,0 +1,438 @@
++//! Builds the canonical Engram token map from the release tokenizer and typed configuration.
++//! The engine calls `generate` in memory when no `engram-token-map.bin` asset is shipped.
++
++// Algorithm: DeepSeek AI inference/engram.py, MIT; the pinned revision is retained in source below.
++const std = @import("std");
++const tok = @import("tokenizer");
++const unicode = tok.unicode;
++const nfkd_data = tok.nfkd_data;
++const Config = @import("config.zig").Config;
++
++pub const Layer = struct { layer_id: u64, rows: u64, primes: [24]u32, offsets: [24]u32, multipliers: [4]u64 };
++pub const magic = "DSENGR01";
++const source = "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/2cba9e42aa026125f3ed06c6d98c1db82f7ca027/inference/engram.py";
++
++pub const Packed = struct {
++    bytes: []u8,
++    tokenizer_sha: [32]u8,
++    config_sha: [32]u8,
++    raw_vocab: usize,
++    compressed: usize,
++    pad: usize,
++    order: u64,
++    heads: u64,
++    layers: []Layer,
++
++    pub fn deinit(self: *Packed, a: std.mem.Allocator) void {
++        a.free(self.bytes);
++        a.free(self.layers);
++    }
++};
++
++/// The map's bytes (`DSENGR01`) from `tokenizer_bytes` (tokenizer.json) and `config_bytes` (config.json).
++/// Everything after the returned bytes is released here; the caller owns `.bytes` and `.layers`.
++pub fn generate(a: std.mem.Allocator, tokenizer_bytes: []const u8, config_bytes: []const u8) !Packed {
++    var t = try tok.parse(a, tokenizer_bytes);
++    defer t.deinit();
++    const config = try Config.parseMetadata(a, config_bytes);
++
++    // Decode, fall back to the raw token on U+FFFD, normalize, then deduplicate keys in first-seen order.
++    var key_arena = std.heap.ArenaAllocator.init(a);
++    defer key_arena.deinit();
++    const ka = key_arena.allocator();
++    var keys: std.StringArrayHashMapUnmanaged(u32) = .empty;
++    defer keys.deinit(a);
++    const raw_vocab: usize = config.vocab;
++    const compressed_expected: usize = config.engram_compressed_vocab;
++    const lookup = try a.alloc(u32, raw_vocab);
++    defer a.free(lookup);
++    for (0..raw_vocab) |id| {
++        const text = try t.decode(a, &.{@intCast(id)}, false);
++        defer a.free(text);
++        const key = if (std.mem.indexOfScalar(u8, text, 0xEF) != null and std.mem.indexOf(u8, text, "\u{fffd}") != null)
++            try ka.dupe(u8, t.id_to_token.get(@intCast(id)) orelse return error.MissingTokenizerEntry)
++        else
++            try normalizeKey(ka, text);
++        const gop = try keys.getOrPut(a, key);
++        if (!gop.found_existing) {
++            gop.value_ptr.* = @intCast(keys.count() - 1);
++            gop.key_ptr.* = key;
++        }
++        lookup[id] = gop.value_ptr.*;
++    }
++    if (keys.count() != compressed_expected) {
++        std.log.err("tokenizer mismatch: compressed keys {d} != {d}", .{ keys.count(), compressed_expected });
++        return error.TokenizerMismatch;
++    }
++
++    const order: u64 = config.engram_max_ngram;
++    const heads: u64 = config.engram_heads;
++    if (order != 4 or heads != 8) return error.UnsupportedEngramShape;
++    const compressed = keys.count();
++    const bound: u64 = @max(1, ((@as(u64, 1) << 63) - 1) / compressed / 2);
++
++    // Each layer owns 24 distinct prime buckets; PCG64 multipliers use seed 10007 * layer.
++    var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
++    defer seen.deinit(a);
++    const layer_count = config.engram_layers.len;
++    const layers = try a.alloc(Layer, layer_count);
++    errdefer a.free(layers);
++    const engram_vocab_size = config.engram_vocab;
++    for (config.engram_layers.items(), config.engram_rows.items(), 0..) |layer_id, rows, li| {
++        var primes: [24]u32 = undefined;
++        var offsets: [24]u32 = undefined;
++        var n: usize = 0;
++        var current: u64 = engram_vocab_size - 1;
++        while (n < (order - 1) * heads) : (n += 1) {
++            current += 1;
++            while (true) {
++                if (isPrime(current)) {
++                    const gop = try seen.getOrPut(a, current);
++                    if (!gop.found_existing) break;
++                }
++                current += 1;
++            }
++            var sum: u64 = 0;
++            for (primes[0..n]) |p| sum += p;
++            offsets[n] = @intCast(sum);
++            primes[n] = @intCast(current);
++        }
++        var sum: u64 = 0;
++        for (primes) |p| sum += p;
++        if (sum != rows) {
++            std.log.err("layer {d}: prime buckets sum {d} != table rows {d}", .{ layer_id, sum, rows });
++            return error.ConfigMismatch;
++        }
++        var rng = Pcg64.init(10007 * layer_id);
++        var multipliers: [4]u64 = undefined;
++        for (&multipliers) |*m| m.* = rng.boundedBelow(bound) * 2 + 1;
++        layers[li] = .{ .layer_id = layer_id, .rows = rows, .primes = primes, .offsets = offsets, .multipliers = multipliers };
++    }
++
++    const pad_id: usize = config.engram_pad;
++    const pad = lookup[pad_id];
++
++    // LE layout: magic, geometry, provenance hashes, layer blocks, then the token lookup array.
++    var packed_buf: std.ArrayList(u8) = .empty;
++    errdefer packed_buf.deinit(a);
++    try packed_buf.appendSlice(a, magic);
++    try appendU32(&packed_buf, a, raw_vocab);
++    try appendU32(&packed_buf, a, compressed);
++    try appendU32(&packed_buf, a, pad);
++    try appendU32(&packed_buf, a, order);
++    try appendU32(&packed_buf, a, heads);
++    try appendU32(&packed_buf, a, layer_count);
++    var tokenizer_sha: [32]u8 = undefined;
++    std.crypto.hash.sha2.Sha256.hash(tokenizer_bytes, &tokenizer_sha, .{});
++    var config_sha: [32]u8 = undefined;
++    std.crypto.hash.sha2.Sha256.hash(config_bytes, &config_sha, .{});
++    try packed_buf.appendSlice(a, &tokenizer_sha);
++    try packed_buf.appendSlice(a, &config_sha);
++    for (layers) |layer| {
++        try appendU32(&packed_buf, a, layer.layer_id);
++        try appendU32(&packed_buf, a, layer.rows);
++        for (layer.multipliers) |m| try appendU64(&packed_buf, a, m);
++        for (layer.primes) |p| try appendU32(&packed_buf, a, p);
++        for (layer.offsets) |o| try appendU32(&packed_buf, a, o);
++    }
++    for (lookup) |v| try appendU32(&packed_buf, a, v);
++
++    const bytes = try packed_buf.toOwnedSlice(a);
++    return .{
++        .bytes = bytes,
++        .tokenizer_sha = tokenizer_sha,
++        .config_sha = config_sha,
++        .raw_vocab = raw_vocab,
++        .compressed = compressed,
++        .pad = pad,
++        .order = order,
++        .heads = heads,
++        .layers = layers,
++    };
++}
++
++pub fn writeManifest(a: std.mem.Allocator, tokenizer_sha: [32]u8, config_sha: [32]u8, packed_sha: [32]u8, raw_vocab: usize, compressed: usize, pad: usize, order: u64, heads: u64, layers: []const Layer) ![]u8 {
++    return std.json.Stringify.valueAlloc(a, .{
++        .source = source,
++        .tokenizer_sha256 = std.fmt.bytesToHex(tokenizer_sha, .lower),
++        .config_sha256 = std.fmt.bytesToHex(config_sha, .lower),
++        .packed_sha256 = std.fmt.bytesToHex(packed_sha, .lower),
++        .raw_vocab = raw_vocab,
++        .compressed_vocab = compressed,
++        .pad = pad,
++        .order = order,
++        .heads = heads,
++        .layers = layers,
++    }, .{});
++}
++
++fn appendU32(list: *std.ArrayList(u8), a: std.mem.Allocator, v: u64) !void {
++    const tail = try list.addManyAsSlice(a, 4);
++    std.mem.writeInt(u32, tail[0..4], @intCast(v), .little);
++}
++
++fn appendU64(list: *std.ArrayList(u8), a: std.mem.Allocator, v: u64) !void {
++    const tail = try list.addManyAsSlice(a, 8);
++    std.mem.writeInt(u64, tail[0..8], v, .little);
++}
++
++fn isPrime(n: u64) bool {
++    if (n < 2 or n % 2 == 0) return n == 2;
++    var d: u64 = 3;
++    while (d * d <= n) : (d += 2) {
++        if (n % d == 0) return false;
++    }
++    return true;
++}
++
++// Rust normalization composes to NFKD, mark stripping, lowercase, whitespace replacement and trimming.
++
++const sentinel: u21 = 0xE000;
++
++fn normalizeKey(a: std.mem.Allocator, text: []const u8) ![]u8 {
++    var cps: std.ArrayList(u21) = .empty;
++    defer cps.deinit(a);
++    var i: usize = 0;
++    while (i < text.len) {
++        const d = unicode.decodeAt(text, i);
++        try decomposeFull(d.cp, &cps, a);
++        i += d.len;
++    }
++    orderCanonical(cps.items);
++    var kept: std.ArrayList(u21) = .empty;
++    defer kept.deinit(a);
++    for (cps.items) |cp| {
++        if (!isMark(cp)) try kept.append(a, cp);
++    }
++    var low: std.ArrayList(u21) = .empty;
++    defer low.deinit(a);
++    for (kept.items) |cp| {
++        if (lowerOf(cp)) |seq| try low.appendSlice(a, seq) else try low.append(a, cp);
++    }
++    // Replace([ \t\r\n]+, " "): collapse runs of the four regex chars.
++    var col: std.ArrayList(u21) = .empty;
++    defer col.deinit(a);
++    var k: usize = 0;
++    while (k < low.items.len) : (k += 1) {
++        if (isRegexSpace(low.items[k])) {
++            try col.append(a, ' ');
++            while (k + 1 < low.items.len and isRegexSpace(low.items[k + 1])) k += 1;
++        } else try col.append(a, low.items[k]);
++    }
++    // Replace(^ $, U+E000): the whole string being a single space.
++    if (col.items.len == 1 and col.items[0] == ' ') col.items[0] = sentinel;
++    // Strip: trim White_Space at both ends (Rust char::is_whitespace's set).
++    var lo: usize = 0;
++    var hi: usize = col.items.len;
++    while (lo < hi and unicode.isSpace(col.items[lo])) lo += 1;
++    while (hi > lo and unicode.isSpace(col.items[hi - 1])) hi -= 1;
++    // Replace(U+E000, " ").
++    var out: std.ArrayList(u8) = .empty;
++    errdefer out.deinit(a);
++    var wrote = false;
++    for (col.items[lo..hi]) |cp| {
++        try unicode.appendCodepoint(&out, a, if (cp == sentinel) ' ' else cp);
++        wrote = true;
++    }
++    if (!wrote) return a.dupe(u8, text);
++    return out.toOwnedSlice(a);
++}
++
++fn isRegexSpace(cp: u21) bool {
++    return cp == 0x20 or cp == 0x09 or cp == 0x0D or cp == 0x0A;
++}
++
++fn decomposeFull(cp: u21, out: *std.ArrayList(u21), a: std.mem.Allocator) !void {
++    if (decompOf(cp)) |seq| {
++        for (seq) |c| try out.append(a, c);
++    } else try out.append(a, cp);
++}
++
++fn decompOf(cp: u21) ?[]const u21 {
++    var lo: usize = 0;
++    var hi: usize = nfkd_data.decompositions.len;
++    while (lo < hi) {
++        const mid = (lo + hi) / 2;
++        const e = nfkd_data.decompositions[mid];
++        if (e.cp == cp) return nfkd_data.sequences[e.start..][0..e.len];
++        if (e.cp < cp) lo = mid + 1 else hi = mid;
++    }
++    return null;
++}
++
++fn orderCanonical(items: []u21) void {
++    var start: usize = 0;
++    while (start < items.len) : (start += 1) {
++        if (combiningClass(items[start]) == 0) continue;
++        var end = start;
++        while (end < items.len and combiningClass(items[end]) != 0) end += 1;
++        std.sort.insertion(u21, items[start..end], {}, struct {
++            fn lt(_: void, x: u21, y: u21) bool {
++                return combiningClass(x) < combiningClass(y);
++            }
++        }.lt);
++        start = end - 1;
++    }
++}
++
++fn combiningClass(cp: u21) u8 {
++    if (cp < 0x300) return 0;
++    var lo: usize = 0;
++    var hi: usize = nfkd_data.cccs.len;
++    while (lo < hi) {
++        const mid = (lo + hi) / 2;
++        const run = nfkd_data.cccs[mid];
++        if (cp < run[0]) hi = mid else if (cp > run[1]) lo = mid + 1 else return @intCast(run[2]);
++    }
++    return 0;
++}
++
++fn isMark(cp: u21) bool {
++    var lo: usize = 0;
++    var hi: usize = nfkd_data.marks.len;
++    while (lo < hi) {
++        const mid = (lo + hi) / 2;
++        const v = nfkd_data.marks[mid];
++        if (v == cp) return true;
++        if (v < cp) lo = mid + 1 else hi = mid;
++    }
++    return false;
++}
++
++fn lowerOf(cp: u21) ?[]const u21 {
++    var lo: usize = 0;
++    var hi: usize = nfkd_data.lowercases.len;
++    while (lo < hi) {
++        const mid = (lo + hi) / 2;
++        const e = nfkd_data.lowercases[mid];
++        if (e.cp == cp) return nfkd_data.lower_sequences[e.start..][0..e.len];
++        if (e.cp < cp) lo = mid + 1 else hi = mid;
++    }
++    return null;
++}
++
++// numpy Generator.integers: SeedSequence, PCG64, then Lemire bounded integers.
++
++const Pcg64 = struct {
++    state: u128,
++    inc: u128,
++
++    const multiplier: u128 = 0x2360ED051FC65DA44385DF649FCCF645;
++
++    /// PCG seeding: step from zero, add initstate, step again; inc = (initseq << 1) | 1 modulo 2^128.
++    fn init(seed: u64) Pcg64 {
++        const w = seedSequenceWords(seed);
++        const initstate: u128 = (@as(u128, w[0]) << 64) | @as(u128, w[1]);
++        const initseq: u128 = (@as(u128, w[2]) << 64) | @as(u128, w[3]);
++        const inc: u128 = (initseq << 1) | 1;
++        var state: u128 = 0;
++        state = state *% multiplier +% inc;
++        state +%= initstate;
++        state = state *% multiplier +% inc;
++        return .{ .state = state, .inc = inc };
++    }
++
++    fn next64(self: *Pcg64) u64 {
++        self.state = self.state *% multiplier +% self.inc;
++        const hi: u64 = @truncate(self.state >> 64);
++        const lo: u64 = @truncate(self.state);
++        const rot: u6 = @intCast(hi >> 58);
++        return std.math.rotr(u64, lo ^ hi, rot);
++    }
++
++    /// Lemire's bounded generator, numpy's masked=false path for Generator.integers.
++    fn boundedBelow(self: *Pcg64, bound: u64) u64 {
++        const threshold = (0 -% bound) % bound;
++        while (true) {
++            const x = self.next64();
++            const m = @as(u128, x) * @as(u128, bound);
++            if (@as(u64, @truncate(m)) >= threshold) return @intCast(m >> 64);
++        }
++    }
++};
++
++/// SeedSequence hashes into four words, draws eight words with a second hash, then pairs them little endian.
++fn seedSequenceWords(seed: u64) [4]u64 {
++    const entropy = [1]u32{@truncate(seed)};
++    var mixer = [4]u32{ 0, 0, 0, 0 };
++    var hc: u32 = 0x43b0d7e5;
++    for (&mixer, 0..) |*slot, i| {
++        slot.* = hashmix(if (i < entropy.len) entropy[i] else 0, &hc);
++    }
++    for (0..mixer.len) |i_src| {
++        for (0..mixer.len) |i_dst| {
++            if (i_src != i_dst) mixer[i_dst] = mixWords(mixer[i_dst], hashmix(mixer[i_src], &hc));
++        }
++    }
++    var out: [8]u32 = undefined;
++    var hcb: u32 = 0x8b51f9dd;
++    for (&out, 0..) |*slot, i| {
++        var dv = mixer[i % mixer.len];
++        dv ^= hcb;
++        hcb = hcb *% 0x58f38ded;
++        dv = dv *% hcb;
++        dv ^= dv >> 16;
++        slot.* = dv;
++    }
++    var w: [4]u64 = undefined;
++    for (0..4) |i| w[i] = @as(u64, out[2 * i]) | (@as(u64, out[2 * i + 1]) << 32);
++    return w;
++}
++
++fn hashmix(value: u32, hc: *u32) u32 {
++    var v = value ^ hc.*;
++    hc.* = hc.* *% 0x931e8875;
++    v = v *% hc.*;
++    v ^= v >> 16;
++    return v;
++}
++
++fn mixWords(x: u32, y: u32) u32 {
++    var result = 0xca01f9dd *% x -% 0x4973f715 *% y;
++    result ^= result >> 16;
++    return result;
++}
++
++test "pcg64 draws match the release's recorded multipliers" {
++    // From exl3-2.9bpw/engram-token-map.bin, multipliers (m-1)/2 per layer.
++    var rng1 = Pcg64.init(10007);
++    try std.testing.expectEqual(@as(u64, 38316048023122), rng1.boundedBelow(46539438283891));
++    try std.testing.expectEqual(@as(u64, 2419938046656), rng1.boundedBelow(46539438283891));
++    try std.testing.expectEqual(@as(u64, 17979836159674), rng1.boundedBelow(46539438283891));
++    try std.testing.expectEqual(@as(u64, 36993668729195), rng1.boundedBelow(46539438283891));
++    var rng14 = Pcg64.init(140098);
++    try std.testing.expectEqual(@as(u64, 33858405369630), rng14.boundedBelow(46539438283891));
++    try std.testing.expectEqual(@as(u64, 25755403400457), rng14.boundedBelow(46539438283891));
++    try std.testing.expectEqual(@as(u64, 15460673601360), rng14.boundedBelow(46539438283891));
++    try std.testing.expectEqual(@as(u64, 41309613242795), rng14.boundedBelow(46539438283891));
++}
++
++test "the normalizer chain matches the release's recorded behavior" {
++    const a = std.testing.allocator;
++    const cases = [_]struct { in: []const u8, want: []const u8 }{
++        .{ .in = "é", .want = "e" },
++        .{ .in = "ﬁ", .want = "fi" },
++        .{ .in = "İ", .want = "i" },
++        .{ .in = "가", .want = "가" },
++        .{ .in = "Äffin", .want = "affin" },
++        .{ .in = "ǅ", .want = "dz" },
++        .{ .in = "ẞ", .want = "ß" },
++        .{ .in = " ", .want = " " },
++        .{ .in = " a ", .want = "a" },
++        .{ .in = "a\t\tb", .want = "a b" },
++        .{ .in = "ﬄ", .want = "ffl" },
++        .{ .in = "Ⅷ", .want = "viii" },
++        .{ .in = "½", .want = "1⁄2" },
++        .{ .in = "㍿", .want = "株式会社" },
++        .{ .in = "Ω", .want = "ω" },
++        .{ .in = "K", .want = "k" },
++        .{ .in = "a\u{0301}\u{0328}", .want = "a" },
++        .{ .in = "x\u{200b}\u{00ad}y", .want = "x\u{200b}\u{00ad}y" },
++        .{ .in = "😀", .want = "😀" },
++    };
++    for (cases) |c| {
++        const got = try normalizeKey(a, c.in);
++        defer a.free(got);
++        try std.testing.expectEqualStrings(c.want, got);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/fast_prefetch.zig b/zig/src/families/deepseek_v41/fast_prefetch.zig
+new file mode 100644
+index 00000000..0b329572
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/fast_prefetch.zig
+@@ -0,0 +1,93 @@
++//! Coalesced read-ahead for the no-cache path: a layer's tensor ranges are merged
++//! into large spans before the shared prefetch reader warms the page cache.
++const std = @import("std");
++const core = @import("core");
++const Pack = @import("pack.zig").Pack;
++const Config = @import("config.zig").Config;
++const Span = core.checkpoint_read_ahead.Span;
++const Scope = core.checkpoint_read_ahead.Scope;
++
++/// Ranges closer than this are read together; the extra bytes stay in page cache.
++const gap: u64 = 1 << 20;
++
++const Range = struct {
++    file: u32,
++    lo: u64,
++    hi: u64,
++};
++
++fn less(_: void, a: Range, b: Range) bool {
++    if (a.file != b.file) return a.file < b.file;
++    if (a.lo != b.lo) return a.lo < b.lo;
++    return a.hi < b.hi;
++}
++
++fn emit(a: std.mem.Allocator, spans: *std.ArrayList(Span), paths: []?[:0]u8, pack: *const Pack, r: Range) !void {
++    if (paths[r.file] == null) {
++        const name = pack.files.items[r.file];
++        const buf = try a.allocSentinel(u8, pack.dir.len + 1 + name.len, 0);
++        @memcpy(buf[0..pack.dir.len], pack.dir);
++        buf[pack.dir.len] = '/';
++        @memcpy(buf[pack.dir.len + 1 ..][0..name.len], name);
++        paths[r.file] = buf;
++    }
++    const path = paths[r.file].?;
++    var lo = r.lo;
++    while (lo < r.hi) {
++        const hi = @min(r.hi, lo + core.checkpoint_read_ahead.chunk);
++        try spans.append(a, .{ .path = path.ptr, .lo = lo, .hi = hi });
++        lo = hi;
++    }
++}
++
++pub fn begin(gpa: std.mem.Allocator, io: std.Io, pack: *const Pack, cfg: *const Config, index: u32, count: usize) !Scope {
++    if (count == 0) return .{};
++    var arena = std.heap.ArenaAllocator.init(gpa);
++    errdefer arena.deinit();
++    const a = arena.allocator();
++
++    var buf: [160]u8 = undefined;
++    const prefix = try @import("names.zig").blockPrefix(cfg, index, &buf);
++    const end = prefix.len;
++    buf[end] = '.';
++    const pfx = buf[0 .. end + 1];
++
++    var ranges: std.ArrayList(Range) = .empty;
++    for (pack.names.keys(), pack.names.values()) |name, info| {
++        if (info.file >= pack.files.items.len) continue;
++        if (info.nbytes == 0 or !std.mem.startsWith(u8, name, pfx)) continue;
++        try ranges.append(a, .{ .file = info.file, .lo = info.start, .hi = info.start + info.nbytes });
++    }
++    if (ranges.items.len == 0) {
++        arena.deinit();
++        return .{};
++    }
++    std.mem.sort(Range, ranges.items, {}, less);
++
++    const paths = try a.alloc(?[:0]u8, pack.files.items.len);
++    @memset(paths, null);
++    var spans: std.ArrayList(Span) = .empty;
++    var cur: ?Range = null;
++    for (ranges.items) |r| {
++        if (cur) |*c| {
++            if (c.file == r.file and r.lo <= c.hi + gap) {
++                c.hi = @max(c.hi, r.hi);
++                continue;
++            }
++            try emit(a, &spans, paths, pack, c.*);
++        }
++        cur = r;
++    }
++    if (cur) |*c| try emit(a, &spans, paths, pack, c.*);
++    if (spans.items.len == 0) {
++        arena.deinit();
++        return .{};
++    }
++
++    const owned = try gpa.dupe(Span, spans.items);
++    const reader = core.checkpoint_read_ahead.start(gpa, io, owned, count) catch |e| {
++        gpa.free(owned);
++        return e;
++    };
++    return .{ .reader = reader, .arena = arena };
++}
+diff --git a/zig/src/families/deepseek_v41/forms_gpu.zig b/zig/src/families/deepseek_v41/forms_gpu.zig
+new file mode 100644
+index 00000000..ec74f0c5
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/forms_gpu.zig
+@@ -0,0 +1,77 @@
++//! Dense forms (s.<w>.lanes / s.<w>.T) built on the device from their trellis: dense3's
++//! trellis_to_strips_kernel writes the 8-column strip layout (into a scratch image for .lanes, straight
++//! into the form for .T), then dense3's to_lanes kernel for .lanes. Byte-identical to
++//! core/exl3_prepare.zig strips()/lanes() (checked on real trellis shapes).
++const std = @import("std");
++const cuda = @import("cuda");
++const dk = @import("dsv41_kernels");
++const load = @import("cuda_weights.zig");
++
++/// The source weight of a dense form role (`<w>` of "s.<w>.lanes" / "s.<w>.T"), null for any other role.
++fn sourceOf(role: []const u8) ?[]const u8 {
++    if (!std.mem.startsWith(u8, role, "s.")) return null;
++    for ([_][]const u8{ ".lanes", ".T" }) |suf| if (std.mem.endsWith(u8, role, suf)) return role[2 .. role.len - suf.len];
++    return null;
++}
++
++pub const Builder = struct {
++    driver: *const cuda.Driver,
++    dense: dk.dense.Ops,
++    weights: *const load.Weights,
++    scratch: ?cuda.DeviceBuffer = null,
++
++    pub fn deinit(b: *Builder) void {
++        if (b.scratch) |*s| {
++            b.driver.synchronize() catch {};
++            s.free();
++        }
++        b.scratch = null;
++    }
++
++    /// Builds `role` into `dst` on the builder's stream from ``<w>.trellis``; false: not a dense form, or a shape
++    /// the device path does not take (the caller builds it on the host). Returns only after the dst write is issued.
++    pub fn build(b: *Builder, role: []const u8, dst: u64) !bool {
++        const w = sourceOf(role) orelse return false;
++        const lanes = std.mem.endsWith(u8, role, ".lanes");
++        var name_buf: [256]u8 = undefined;
++        const tr_name = try std.fmt.bufPrint(&name_buf, "{s}.trellis", .{w});
++        const t = b.weights.get(tr_name) orelse return false;
++        if (t.rank != 3 or dst == 0) return false;
++        const kt = t.shape[0];
++        const nt = t.shape[1];
++        const words = t.shape[2];
++        if (kt == 0 or nt == 0 or nt % 8 != 0 or words == 0 or words % 8 != 0) return false;
++        const k2 = words / 8;
++        if (k2 < 4 or k2 > 16 or k2 % 2 != 0) return false;
++        const g: usize = if (k2 == 16) 1 else 2;
++        if (kt % g != 0) return false;
++        const run = 8 * words * 2;
++        const strip = kt * run;
++        const blocks = nt / 8;
++        const bytes = try std.math.mul(usize, blocks, strip);
++        if (t.len != bytes or bytes % 16 != 0) return false;
++        // TF_DSV41_FORMS_INPLACE binds a form over its own trellis (dst == t.ptr): the strips write must go
++        // through the scratch image, never read and write the same trellis in place.
++        const aliases = if (dst >= t.ptr) dst - t.ptr < t.len else t.ptr - dst < bytes;
++        if (lanes or aliases) {
++            if (b.scratch == null or b.scratch.?.len < bytes) {
++                if (b.scratch) |*s| {
++                    try b.dense.s.synchronize();
++                    s.free();
++                    b.scratch = null;
++                }
++                b.scratch = try cuda.DeviceBuffer.alloc(b.driver, bytes);
++            }
++            const sc = b.scratch.?.ptr;
++            try b.dense.trellisToStrips(t.ptr, sc, bytes, kt, nt, @intCast(k2));
++            if (lanes) {
++                try b.dense.relayout(sc, dst, bytes / 4, @intCast(k2), kt * 16, true);
++            } else {
++                try b.driver.check(b.driver.api.cuMemcpyDtoDAsync_v2(dst, sc, bytes, b.dense.s.handle), "cuMemcpyDtoDAsync");
++            }
++        } else {
++            try b.dense.trellisToStrips(t.ptr, dst, bytes, kt, nt, @intCast(k2));
++        }
++        return true;
++    }
++};
+diff --git a/zig/src/families/deepseek_v41/paged_rope.zig b/zig/src/families/deepseek_v41/paged_rope.zig
+index bf2b7cdd..80c2a083 100644
+--- a/zig/src/families/deepseek_v41/paged_rope.zig
++++ b/zig/src/families/deepseek_v41/paged_rope.zig
+@@ -4,6 +4,7 @@
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const boot_mem = @import("boot_mem.zig");
++const rope_tables = @import("rope_tables.zig");
+ 
+ const log = std.log.scoped(.dsv41);
+ 
+@@ -85,7 +86,8 @@ pub const PagedRope = struct {
+     misses: u64 = 0,
+     evictions: u64 = 0,
+ 
+-    pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, device: cuda.abi.Device, path: []const u8, want_bytes: usize, pool_mib: u32) !*PagedRope {
++    /// `path` null (or missing): each chunk's rows are generated in memory (rope_tables.zig), no rope.bin is read.
++    pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, device: cuda.abi.Device, path: ?[]const u8, want_bytes: usize, pool_mib: u32) !*PagedRope {
+         var vmm_ok: c_int = 0;
+         if (d.api.cuDeviceGetAttribute(&vmm_ok, .virtual_memory_management_supported, device) != cuda.abi.success or vmm_ok == 0)
+             return error.VmmUnsupported;
+@@ -113,16 +115,22 @@ pub const PagedRope = struct {
+         const va_len = std.mem.alignForward(usize, want_bytes, chunk_bytes);
+         const n_chunks: u32 = @intCast(va_len / chunk_bytes);
+ 
+-        const path_z = try gpa.dupeSentinel(u8, path, 0);
+-        defer gpa.free(path_z);
+-        const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY });
+-        if (fd < 0) return error.RopeOpenFailed;
+-        errdefer _ = std.c.close(fd);
+-        const end_off = std.c.lseek(fd, 0, std.c.SEEK.END);
+-        if (end_off < boot_mem.rope_header) return error.RopeTooShort;
+-        const file_size: usize = @intCast(end_off);
+-        const half_bytes = (file_size - boot_mem.rope_header) / 2;
+-        if (half_bytes < want_bytes) return error.RopeTooShort;
++        var fd: std.c.fd_t = -1;
++        errdefer {
++            if (fd >= 0) _ = std.c.close(fd);
++        }
++        var half_bytes: usize = want_bytes;
++        if (path) |p| {
++            const path_z = try gpa.dupeSentinel(u8, p, 0);
++            defer gpa.free(path_z);
++            fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY });
++            if (fd < 0) return error.RopeOpenFailed;
++            const end_off = std.c.lseek(fd, 0, std.c.SEEK.END);
++            if (end_off < boot_mem.rope_header) return error.RopeTooShort;
++            const file_size: usize = @intCast(end_off);
++            half_bytes = (file_size - boot_mem.rope_header) / 2;
++            if (half_bytes < want_bytes) return error.RopeTooShort;
++        }
+ 
+         const want_pool_bytes = @max(@as(usize, @max(pool_mib, 16)) << 20, 8 * chunk_bytes);
+         const pool_chunks = @min(2 * @as(usize, n_chunks), want_pool_bytes / chunk_bytes);
+@@ -299,18 +307,23 @@ pub const PagedRope = struct {
+             const byte_off: usize = @as(usize, nd.chunk) * pr.chunk_bytes;
+             const to_read: usize = @min(pr.chunk_bytes, pr.want_bytes -| byte_off);
+             if (to_read > 0) {
+-                const file_off: i64 = @intCast(boot_mem.rope_header + @as(usize, nd.table) * pr.half_bytes + byte_off);
+-                var got: usize = 0;
+-                while (got < to_read) {
+-                    const n = std.c.pread(pr.fd, pr.staging.ptr + got, to_read - got, file_off + @as(i64, @intCast(got)));
+-                    if (n <= 0) return error.RopeReadFailed;
+-                    got += @intCast(n);
++                if (pr.fd < 0) {
++                    // no rope.bin: the chunk's rows are generated exactly as torch's cos/sin produce them
++                    rope_tables.fillTable(pr.staging[0..to_read], nd.table, @as(u64, nd.chunk) * pr.rows_per_chunk, @intCast(to_read / 256));
++                } else {
++                    const file_off: i64 = @intCast(boot_mem.rope_header + @as(usize, nd.table) * pr.half_bytes + byte_off);
++                    var got: usize = 0;
++                    while (got < to_read) {
++                        const n = std.c.pread(pr.fd, pr.staging.ptr + got, to_read - got, file_off + @as(i64, @intCast(got)));
++                        if (n <= 0) return error.RopeReadFailed;
++                        got += @intCast(n);
++                    }
++                    if (@import("builtin").os.tag == .linux) {
++                        if (posix_fadvise_fn) |fa| _ = fa(pr.fd, file_off, @intCast(to_read), POSIX_FADV_DONTNEED);
++                    }
+                 }
+                 if (to_read < pr.chunk_bytes) @memset(pr.staging[to_read..], 0);
+                 try (cuda.DeviceBuffer{ .d = pr.driver, .ptr = new_va, .len = pr.chunk_bytes }).upload(0, pr.staging[0..to_read]);
+-                if (@import("builtin").os.tag == .linux) {
+-                    if (posix_fadvise_fn) |fa| _ = fa(pr.fd, file_off, @intCast(to_read), POSIX_FADV_DONTNEED);
+-                }
+             }
+             sl.mapped = true;
+             sl.table = nd.table;
+diff --git a/zig/src/families/deepseek_v41/prepared.zig b/zig/src/families/deepseek_v41/prepared.zig
+index 814a71bd..05c13d59 100644
+--- a/zig/src/families/deepseek_v41/prepared.zig
++++ b/zig/src/families/deepseek_v41/prepared.zig
+@@ -3,6 +3,7 @@ const std = @import("std");
+ const quiet = @import("builtin").is_test; // a test's stderr is the build runner's channel
+ const named = @import("named.zig");
+ const pack_mod = @import("pack.zig");
++const direct = @import("core").direct_io;
+ const Io = std.Io;
+ const Allocator = std.mem.Allocator;
+ 
+@@ -45,6 +46,11 @@ const sources = [_][]const u8{ @embedFile("named.zig"), @embedFile("plan.zig"),
+ 
+ pub const Stats = struct { hits: u32 = 0, misses: u32 = 0, written: u32 = 0, read_bytes: u64 = 0, read_ns: u64 = 0, write_ns: u64 = 0 };
+ 
++/// How `getIn` materialises a tensor file: with `page_slab` each tensor's buffer is rounded up to a page
++/// and the direct reader fills it in place. The builder's allocator must be arena-like: the truncated
++/// slice handed to the builder is never freed before the arena is reset.
++pub const GetOptions = struct { page_slab: bool = false };
++
+ pub const Cache = struct {
+     gpa: Allocator,
+     io: Io,
+@@ -59,7 +65,17 @@ pub const Cache = struct {
+     /// The cache TF_DSV41_PREPARED names, or null when unset.
+     pub fn fromEnv(gpa: Allocator, io: Io, p: *const pack_mod.Pack, key: Key) !?Cache {
+         const dir = (try @import("sys").environment.path("TF_DSV41_PREPARED", @import("sys").environment.Process.get(.{}, "TF_DSV41_PREPARED"))) orelse return null;
+-        return try open(gpa, io, dir, try packDigest(io, p), key, try @import("sys").environment.read(bool, "TF_DSV41_PREPARED_WRITE", false), try @import("sys").environment.read(bool, "TF_DSV41_PREPARED_VERIFY", false));
++        var abuf: [std.fs.max_path_bytes]u8 = undefined;
++        const apath = std.fmt.bufPrint(&abuf, "{s}/pack-attest.bin", .{dir}) catch "";
++        const digest = blk: {
++            if (apath.len > 0) {
++                if (readAttest(io, p, apath)) |d| break :blk d;
++            }
++            const d = try packDigest(io, p);
++            writeAttest(io, p, dir, d) catch |e| if (!quiet) std.log.warn("dsv41 prepared: pack attestation not written ({t})", .{e});
++            break :blk d;
++        };
++        return try open(gpa, io, dir, digest, key, try @import("sys").environment.read(bool, "TF_DSV41_PREPARED_WRITE", false), try @import("sys").environment.read(bool, "TF_DSV41_PREPARED_VERIFY", false));
+     }
+ 
+     pub fn open(gpa: Allocator, io: Io, dir: []const u8, pack_digest: [32]u8, key: Key, write: bool, verify: bool) !Cache {
+@@ -108,15 +124,26 @@ pub const Cache = struct {
+ 
+     /// Fills `b` from ``<tag>.bin``: true when read, false when there is no usable file (`b` is then untouched).
+     pub fn get(c: *Cache, b: *named.Builder, tag: []const u8, expected: []const named.Named) !bool {
++        return c.getIn(b, tag, expected, .{});
++    }
++
++    /// `get` with the reader's options (`GetOptions`).
++    pub fn getIn(c: *Cache, b: *named.Builder, tag: []const u8, expected: []const named.Named, opts: GetOptions) !bool {
+         var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+         const t0 = Io.Clock.awake.now(c.io).toNanoseconds();
+-        const file = Io.Dir.cwd().openFile(c.io, try c.path(&pbuf, tag, ""), .{}) catch {
++        const fpath = try c.path(&pbuf, tag, "");
++        const file = Io.Dir.cwd().openFile(c.io, fpath, .{}) catch {
+             c.stats.misses += 1;
+             return false;
+         };
+         defer file.close(c.io);
+         defer @import("core").checkpoint.cache.drop(file);
+-        const got = readInto(b.gpa, c.io, file, b, c.verify, expected) catch |e| {
++        var pathz: ?[:0]const u8 = null;
++        if (fpath.len < pbuf.len) {
++            pbuf[fpath.len] = 0;
++            pathz = pbuf[0..fpath.len :0];
++        }
++        const got = readInto(b.gpa, c.io, file, b, c.verify, expected, pathz, opts) catch |e| {
+             if (!quiet) std.log.warn("dsv41 prepared: {s} unusable ({t}); building it from the pack", .{ pbuf[0 .. c.root.len + tag.len + 5], e });
+             c.stats.misses += 1;
+             return false;
+@@ -151,11 +178,19 @@ pub const Cache = struct {
+ pub fn packDigest(io: Io, p: *const pack_mod.Pack) ![32]u8 {
+     var h = std.crypto.hash.sha2.Sha256.init(.{});
+     var path: [std.fs.max_path_bytes]u8 = undefined;
+-    var chunk: [65536]u8 = undefined;
++    var zpathbuf: [std.fs.max_path_bytes:0]u8 = undefined;
++    var zpath: [:0]const u8 = undefined;
++    const dio = @import("core").direct_io;
++    const chunk = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(dio.alignment), dio.chunk);
++    defer std.heap.page_allocator.free(chunk);
+     for (p.files.items) |name| {
+-        const file = try Io.Dir.cwd().openFile(io, try std.fmt.bufPrint(&path, "{s}/{s}", .{ p.dir, name }), .{});
++        const rel = try std.fmt.bufPrint(&path, "{s}/{s}", .{ p.dir, name });
++        @memcpy(zpathbuf[0..rel.len], rel); zpathbuf[rel.len] = 0; zpath = zpathbuf[0..rel.len :0];
++        const file = try Io.Dir.cwd().openFile(io, rel, .{});
+         defer file.close(io);
+         defer @import("core").checkpoint.cache.drop(file);
++        var df = try dio.File.open(zpath);
++        defer df.close();
+         const stat = try file.stat(io);
+         h.update(std.mem.asBytes(&@as(u64, name.len)));
+         h.update(name);
+@@ -163,8 +198,7 @@ pub fn packDigest(io: Io, p: *const pack_mod.Pack) ![32]u8 {
+         var off: u64 = 0;
+         while (off < stat.size) {
+             const want: usize = @intCast(@min(chunk.len, stat.size - off));
+-            if (try file.readPositionalAll(io, chunk[0..want], off) != want) return error.ShortRead;
+-            h.update(chunk[0..want]);
++            h.update(try df.read(chunk, off, want));
+             off += want;
+         }
+         const after = try file.stat(io);
+@@ -175,10 +209,32 @@ pub fn packDigest(io: Io, p: *const pack_mod.Pack) ![32]u8 {
+     return digest;
+ }
+ 
++/// Descriptor-only identity for the no-cache route: the same six stamps the pack
++/// attestation checks, so a changed shard changes the session checkpoint identity.
++pub fn packStatDigest(io: Io, p: *const pack_mod.Pack) ![32]u8 {
++    var h = std.crypto.hash.sha2.Sha256.init(.{});
++    var path: [std.fs.max_path_bytes]u8 = undefined;
++    for (p.files.items) |name| {
++        const file = try Io.Dir.cwd().openFile(io, try std.fmt.bufPrint(&path, "{s}/{s}", .{ p.dir, name }), .{});
++        defer file.close(io);
++        const key = @import("core").digest_cache.Key.of(file, io) catch return error.DigestStatFailed;
++        h.update(std.mem.asBytes(&@as(u64, name.len)));
++        h.update(name);
++        h.update(std.mem.asBytes(&key.device));
++        h.update(std.mem.asBytes(&key.inode));
++        h.update(std.mem.asBytes(&key.size));
++        h.update(std.mem.asBytes(&key.mtime));
++        h.update(std.mem.asBytes(&key.ctime));
++    }
++    var digest: [32]u8 = undefined;
++    h.final(&digest);
++    return digest;
++}
++
+ /// The pack's content digest: an open cache's, else read here (``packDigest`` reads every byte).
+ pub fn packIdentity(io: Io, p: *const pack_mod.Pack, cache: ?*const Cache) ![32]u8 {
+     if (cache) |c| return c.pack_digest;
+-    return packDigest(io, p);
++    return packStatDigest(io, p);
+ }
+ 
+ const Entry = extern struct {
+@@ -225,8 +281,202 @@ fn writeOut(gpa: Allocator, io: Io, file: Io.File, b: *const named.Builder) !voi
+     try file.setLength(io, cursor);
+ }
+ 
++const attest_magic = "TFDSV41A";
++
++fn attestPutU32(out: *std.ArrayList(u8), a: Allocator, v: u32) !void {
++    var b: [4]u8 = undefined;
++    std.mem.writeInt(u32, &b, v, .little);
++    try out.appendSlice(a, &b);
++}
++
++fn attestPutU64(out: *std.ArrayList(u8), a: Allocator, v: u64) !void {
++    var b: [8]u8 = undefined;
++    std.mem.writeInt(u64, &b, v, .little);
++    try out.appendSlice(a, &b);
++}
++
++fn attestReadU32(data: []const u8, at: *usize) !u32 {
++    if (data.len - at.* < 4) return error.BadManifest;
++    var b: [4]u8 = undefined;
++    @memcpy(&b, data[at.*..][0..4]);
++    at.* += 4;
++    return std.mem.readInt(u32, &b, .little);
++}
++
++fn attestReadU64(data: []const u8, at: *usize) !u64 {
++    if (data.len - at.* < 8) return error.BadManifest;
++    var b: [8]u8 = undefined;
++    @memcpy(&b, data[at.*..][0..8]);
++    at.* += 8;
++    return std.mem.readInt(u64, &b, .little);
++}
++
++/// The canonical pack digest recorded after a full read, reused while every shard's descriptor stamps agree.
++fn readAttest(io: Io, p: *const pack_mod.Pack, path: []const u8) ?[32]u8 {
++    const data = Io.Dir.cwd().readFileAlloc(io, path, std.heap.page_allocator, .limited(1 << 20)) catch return null;
++    defer std.heap.page_allocator.free(data);
++    if (data.len < 8 or !std.mem.eql(u8, data[0..8], attest_magic)) return null;
++    var at: usize = 8;
++    if ((attestReadU32(data, &at) catch return null) != 1) return null;
++    const dir_len = attestReadU32(data, &at) catch return null;
++    if (data.len - at < dir_len) return null;
++    if (!std.mem.eql(u8, data[at..][0..dir_len], p.dir)) return null;
++    at += dir_len;
++    if (data.len - at < 32) return null;
++    var digest: [32]u8 = undefined;
++    @memcpy(&digest, data[at..][0..32]);
++    at += 32;
++    if ((attestReadU32(data, &at) catch return null) != @as(u32, @intCast(p.files.items.len))) return null;
++    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
++    for (p.files.items) |name| {
++        const nlen = attestReadU32(data, &at) catch return null;
++        if (data.len - at < nlen) return null;
++        if (!std.mem.eql(u8, name, data[at..][0..nlen])) return null;
++        at += nlen;
++        if (data.len - at < 48) return null;
++        var stamps: [6]u64 = undefined;
++        for (&stamps) |*s| s.* = attestReadU64(data, &at) catch return null;
++        const fpath = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ p.dir, name }) catch return null;
++        const file = Io.Dir.cwd().openFile(io, fpath, .{}) catch return null;
++        defer file.close(io);
++        const key = @import("core").digest_cache.Key.of(file, io) catch return null;
++        if (key.device != stamps[0]) return null;
++        if (@as(u64, @truncate(key.inode)) != stamps[1] or @as(u64, @truncate(key.inode >> 64)) != stamps[2]) return null;
++        if (key.size != stamps[3]) return null;
++        if (@as(u64, @bitCast(@as(i64, @truncate(key.mtime)))) != stamps[4]) return null;
++        if (@as(u64, @bitCast(@as(i64, @truncate(key.ctime)))) != stamps[5]) return null;
++    }
++    if (at != data.len) return null;
++    return digest;
++}
++
++/// Records the canonical digest and each shard's descriptor stamps atomically under the prepared root.
++fn writeAttest(io: Io, p: *const pack_mod.Pack, dir: []const u8, digest: [32]u8) !void {
++    const a = std.heap.page_allocator;
++    var out: std.ArrayList(u8) = .empty;
++    defer out.deinit(a);
++    try out.appendSlice(a, attest_magic);
++    try attestPutU32(&out, a, 1);
++    try attestPutU32(&out, a, @intCast(p.dir.len));
++    try out.appendSlice(a, p.dir);
++    try out.appendSlice(a, &digest);
++    try attestPutU32(&out, a, @intCast(p.files.items.len));
++    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
++    for (p.files.items) |name| {
++        try attestPutU32(&out, a, @intCast(name.len));
++        try out.appendSlice(a, name);
++        const fpath = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ p.dir, name }) catch return error.NameTooLong;
++        const file = try Io.Dir.cwd().openFile(io, fpath, .{});
++        defer file.close(io);
++        const key = @import("core").digest_cache.Key.of(file, io) catch return error.DigestStatFailed;
++        try attestPutU64(&out, a, key.device);
++        try attestPutU64(&out, a, @truncate(key.inode));
++        try attestPutU64(&out, a, @truncate(key.inode >> 64));
++        try attestPutU64(&out, a, key.size);
++        try attestPutU64(&out, a, @bitCast(@as(i64, @truncate(key.mtime))));
++        try attestPutU64(&out, a, @bitCast(@as(i64, @truncate(key.ctime))));
++    }
++    var mpath: [std.fs.max_path_bytes]u8 = undefined;
++    var tpath: [std.fs.max_path_bytes]u8 = undefined;
++    const mp = try std.fmt.bufPrint(&mpath, "{s}/pack-attest.bin", .{dir});
++    const tp = try std.fmt.bufPrint(&tpath, "{s}/pack-attest.tmp", .{dir});
++    const cwd = Io.Dir.cwd();
++    cwd.createDirPath(io, dir) catch {};
++    {
++        const file = try cwd.createFile(io, tp, .{ .truncate = true });
++        defer file.close(io);
++        try file.writePositionalAll(io, out.items, 0);
++    }
++    try cwd.rename(tp, cwd, mp, io);
++}
++
++/// Direct-read staging over one prepared file's payloads; falls back to the buffered handle on any error.
++const Payload = struct {
++    path: ?[:0]const u8,
++    total: u64,
++    file: ?direct.File = null,
++    buf: ?direct.Buffer = null,
++    at: u64 = 0,
++    end: u64 = 0,
++    broken: bool = false,
++
++    fn close(p: *Payload) void {
++        if (p.buf) |b| std.heap.page_allocator.free(b);
++        if (p.file) |*f| f.close();
++        p.* = undefined;
++    }
++
++    fn read(p: *Payload, io: Io, buffered: Io.File, offset: u64, out: []u8) !void {
++        if (out.len == 0) return;
++        if (p.path == null or p.broken) {
++            if (try buffered.readPositionalAll(io, out, offset) != out.len) return error.Truncated;
++            return;
++        }
++        if (p.file == null) {
++            var f = direct.File.open(p.path.?) catch {
++                p.broken = true;
++                if (try buffered.readPositionalAll(io, out, offset) != out.len) return error.Truncated;
++                return;
++            };
++            const b = std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(direct.alignment), direct.chunk + direct.alignment) catch {
++                f.close();
++                p.broken = true;
++                if (try buffered.readPositionalAll(io, out, offset) != out.len) return error.Truncated;
++                return;
++            };
++            p.file = f;
++            p.buf = b;
++        }
++        var done: usize = 0;
++        while (done < out.len) {
++            const pos: u64 = offset + done;
++            if (pos < p.at or pos >= p.end) {
++                const want: usize = @intCast(@min(@as(u64, direct.chunk), p.total - pos));
++                if (want == 0) return error.Truncated;
++                const got = p.file.?.read(p.buf.?, pos, want) catch {
++                    p.broken = true;
++                    if (try buffered.readPositionalAll(io, out, offset) != out.len) return error.Truncated;
++                    return;
++                };
++                if (got.len == 0) return error.Truncated;
++                p.at = pos;
++                p.end = pos + got.len;
++            }
++            const avail: usize = @intCast(p.end - pos);
++            const take = @min(out.len - done, avail);
++            const bo: usize = @intCast(pos - p.at);
++            @memcpy(out[done..][0..take], p.buf.?[bo..][0..take]);
++            done += take;
++        }
++    }
++
++    /// Reads `len` bytes at `offset` in place into `dst` (page-aligned, `span(offset, len)` long) with O_DIRECT
++    /// when the file takes it; a refused open or read falls back to the buffered handle from then on.
++    fn readDirect(p: *Payload, io: Io, buffered: Io.File, offset: u64, dst: direct.Buffer, len: usize) !void {
++        if (len == 0) return;
++        if (dst.len < direct.span(offset, len)) return error.BufferTooSmall;
++        if (!p.broken and p.path != null) {
++            if (p.file == null) {
++                if (direct.File.open(p.path.?)) |f| {
++                    p.file = f;
++                } else |_| {
++                    p.broken = true;
++                }
++            }
++            if (p.file) |f| {
++                if (f.read(dst, offset, len)) |_| {
++                    return;
++                } else |_| {
++                    p.broken = true;
++                }
++            }
++        }
++        if (try buffered.readPositionalAll(io, dst[0..len], offset) != len) return error.Truncated;
++    }
++};
++
+ /// Reads every tensor of a file into `b` (each into its own buffer); returns payload bytes. On error `b` gets nothing.
+-fn readInto(gpa: Allocator, io: Io, file: Io.File, b: *named.Builder, verify: bool, expected: []const named.Named) !u64 {
++fn readInto(gpa: Allocator, io: Io, file: Io.File, b: *named.Builder, verify: bool, expected: []const named.Named, path: ?[:0]const u8, opts: GetOptions) !u64 {
+     var fixed: [16]u8 = undefined;
+     if (try file.readPositionalAll(io, &fixed, 0) != 16) return error.Truncated;
+     if (!std.mem.eql(u8, fixed[0..8], magic)) return error.BadMagic;
+@@ -234,6 +484,8 @@ fn readInto(gpa: Allocator, io: Io, file: Io.File, b: *named.Builder, verify: bo
+     const count = std.mem.readInt(u32, fixed[12..16], .little);
+     const total = try file.length(io);
+     if (count != expected.len or count > 1_000_000 or total < 16 or count > (total - 16) / (@sizeOf(Entry) + 1)) return error.BadEntry;
++    var payload: Payload = .{ .path = path, .total = total };
++    defer payload.close();
+     var got: std.ArrayList(named.Named) = .empty;
+     errdefer {
+         for (got.items) |n| {
+@@ -276,9 +528,17 @@ fn readInto(gpa: Allocator, io: Io, file: Io.File, b: *named.Builder, verify: bo
+         for (got.items) |prior| {
+             if (std.mem.eql(u8, name, prior.name)) return error.BadEntry;
+         }
+-        const data = try gpa.alignedAlloc(u8, .@"16", e.len);
++        const len: usize = @intCast(e.len);
++        const data: []align(16) u8 = if (opts.page_slab) blk: {
++            const raw: direct.Buffer = try gpa.alignedAlloc(u8, .fromByteUnits(direct.alignment), @intCast(try aligned(e.len)));
++            try payload.readDirect(io, file, e.offset, raw, len);
++            break :blk raw[0..len];
++        } else blk: {
++            const raw = try gpa.alignedAlloc(u8, .@"16", e.len);
++            try payload.read(io, file, e.offset, raw);
++            break :blk raw;
++        };
+         errdefer gpa.free(data);
+-        if (try file.readPositionalAll(io, data, e.offset) != data.len) return error.Truncated;
+         if (verify) {
+             var sha: [32]u8 = undefined;
+             std.crypto.hash.sha2.Sha256.hash(data, &sha, .{});
+@@ -484,6 +744,41 @@ test "Pack identity: a boot with the prepared cache reads the pack's bytes once,
+     try std.testing.expectError(error.FileNotFound, packIdentity(io, &pack, null));
+ }
+ 
++test "page_slab images round-trip through a reset arena" {
++    const gpa = std.testing.allocator;
++    const io = std.testing.io;
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
++    defer gpa.free(root);
++    var p = pack_mod.Pack.init(gpa);
++    defer p.deinit();
++    const key: Key = .{ .rank = 0, .world = 1, .o_groups = 1, .blocks = &.{}, .dspark = false };
++    var c = try Cache.open(gpa, io, root, @splat(3), key, true, false);
++    defer c.deinit();
++    var src: named.Builder = .{ .gpa = gpa, .io = io, .pack = &p };
++    defer src.deinit();
++    for ([_]usize{ 1, 4096, 5000, 4096 * 3 + 7 }, 0..) |n, i| {
++        const bytes = try gpa.alignedAlloc(u8, .@"16", n);
++        for (bytes, 0..) |*x, j| x.* = @truncate(j *% 13 +% i);
++        try src.out.append(gpa, .{ .name = try std.fmt.allocPrint(gpa, "L0.t{d}", .{i}), .kind = .u8, .shape = .{ n, 1, 1, 1 }, .rank = 1, .bytes = bytes });
++    }
++    try c.put(&src, "L0");
++    var arena = std.heap.ArenaAllocator.init(gpa);
++    defer arena.deinit();
++    for (0..2) |_| {
++        _ = arena.reset(.retain_capacity);
++        var back: named.Builder = .{ .gpa = arena.allocator(), .io = io, .pack = &p };
++        try std.testing.expect(try c.getIn(&back, "L0", src.out.items, .{ .page_slab = true }));
++        try std.testing.expectEqual(src.out.items.len, back.out.items.len);
++        for (src.out.items, back.out.items) |x, y| {
++            try std.testing.expectEqual(x.bytes.len, y.bytes.len);
++            try std.testing.expect(std.mem.isAligned(@intFromPtr(y.bytes.ptr), direct.alignment));
++            try std.testing.expectEqualSlices(u8, x.bytes, y.bytes);
++        }
++    }
++}
++
+ test "prepared: a release key moves with its resolved cuts, even at the same shape" {
+     const gpa = std.testing.allocator;
+     const io = std.testing.io;
+diff --git a/zig/src/families/deepseek_v41/rope_tables.zig b/zig/src/families/deepseek_v41/rope_tables.zig
+new file mode 100644
+index 00000000..cc4c856d
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/rope_tables.zig
+@@ -0,0 +1,419 @@
++//! Runtime RoPE tables (main + compressed) bit-identical to the release's rope.bin:
++//! the same Sleef 3.6.1 FMA AdvSIMD float4 sin/cos that PyTorch's CPU path uses, so no
++//! rope asset file has to be built or read.
++const std = @import("std");
++
++const V4 = @Vector(4, f32);
++const I4 = @Vector(4, i32);
++const U4 = @Vector(4, u32);
++const B4 = @Vector(4, bool);
++const Vf2 = struct { x: V4, y: V4 };
++
++const plain_bits = [_]u32{
++    0x3f800000, 0x3f3ff911, 0x3f0ff59a, 0x3ed7e89b, 0x3ea1e89b, 0x3e72d423, 0x3e361887, 0x3e088d77,
++    0x3dcccccd, 0x3d99940d, 0x3d6655c2, 0x3d2cba15, 0x3d0186e3, 0x3cc2434f, 0x3c91ad39, 0x3c5a7bf2,
++    0x3c23d70a, 0x3bf5b9b0, 0x3bb8449c, 0x3b8a2e77, 0x3b4f3e38, 0x3b1b690d, 0x3ae91528, 0x3aaec98e,
++    0x3a83126f, 0x3a44948c, 0x3a136a16, 0x39dd1725, 0x39a5cb60, 0x3978a815, 0x393a7753, 0x390bd472,
++};
++const comp_bits = [_]u32{
++    0x3f800000, 0x3f300a3a, 0x3ef21c1f, 0x3ea67d01, 0x3e64f92e, 0x3e1d7475, 0x3dd88cb4, 0x3d94e963,
++    0x3d4ccccd, 0x3d0cd4fb, 0x3cc1b019, 0x3c8530ce, 0x3c372dbf, 0x3bfbed88, 0x3bad3d5e, 0x3b6e4237,
++    0x3b147ae1, 0x3ab714e0, 0x3a5ebdb6, 0x3a0530ce, 0x399bb3af, 0x39305978, 0x38be904d, 0x383e9b5f,
++    0x37a3d70c, 0x36b443d0, 0x3677eba6, 0x362a7be8, 0x35ea77ff, 0x35a13bdc, 0x355dbf30, 0x35187c4d,
++};
++
++const plain: [32]f32 = blk: {
++    var out: [32]f32 = undefined;
++    for (plain_bits, 0..) |b, i| out[i] = @bitCast(b);
++    break :blk out;
++};
++const comp: [32]f32 = blk: {
++    var out: [32]f32 = undefined;
++    for (comp_bits, 0..) |b, i| out[i] = @bitCast(b);
++    break :blk out;
++};
++
++/// Sleef 3.6.1 Sleef_rempitabsp, exact bit patterns (416 floats).
++const rempitab = [_]u32{
++    0x3e22f980, 0x335b9390, 0x2782a540, 0x9b762a0c, 0x3d0be60c, 0x31dc9c88, 0x24a94fe0, 0x191d5f48,
++    0x3d0be60c, 0x31dc9c88, 0x24a94fe0, 0x191d5f48, 0x3b3e60dc, 0xaed8ddf4, 0xa33580f4, 0x980a82e1,
++    0x3b3e60dc, 0xaed8ddf4, 0xa33580f4, 0x980a82e1, 0x3b3e60dc, 0xaed8ddf4, 0xa33580f4, 0x980a82e1,
++    0x3b3e60dc, 0xaed8ddf4, 0xa33580f4, 0x980a82e1, 0x3a79836c, 0x2f139104, 0x23a53f84, 0x17eafa3f,
++    0x3a79836c, 0x2f139104, 0x23a53f84, 0x17eafa3f, 0x39f306dc, 0x2d9c8828, 0x2294fe14, 0x96282e0b,
++    0x39660db8, 0x2d9c8828, 0x2294fe14, 0x96282e0b, 0x38cc1b70, 0x2d9c8828, 0x2294fe14, 0x96282e0b,
++    0x381836e4, 0x2c644150, 0x2127f09c, 0x15afa3ea, 0x36c1b724, 0x2bc882a4, 0x201fc274, 0x14be8faa,
++    0x36c1b724, 0x2bc882a4, 0x201fc274, 0x14be8faa, 0x36c1b724, 0x2bc882a4, 0x201fc274, 0x14be8faa,
++    0x36036e4c, 0x2b110548, 0x201fc274, 0x14be8faa, 0x335b9390, 0x2782a540, 0x9b762a0c, 0x0efa9a6f,
++    0x335b9390, 0x2782a540, 0x9b762a0c, 0x0efa9a6f, 0x335b9390, 0x2782a540, 0x9b762a0c, 0x0efa9a6f,
++    0x335b9390, 0x2782a540, 0x9b762a0c, 0x0efa9a6f, 0x335b9390, 0x2782a540, 0x9b762a0c, 0x0efa9a6f,
++    0x335b9390, 0x2782a540, 0x9b762a0c, 0x0efa9a6f, 0x32b72720, 0x2782a540, 0x9b762a0c, 0x0efa9a6f,
++    0x31dc9c88, 0x24a94fe0, 0x191d5f48, 0x8c2cb224, 0x31dc9c88, 0x24a94fe0, 0x191d5f48, 0x8c2cb224,
++    0x31393910, 0x24a94fe0, 0x191d5f48, 0x8c2cb224, 0x3064e440, 0x24a94fe0, 0x191d5f48, 0x8c2cb224,
++    0x3064e440, 0x24a94fe0, 0x191d5f48, 0x8c2cb224, 0x2fc9c880, 0x24a94fe0, 0x191d5f48, 0x8c2cb224,
++    0x2f139104, 0x23a53f84, 0x17eafa3c, 0x0ca9a6ee, 0x2d9c8828, 0x2294fe14, 0x96282e08, 0x8b32c890,
++    0x2d9c8828, 0x2294fe14, 0x96282e08, 0x8b32c890, 0x2d9c8828, 0x2294fe14, 0x96282e08, 0x8b32c890,
++    0x2c644150, 0x2127f09c, 0x15afa3e8, 0x0a9a6ee0, 0x2c644150, 0x2127f09c, 0x15afa3e8, 0x0a9a6ee0,
++    0x2c644150, 0x2127f09c, 0x15afa3e8, 0x0a9a6ee0, 0x2bc882a4, 0x201fc274, 0x14be8fa8, 0x09537703,
++    0x2b110548, 0x201fc274, 0x14be8fa8, 0x09537703, 0x29882a54, 0x9b762a0c, 0x0efa9a6c, 0x03b81b6c,
++    0x29882a54, 0x9b762a0c, 0x0efa9a6c, 0x03b81b6c, 0x29882a54, 0x9b762a0c, 0x0efa9a6c, 0x03b81b6c,
++    0x2782a540, 0x9b762a0c, 0x0efa9a6c, 0x03b81b6c, 0x2782a540, 0x9b762a0c, 0x0efa9a6c, 0x03b81b6c,
++    0x2782a540, 0x9b762a0c, 0x0efa9a6c, 0x03b81b6c, 0x2782a540, 0x9b762a0c, 0x0efa9a6c, 0x03b81b6c,
++    0x24a94fe0, 0x191d5f48, 0x8c2cb224, 0x0006db15, 0x24a94fe0, 0x191d5f48, 0x8c2cb224, 0x0006db15,
++    0x24a94fe0, 0x191d5f48, 0x8c2cb224, 0x0006db15, 0x24a94fe0, 0x191d5f48, 0x8c2cb224, 0x0006db15,
++    0x24a94fe0, 0x191d5f48, 0x8c2cb224, 0x0006db15, 0x24a94fe0, 0x191d5f48, 0x8c2cb224, 0x0006db15,
++    0x23a53f84, 0x17eafa3c, 0x0ca9a6ec, 0x0181b6c5, 0x23a53f84, 0x17eafa3c, 0x0ca9a6ec, 0x0181b6c5,
++    0x2294fe14, 0x96282e08, 0x8b32c890, 0x0006db15, 0x2294fe14, 0x96282e08, 0x8b32c890, 0x0006db15,
++    0x2127f09c, 0x15afa3e8, 0x0a9a6ee0, 0x0006db15, 0x2127f09c, 0x15afa3e8, 0x0a9a6ee0, 0x0006db15,
++    0x2127f09c, 0x15afa3e8, 0x0a9a6ee0, 0x0006db15, 0x201fc274, 0x14be8fa8, 0x09537700, 0x0006db15,
++    0x201fc274, 0x14be8fa8, 0x09537700, 0x0006db15, 0x1efe13ac, 0x91382b2c, 0x8508fc90, 0x800004eb,
++    0x1efe13ac, 0x91382b2c, 0x8508fc90, 0x800004eb, 0x1efe13ac, 0x91382b2c, 0x8508fc90, 0x800004eb,
++    0x1e7c2758, 0x91382b2c, 0x8508fc90, 0x800004eb, 0x1df84eb0, 0x91382b2c, 0x8508fc90, 0x800004eb,
++    0x3d709d5c, 0x3251f534, 0x265dc0d8, 0x1b58a566, 0x3ce13abc, 0x31a3ea68, 0x265dc0d8, 0x1b58a566,
++    0x3c42757c, 0x308fa9a4, 0x25bb81b4, 0x1ab14acd, 0x3b84eaf8, 0x308fa9a4, 0x25bb81b4, 0x1ab14acd,
++    0x391d5f48, 0xac2cb224, 0x1e5b6294, 0x12cc9e22, 0x391d5f48, 0xac2cb224, 0x1e5b6294, 0x12cc9e22,
++    0x391d5f48, 0xac2cb224, 0x1e5b6294, 0x12cc9e22, 0x391d5f48, 0xac2cb224, 0x1e5b6294, 0x12cc9e22,
++    0x391d5f48, 0xac2cb224, 0x1e5b6294, 0x12cc9e22, 0x37eafa3c, 0x2ca9a6ec, 0x2181b6c4, 0x1615993c,
++    0x37eafa3c, 0x2ca9a6ec, 0x2181b6c4, 0x1615993c, 0x37eafa3c, 0x2ca9a6ec, 0x2181b6c4, 0x1615993c,
++    0x3755f47c, 0x2ba69bb8, 0x1e5b6294, 0x12cc9e22, 0x36abe8f8, 0x2ba69bb8, 0x1e5b6294, 0x12cc9e22,
++    0x35afa3e8, 0x2a9a6ee0, 0x1e5b6294, 0x12cc9e22, 0x35afa3e8, 0x2a9a6ee0, 0x1e5b6294, 0x12cc9e22,
++    0x34be8fa8, 0x29537700, 0x1e5b6294, 0x12cc9e22, 0x34be8fa8, 0x29537700, 0x1e5b6294, 0x12cc9e22,
++    0x33fa3ea4, 0x28a6ee04, 0x1db6c528, 0x12cc9e22, 0x33fa3ea4, 0x28a6ee04, 0x1db6c528, 0x12cc9e22,
++    0x33747d4c, 0x279bb818, 0x1cdb14ac, 0x10c9e21d, 0x32e8fa98, 0x279bb818, 0x1cdb14ac, 0x10c9e21d,
++    0x3251f534, 0x265dc0d8, 0x1b58a564, 0x1013c439, 0x31a3ea68, 0x265dc0d8, 0x1b58a564, 0x1013c439,
++    0x308fa9a4, 0x25bb81b4, 0x1ab14acc, 0x0e9e21c8, 0x308fa9a4, 0x25bb81b4, 0x1ab14acc, 0x0e9e21c8,
++    0x2efa9a6c, 0x23b81b6c, 0x1725664c, 0x0c443904, 0x2efa9a6c, 0x23b81b6c, 0x1725664c, 0x0c443904,
++    0x2efa9a6c, 0x23b81b6c, 0x1725664c, 0x0c443904, 0x2efa9a6c, 0x23b81b6c, 0x1725664c, 0x0c443904,
++    0x2e7534dc, 0x22e06db0, 0x1725664c, 0x0c443904, 0x2dea69bc, 0xa17c9274, 0x95d4cd84, 0x8ade37df,
++    0x2d54d374, 0x2240db60, 0x1725664c, 0x0c443904, 0x2ca9a6ec, 0x2181b6c4, 0x1615993c, 0x09872084,
++    0x2ba69bb8, 0x1e5b6294, 0x12cc9e20, 0x07641080, 0x2ba69bb8, 0x1e5b6294, 0x12cc9e20, 0x07641080,
++    0x2a9a6ee0, 0x1e5b6294, 0x12cc9e20, 0x07641080, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++};
++
++// Sleef constants (misc.h).
++const M_1_PI: f32 = @as(f32, 0.318309886183790671537767526745028724);
++const PI_Af: f32 = 3.140625;
++const PI_Bf: f32 = 0.0009670257568359375;
++const PI_Cf: f32 = 6.2771141529083251953e-07;
++const PI_Df: f32 = 1.2154201256553420762e-10;
++const TRIGRANGEMAXf: f32 = 39000.0;
++const PI_A2f: f32 = 3.1414794921875;
++const PI_B2f: f32 = 0.00011315941810607910156;
++const PI_C2f: f32 = 1.9841872589410058936e-09;
++const TRIGRANGEMAX2f: f32 = 125.0;
++
++const half_pi_hi: f32 = -1.5707963705062866211; // 3.1415927410125732422f * -0.5
++const half_pi_lo: f32 = 4.371138828673793e-08; // -8.7422776573475857731e-08f * -0.5
++
++const neg_PI_A2f_half: f32 = @bitCast(@as(u32, 0xbfc90e00));
++const neg_PI_B2f_half: f32 = @bitCast(@as(u32, 0xb86d5000));
++const neg_PI_C2f_half: f32 = @bitCast(@as(u32, 0xb0885a31));
++
++fn vf(x: f32) V4 {
++    return @splat(x);
++}
++
++fn vmul(x: V4, y: V4) V4 {
++    return x * y;
++}
++fn vadd(x: V4, y: V4) V4 {
++    return x + y;
++}
++fn vsub(x: V4, y: V4) V4 {
++    return x - y;
++}
++fn vmla(x: V4, y: V4, z: V4) V4 { // z + x * y (one rounding, fma)
++    return @mulAdd(V4, x, y, z);
++}
++fn vfma(x: V4, y: V4, z: V4) V4 {
++    return @mulAdd(V4, x, y, z);
++}
++fn vfmapn(x: V4, y: V4, z: V4) V4 { // x * y - z
++    return @mulAdd(V4, x, y, -z);
++}
++fn vneg(x: V4) V4 {
++    return -x;
++}
++fn vabs(x: V4) V4 {
++    return @abs(x);
++}
++fn vmulsign(x: V4, y: V4) V4 {
++    const ux: U4 = @bitCast(x);
++    const uy: U4 = @bitCast(y);
++    const mask: U4 = @splat(0x8000_0000);
++    return @bitCast(ux ^ (uy & mask));
++}
++fn vsel(m: B4, x: V4, y: V4) V4 {
++    return @select(f32, m, x, y);
++}
++fn vseli(m: B4, x: I4, y: I4) I4 {
++    return @select(i32, m, x, y);
++}
++fn veq(a: I4, b: I4) B4 {
++    return a == b;
++}
++fn vltf(a: V4, b: V4) B4 {
++    return a < b;
++}
++fn vgtf(a: V4, b: V4) B4 {
++    return a > b;
++}
++
++/// vrndnq_f32: round to nearest, ties to even (|d| < 2^22 here).
++fn vrint(d: V4) V4 {
++    @setFloatMode(.strict);
++    const magic: V4 = @splat(12582912.0); // 1.5 * 2^23: keeps x + magic in the 2^23..2^24 binade (ulp 1)
++    return (d + magic) - magic;
++}
++/// vcvtq_s32_f32 (truncates toward zero).
++fn vtruncToI(d: V4) I4 {
++    return @intFromFloat(d);
++}
++/// vcvtq_f32_s32.
++fn vcastF(q: I4) V4 {
++    return @floatFromInt(q);
++}
++fn vrintI(d: V4) I4 {
++    return vtruncToI(vrint(d));
++}
++
++fn gather(off: usize, idx: I4) V4 {
++    var r: [4]f32 = undefined;
++    inline for (0..4) |l| {
++        const k: usize = @intCast(idx[l]);
++        r[l] = @bitCast(rempitab[k + off]);
++    }
++    return @bitCast(r);
++}
++
++fn dfnormalize(t: Vf2) Vf2 {
++    const s = vadd(t.x, t.y);
++    return .{ .x = s, .y = vadd(vsub(t.x, s), t.y) };
++}
++
++fn dfadd2Vf(x: V4, y: V4) Vf2 {
++    const s = vadd(x, y);
++    const v = vsub(s, x);
++    return .{ .x = s, .y = vadd(vsub(x, vsub(s, v)), vsub(y, v)) };
++}
++
++fn dfadd2Vf2(x: Vf2, y: V4) Vf2 {
++    const s = vadd(x.x, y);
++    const v = vsub(s, x.x);
++    const t = vadd(vsub(x.x, vsub(s, v)), vsub(y, v));
++    return .{ .x = s, .y = vadd(t, x.y) };
++}
++
++fn dfadd2(x: Vf2, y: Vf2) Vf2 {
++    const s = vadd(x.x, y.x);
++    const v = vsub(s, x.x);
++    const t = vadd(vsub(x.x, vsub(s, v)), vsub(y.x, v));
++    return .{ .x = s, .y = vadd(t, vadd(x.y, y.y)) };
++}
++
++fn dfadd(x: Vf2, y: V4) Vf2 {
++    const s = vadd(x.x, y);
++    return .{ .x = s, .y = vadd(vadd(vsub(x.x, s), y), x.y) };
++}
++
++fn dfaddVf(x: V4, y: Vf2) Vf2 {
++    const s = vadd(x, y.x);
++    return .{ .x = s, .y = vadd(vadd(vsub(x, s), y.x), y.y) };
++}
++
++fn dfmulScalar(x: V4, y: V4) Vf2 { // dfmul_vf2_vf_vf
++    const s = vmul(x, y);
++    return .{ .x = s, .y = vfmapn(x, y, s) };
++}
++
++fn dfmulDfScalar(x: Vf2, y: V4) Vf2 { // dfmul_vf2_vf2_vf
++    const s = vmul(x.x, y);
++    return .{ .x = s, .y = vfma(x.y, y, vfmapn(x.x, y, s)) };
++}
++
++fn dfmulDfDf(x: Vf2, y: Vf2) Vf2 { // dfmul_vf2_vf2_vf2
++    const s = vmul(x.x, y.x);
++    return .{ .x = s, .y = vfma(x.x, y.y, vfma(x.y, y.x, vfmapn(x.x, y.x, s))) };
++}
++
++fn dfsqu(x: Vf2) Vf2 {
++    const s = vmul(x.x, x.x);
++    return .{ .x = s, .y = vfma(vadd(x.x, x.x), x.y, vfmapn(x.x, x.x, s)) };
++}
++
++fn dfmulVfDfDf(x: Vf2, y: Vf2) V4 { // dfmul_vf_vf2_vf2: x.x*y.x + x.y*y.x + x.x*y.y
++    return vfma(x.x, y.x, vfma(x.y, y.x, vmul(x.x, y.y)));
++}
++
++const Fi = struct { d: V4, i: I4 };
++fn rempisubf(x: V4) Fi {
++    const y = vrint(vmul(x, vf(4.0)));
++    const vi = vtruncToI(vsub(y, vmul(vrint(x), vf(4.0))));
++    return .{ .d = vsub(x, vmul(y, vf(0.25))), .i = vi };
++}
++
++const Dfi = struct { df: Vf2, q: I4 };
++fn rempif(a_in: V4) Dfi {
++    @setFloatMode(.strict);
++    const bits: U4 = @bitCast(a_in);
++    var ex: I4 = @bitCast((bits >> @as(@Vector(4, u5), @splat(23))) & @as(U4, @splat(0xff)));
++    ex = ex - @as(I4, @splat(127));
++    ex = ex - @as(I4, @splat(25));
++    var q: I4 = vseli(vgtI(ex, @as(I4, @splat(90 - 25))), @as(I4, @splat(-64)), @as(I4, @splat(0)));
++    const a: V4 = vldexp3(a_in, q);
++    ex = ex & ~(ex >> @as(@Vector(4, u5), @splat(31)));
++    ex = ex << @as(@Vector(4, u5), @splat(2));
++
++    var x = dfmulScalar(a, gather(0, ex));
++    var di = rempisubf(x.x);
++    q = di.i;
++    x.x = di.d;
++    x = dfnormalize(x);
++
++    var y = dfmulScalar(a, gather(1, ex));
++    x = dfadd2(x, y);
++    di = rempisubf(x.x);
++    q = q + di.i;
++    x.x = di.d;
++    x = dfnormalize(x);
++
++    y = .{ .x = gather(2, ex), .y = gather(3, ex) };
++    y = dfmulDfScalar(y, a);
++    x = dfadd2(x, y);
++    x = dfnormalize(x);
++    x = dfmulDfDf(x, .{ .x = vf(3.1415927410125732422 * 2.0), .y = vf(-8.7422776573475857731e-08 * 2.0) });
++    const small = vltf(vabs(a), vf(0.7));
++    x = .{ .x = vsel(small, a, x.x), .y = vsel(small, vf(0.0), x.y) };
++    return .{ .df = x, .q = q };
++}
++
++inline fn vgtI(a: I4, b: I4) B4 {
++    return a > b;
++}
++
++fn vldexp3(d: V4, q: I4) V4 {
++    const di: I4 = @bitCast(d);
++    const sh: I4 = q << @as(@Vector(4, u5), @splat(23));
++    return @bitCast(di +% sh);
++}
++
++fn visinf(d: V4) B4 {
++    return vabs(d) == vf(std.math.inf(f32));
++}
++fn visnan(d: V4) B4 {
++    return d != d;
++}
++fn visnegzero(d: V4) B4 {
++    const u: U4 = @bitCast(d);
++    return u == @as(U4, @splat(0x8000_0000));
++}
++fn vorInfNan(r: V4, d: V4) V4 {
++    const m = visinf(r) | visnan(r);
++    const mu: U4 = @select(u32, m, @as(U4, @splat(0xffff_ffff)), @as(U4, @splat(0)));
++    const du: U4 = @bitCast(d);
++    return @bitCast(mu | du);
++}
++
++/// Sleef 3.8 `xsinf_u1` (the code behind the exported `Sleef_sinf4_u10`).
++fn xsinfU1(d_in: V4) V4 {
++    @setFloatMode(.strict);
++    var q: I4 = undefined;
++    var s: Vf2 = undefined;
++    if (@reduce(.And, vltf(vabs(d_in), vf(TRIGRANGEMAX2f)))) {
++        const u = vrint(vmul(d_in, vf(M_1_PI)));
++        q = vrintI(u);
++        const v = vmla(u, vf(-PI_A2f), d_in);
++        s = dfadd2Vf(v, vmul(u, vf(-PI_B2f)));
++        s = dfadd(s, vmul(u, vf(-PI_C2f)));
++    } else {
++        const dfi = rempif(d_in);
++        var qq = dfi.q & @as(I4, @splat(3));
++        qq = (qq + qq) + vseli(vgtf(dfi.df.x, vf(0.0)), @as(I4, @splat(2)), @as(I4, @splat(1)));
++        qq = qq >> @as(@Vector(4, u5), @splat(2));
++        const o = veq(dfi.q & @as(I4, @splat(1)), @as(I4, @splat(1)));
++        const sx = dfi.df.x;
++        const xv: Vf2 = .{ .x = vmulsign(vf(half_pi_hi), sx), .y = vmulsign(vf(half_pi_lo), sx) };
++        const x2 = dfadd2(dfi.df, xv);
++        const sel: Vf2 = .{ .x = vsel(o, x2.x, dfi.df.x), .y = vsel(o, x2.y, dfi.df.y) };
++        s = dfnormalize(sel);
++        s.x = vorInfNan(d_in, s.x);
++        q = qq;
++    }
++    const t = s;
++    s = dfsqu(s);
++    var u = vf(2.6083159809786593541503e-06);
++    u = vmla(u, s.x, vf(-0.0001981069071916863322258));
++    u = vmla(u, s.x, vf(0.00833307858556509017944336));
++    const p = dfadd2Vf(vf(-0.166666597127914428710938), vmul(u, s.x));
++    const x = dfaddVf(vf(1.0), dfmulDfDf(p, s));
++    var res = dfmulVfDfDf(t, x);
++    const sign_mask: U4 = @select(u32, (q & @as(I4, @splat(1))) == @as(I4, @splat(1)), @as(U4, @splat(0x8000_0000)), @as(U4, @splat(0)));
++    res = @bitCast(@as(U4, @bitCast(res)) ^ sign_mask);
++    return vsel(visnegzero(d_in), d_in, res);
++}
++
++/// Sleef 3.8 `xcosf_u1` (the code behind the exported `Sleef_cosf4_u10`).
++fn xcosfU1(d_in: V4) V4 {
++    @setFloatMode(.strict);
++    var q: I4 = undefined;
++    var s: Vf2 = undefined;
++    if (@reduce(.And, vltf(vabs(d_in), vf(TRIGRANGEMAX2f)))) {
++        const dq = vmla(vrint(vmla(d_in, vf(M_1_PI), vf(-0.5))), vf(2.0), vf(1.0));
++        q = vrintI(dq);
++        s = dfadd2Vf(d_in, vmul(dq, vf(neg_PI_A2f_half)));
++        s = dfadd2Vf2(s, vmul(dq, vf(neg_PI_B2f_half)));
++        s = dfadd2Vf2(s, vmul(dq, vf(neg_PI_C2f_half)));
++    } else {
++        const dfi = rempif(d_in);
++        var qq = dfi.q & @as(I4, @splat(3));
++        qq = (qq + qq) + vseli(vgtf(dfi.df.x, vf(0.0)), @as(I4, @splat(8)), @as(I4, @splat(7)));
++        qq = qq >> @as(@Vector(4, u5), @splat(1));
++        const o = veq(dfi.q & @as(I4, @splat(1)), @as(I4, @splat(0)));
++        const y = vsel(vgtf(dfi.df.x, vf(0.0)), vf(0.0), vf(-1.0));
++        const xv: Vf2 = .{ .x = vmulsign(vf(half_pi_hi), y), .y = vmulsign(vf(half_pi_lo), y) };
++        const x2 = dfadd2(dfi.df, xv);
++        const sel: Vf2 = .{ .x = vsel(o, x2.x, dfi.df.x), .y = vsel(o, x2.y, dfi.df.y) };
++        s = dfnormalize(sel);
++        s.x = vorInfNan(d_in, s.x);
++        q = qq;
++    }
++    const t = s;
++    s = dfsqu(s);
++    var u = vf(2.6083159809786593541503e-06);
++    u = vmla(u, s.x, vf(-0.0001981069071916863322258));
++    u = vmla(u, s.x, vf(0.00833307858556509017944336));
++    const p = dfadd2Vf(vf(-0.166666597127914428710938), vmul(u, s.x));
++    const x = dfaddVf(vf(1.0), dfmulDfDf(p, s));
++    var res = dfmulVfDfDf(t, x);
++    const sign_mask: U4 = @select(u32, (q & @as(I4, @splat(2))) == @as(I4, @splat(0)), @as(U4, @splat(0x8000_0000)), @as(U4, @splat(0)));
++    res = @bitCast(@as(U4, @bitCast(res)) ^ sign_mask);
++    return res;
++}
++
++/// Writes `n_rows` rows of `table` (0: main/plain, 1: compressed) starting at `row_start`:
++/// each row is 256 bytes: 32 f32 cos then 32 f32 sin, exactly as dsv41_rope_tables.py emits.
++pub fn fillTable(out: []u8, table: u8, row_start: u64, n_rows: u64) void {
++    @setFloatMode(.strict);
++    const inv: [32]f32 = if (table == 0) plain else comp;
++    var r: u64 = 0;
++    while (r < n_rows) : (r += 1) {
++        const pos: V4 = @splat(@as(f32, @floatFromInt(row_start + r)));
++        var row: [64]f32 = undefined;
++        var j: usize = 0;
++        while (j < 32) : (j += 4) {
++            const iv: V4 = @as(V4, inv[j..][0..4].*);
++            const ang = vmul(pos, iv);
++            const cv = xcosfU1(ang);
++            const sv = xsinfU1(ang);
++            inline for (0..4) |l| {
++                row[j + l] = cv[l];
++                row[32 + j + l] = sv[l];
++            }
++        }
++        @memcpy(out[r * 256 ..][0..256], std.mem.asBytes(&row)[0..256]);
++    }
++}
++
++/// Total bytes for `rows` positions of one table.
++pub fn tableBytes(rows: u64) usize {
++    return @intCast(rows * 256);
++}
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index 395c398f..880deb48 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -68,6 +68,7 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_PROMPT_PROF", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+             .{ .name = "TF_DSV41_PHASES", .scope = .dsv41, .kind = .word, .words = &.{ "0", "1", "sync" }, .fold = false, .forms = "0 (off), 1 (wall phases), or sync (synchronized phases); unset or blank: off" },
+             .{ .name = "TF_DSV41_PREPARED_WRITE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++            .{ .name = "TF_DSV41_GPU_LOAD", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 assembles the cache-miss load on the GPU from raw shards; unset or blank: on)" },
+             .{ .name = "TF_DSV41_PREPARED_VERIFY", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+             .{ .name = "TF_DSV41_ROUND_GRAPH", .scope = .dsv41, .kind = .word_set, .words = &.{ "split", "gate" }, .set_switch = true, .split = ", ", .trim = " \t", .forms = "0, 1 or split and gate separated by comma or space" },
+             .{ .name = "TF_DSV41_ROUND_GRAPH_HEAD", .scope = .dsv41, .kind = .u32, .min = 1, .trim = " \t", .forms = "a whole count 1..4294967295 (default existing head)" },
+diff --git a/zig/src/platform/environment_deepseek_test.zig b/zig/src/platform/environment_deepseek_test.zig
+index 1ef88401..dbd4e9bd 100644
+--- a/zig/src/platform/environment_deepseek_test.zig
++++ b/zig/src/platform/environment_deepseek_test.zig
+@@ -76,6 +76,7 @@ test "DeepSeek runtime: every new declaration has a valid value and a named star
+         .{ "TF_DSV41_PROMPT_PROF", "1" },
+         .{ "TF_DSV41_PHASES", "0" },
+         .{ "TF_DSV41_PREPARED_WRITE", "1" },
++        .{ "TF_DSV41_GPU_LOAD", "0" },
+         .{ "TF_DSV41_PREPARED_VERIFY", "1" },
+         .{ "TF_DSV41_ROUND_GRAPH", "split" },
+         .{ "TF_DSV41_ROUND_GRAPH_HEAD", "1" },

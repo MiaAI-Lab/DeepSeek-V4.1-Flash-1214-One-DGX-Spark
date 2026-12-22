@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Generate DeepSeek-V4.1 CUDA runtime assets into ASSETS_DIR:
 #   - engram-token-map.bin (via tf-dsv41-token-map in $IMAGE)
-#   - rope.bin             (via dsv41_rope_tables.py in $IMAGE, CONTEXT + 2048 rows)
 #   - sigs.json & aot/     (Triton AOT cubins for sm_121, enumerated by tf-dsv41-assets aot-needs for both ranks)
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")/.."
@@ -23,7 +22,7 @@ if [[ ! -s "$ASSETS_DIR/engram-token-map.bin" ]]; then
 fi
 
 # 2. Fetch build-only Python reference tree + Triton AOT generator scripts (cached under $CACHE_ROOT)
-if [[ ! -f "$REF_DIR/src/tensorfold/families/deepseek_v41/cuda/rope.py" ]]; then
+if [[ ! -d "$REF_DIR/src/tensorfold/families/deepseek_v41" ]]; then
   log "Fetching build-only Python reference tree (TensorFold ${REF_TF_REV:0:8} + 3 reference patches)"
   rm -rf "$REF_DIR.tmp" && mkdir -p "$REF_DIR.tmp"
   git init -q "$REF_DIR.tmp"
@@ -42,8 +41,8 @@ if [[ ! -f "$REF_DIR/src/tensorfold/families/deepseek_v41/cuda/rope.py" ]]; then
   mv "$REF_DIR.tmp" "$REF_DIR"
 fi
 
-if [[ ! -f "$TOOLS_DIR/triton_fill.py" || ! -f "$TOOLS_DIR/dsv41_rope_tables.py" ]]; then
-  log "Fetching Triton AOT & RoPE generator scripts (${REF_RECIPE_REV:0:8})"
+if [[ ! -f "$TOOLS_DIR/triton_fill.py" || ! -f "$TOOLS_DIR/dsv41_triton_options.json" ]]; then
+  log "Fetching Triton AOT generator scripts (${REF_RECIPE_REV:0:8})"
   rm -rf "$TOOLS_DIR.tmp" && mkdir -p "$TOOLS_DIR.tmp/.gitrec"
   git init -q "$TOOLS_DIR.tmp/.gitrec"
   git -C "$TOOLS_DIR.tmp/.gitrec" fetch -q --no-tags --depth 1 "$REF_RECIPE_REPO" "$REF_RECIPE_REV"
@@ -53,16 +52,7 @@ if [[ ! -f "$TOOLS_DIR/triton_fill.py" || ! -f "$TOOLS_DIR/dsv41_rope_tables.py"
   mv "$TOOLS_DIR.tmp" "$TOOLS_DIR"
 fi
 
-# 3. RoPE tables (CONTEXT + 2048 rows)
-ROPE_ROWS=$(( CONTEXT + 2048 ))
-WANT_ROPE_BYTES=$(( 16 + 2 * ROPE_ROWS * 64 * 4 ))
-if [[ ! -s "$ASSETS_DIR/rope.bin" || "$(stat -c %s "$ASSETS_DIR/rope.bin" 2>/dev/null || echo 0)" != "$WANT_ROPE_BYTES" ]]; then
-  log "Generating rope.bin ($ROPE_ROWS rows for CONTEXT=$CONTEXT)"
-  docker run --rm --network none --user "$(id -u):$(id -g)" \
-    -e PYTHONPATH=/ref/src -e HOME=/tmp \
-    -v "$MODEL_DIR:/model:ro" -v "$ASSETS_DIR:/assets" -v "$REF_DIR:/ref:ro" -v "$TOOLS_DIR:/tools:ro" \
-    "$IMAGE" python3 /tools/dsv41_rope_tables.py --config /model/config.json --rows "$ROPE_ROWS" --out /assets/rope.bin
-fi
+# 3. (RoPE tables are generated in memory by the engine: rope.bin is neither built nor needed)
 
 # 4. Triton kernel signatures (sigs.json)
 if [[ ! -s "$ASSETS_DIR/sigs.json" ]]; then
@@ -98,6 +88,6 @@ for r in $(seq 0 $((TP - 1))); do
       --out /assets/aot
 done
 
-[[ -s "$ASSETS_DIR/engram-token-map.bin" && -s "$ASSETS_DIR/rope.bin" && -s "$ASSETS_DIR/aot/aot.json" ]] || \
+[[ -s "$ASSETS_DIR/engram-token-map.bin" && -s "$ASSETS_DIR/aot/aot.json" ]] || \
   die "Asset generation incomplete in $ASSETS_DIR"
 log "Assets ready in $ASSETS_DIR ($(du -sh "$ASSETS_DIR" | cut -f1))"
