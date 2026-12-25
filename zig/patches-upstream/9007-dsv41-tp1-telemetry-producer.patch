@@ -1,0 +1,752 @@
+diff --git a/zig/build/dsv41_cuda.zig b/zig/build/dsv41_cuda.zig
+--- a/zig/build/dsv41_cuda.zig
++++ b/zig/build/dsv41_cuda.zig
+@@ -64,6 +64,8 @@
+     b.step("test-dsv41-serve-line-host", "The DeepSeek start-up line names the resolved serving settings").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("zig/src/families/deepseek_v41/serve_line.zig"), .target = b.graph.host }) })).step);
+     const planner = module(b, b.graph.host, "cuda_test.zig", false);
+     b.step("test-dsv41-bounds-host", "DeepSeek resource bounds and real wrapper controls without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = planner, .filters = &.{"DeepSeek bounds:"} })).step);
++    const metrics_snapshot = module(b, b.graph.host, "metrics_snapshot.zig", false);
++    b.step("test-dsv41-metrics-host", "DeepSeek CPU snapshot value mapping and counter invariants without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = metrics_snapshot, .filters = &.{"session and spill values map"} })).step);
+     const binding_tests = b.addRunArtifact(b.addTest(.{ .root_module = planner.import_table.get("dsv41_kernels").? }));
+     const common_tests = b.addRunArtifact(b.addTest(.{ .root_module = planner.import_table.get("cuda").? }));
+     const host = b.addRunArtifact(b.addTest(.{ .root_module = planner }));
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -87,6 +87,16 @@
+     retained_next: ?*Model = null,
+     retained: bool = false,
+     boot_complete: bool = false,
++    startup_weights_ns: u64 = 0,
++    startup_buffers_ns: u64 = 0,
++    startup_sessions_ns: u64 = 0,
++    startup_total_ns: u64 = 0,
++    resource_sample_ns: u64 = 0,
++    resource_device_held: u64 = 0,
++    resource_device_peak: u64 = 0,
++    resource_rss: ?u64 = null,
++    resource_floor: ?u64 = null,
++    resource_headroom: ?u64 = null,
+     /// TF_DSV41_PROFILE's writer at close (the served stop: SIGTERM / SIGINT -> serve_engine deinit -> close)
+     io: std.Io,
+     arena: std.heap.ArenaAllocator,
+@@ -226,6 +236,7 @@
+     fn boot(m: *Model, gpa: std.mem.Allocator, io: std.Io, pack_dir: []const u8, assets: []const u8, o: Options) !void {
+         const a = m.arena.allocator();
+         const cwd = std.Io.Dir.cwd();
++        const boot_start_ns = std.Io.Clock.awake.now(io).toNanoseconds();
+         var tr = try boot_mem.Trace.fromEnv();
+         tr.step("start", cuda.usage(false));
+         const comm = m.session.comm();
+@@ -321,6 +332,8 @@
+         }.of;
+         if (cache) |c| std.log.info("dsv41 load: weights {d:.0} ms ({d:.0} ms images, {d:.0} ms upload + digest), {d:.1} GiB; prepared {s}: {d} read ({d:.1} GiB in {d:.0} ms), {d} built, {d} written ({d:.0} ms)", .{ ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load), ms(t_build), ms(t_upload), @as(f64, @floatFromInt(m.weights.bytes)) / (1 << 30), c.root, c.stats.hits, @as(f64, @floatFromInt(c.stats.read_bytes)) / (1 << 30), ms(c.stats.read_ns), c.stats.misses, c.stats.written, ms(c.stats.write_ns) }) else std.log.info("dsv41 load: weights {d:.0} ms ({d:.0} ms images from the pack, {d:.0} ms upload + digest), {d:.1} GiB; TF_DSV41_PREPARED unset", .{ ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load), ms(t_build), ms(t_upload), @as(f64, @floatFromInt(m.weights.bytes)) / (1 << 30) });
+         tr.step("weights", cuda.usage(false));
++        const weights_done = std.Io.Clock.awake.now(io).toNanoseconds();
++        m.startup_weights_ns = @intCast(@max(0, weights_done - t_load));
+         m.aot = try cuda.aot.Set.load(gpa, io, &m.driver, m.ctx.device, try std.fs.path.join(a, &.{ assets, asset_names.aot }));
+         try @import("aot_trace.zig").attach(gpa, io, &m.aot, @import("aot_trace.zig").pathFromEnv());
+         m.widths = try gate_forward.widths(a, &m.weights, &m.pl);
+@@ -418,6 +431,8 @@
+         m.runner.carve = m.carve;
+         try m.runner.bind(&bp);
+         tr.step("buffer plan", cuda.usage(false));
++        const buffers_done = std.Io.Clock.awake.now(io).toNanoseconds();
++        m.startup_buffers_ns = @intCast(@max(0, buffers_done - weights_done));
+         const src: forms.Source = .{ .d = &m.driver, .weights = &m.weights, .plan = &m.pl };
+         for (bp.sizes.keys()) |role| {
+             if (buffers.scopeOf(role) != .persistent) continue;
+@@ -453,6 +468,7 @@
+             m.sessions = try sg.Sessions.init(gpa, io, &m.f, &bp, so, .{ .slots = m.slots, .ds_blocks = ds_blocks, .checkpoint = if (so.disk != null) try prepared.packIdentity(io, &m.pack, if (cache) |*c| c else null) else null });
+         }
+         tr.step("engram host and sessions", cuda.usage(false));
++        m.startup_sessions_ns = @intCast(@max(0, std.Io.Clock.awake.now(io).toNanoseconds() - buffers_done));
+         m.gt = .{ .f = &m.f, .prefill_rows = o.prefill_rows, .max_rows = nb, .own_prefill = o.own_prefill, .sessions = m.sessions };
+         // TF_DSV41_PROMPT_TAIL: the prompt's last token as the first decode row
+         m.gt.prompt_tail = try @import("serve_knobs.zig").promptTail(&@import("serve_knobs.zig").env);
+@@ -488,6 +504,7 @@
+         if (m.dev_arena) |x| x.endBoot(m.tcfg.rank); // TF_DSV41_ARENA=pack: boot's buffers in, the rest as before
+         // the boot check on the boot's own figures: what it took, the dip below idle, the hard floor
+         if (m.boot_check) |b| try kvs.afterBoot(b);
++        m.startup_total_ns = @intCast(@max(0, std.Io.Clock.awake.now(io).toNanoseconds() - boot_start_ns));
+         const Ready = struct {
+             fn wait(c: @TypeOf(comm)) !void {
+                 try c.barrier();
+diff --git a/zig/src/families/deepseek_v41/draft/iface.zig b/zig/src/families/deepseek_v41/draft/iface.zig
+--- a/zig/src/families/deepseek_v41/draft/iface.zig
++++ b/zig/src/families/deepseek_v41/draft/iface.zig
+@@ -53,6 +53,8 @@
+         available: ?*const fn (*anyopaque, u32) bool = null,
+         /// Before `prefill`: the request's max new tokens, for page-based pool admission. null: nothing to do.
+         admit: ?*const fn (ptr: *anyopaque, slot: u32, max_new: u64) void = null,
++        /// Attach request-owned telemetry before admission/restore; no ownership of the stream is transferred.
++        bind_stream: ?*const fn (ptr: *anyopaque, slot: u32, stream: *lanes.Stream) void = null,
+         /// Prompt in pieces between rounds (kv/sched.zig): `begin`, `piece`s, `finish`. null: whole prompts.
+         begin: ?*const fn (ptr: *anyopaque, slot: u32, ids: []const u32) anyerror!Begun = null,
+         piece: ?*const fn (ptr: *anyopaque, slot: u32, ids: []const u32, start: u64, end: u64, save: bool) anyerror!void = null,
+@@ -132,6 +134,10 @@
+         if (t.vtable.admit) |f| f(t.ptr, slot, max_new);
+     }
+ 
++    pub fn bindStream(t: Target, slot: u32, stream: *lanes.Stream) void {
++        if (t.vtable.bind_stream) |f| f(t.ptr, slot, stream);
++    }
++
+     /// Whether the target draws rows among their grammar's tokens (`first_mask`, Segment.masks).
+     pub fn masks(t: Target) bool {
+         return t.vtable.first_mask != null;
+@@ -199,7 +205,21 @@
+ pub const Ask = struct { slot: u32, anchor: u32, start: u64, params: dspark.Params };
+ 
+ /// One slot's pass results: `block` drafts and confidences; optional coupled-Gumbel margins & EMC proposals; for trees also candidates and pre-Markov base logits.
+-pub const Proposal = struct { drafts: []u32, conf: []f32, margin: ?[]f32 = null, emc: ?[]EmcProposal = null, cand: ?[]i32 = null, base: ?[]f32 = null };
++pub const Proposal = struct {
++    drafts: []u32,
++    conf: []f32,
++    margin: ?[]f32 = null,
++    emc: ?[]EmcProposal = null,
++    cand: ?[]i32 = null,
++    base: ?[]f32 = null,
++
++    /// FULL3 can pad the pass's final positions with zero confidence; those are not actual proposals.
++    pub fn count(p: Proposal) usize {
++        var n = p.drafts.len;
++        while (n > 1 and p.conf[n - 1] == 0.0) n -= 1;
++        return n;
++    }
++};
+ 
+ pub const Pass = struct {
+     ptr: *anyopaque,
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -35,6 +35,7 @@
+ /// A stream's slot and what the backend holds for it between rounds.
+ pub const St = struct {
+     slot: u32,
++    stream: ?*Stream = null,
+     len: u64 = 0, // rows the target holds (provisional after a window until keep)
+     base: u64 = 0, // the last window's start
+     first: u32 = 0, // the prompt's choice (for `first`)
+@@ -187,7 +188,8 @@
+             x.free.appendAssumeCapacity(slot);
+             return e;
+         };
+-        st.* = .{ .slot = slot };
++        st.* = .{ .slot = slot, .stream = s };
++        if (s.drafts) s.speculation.enable(.dspark, x.opts.shape.block);
+         x.by_slot[slot] = st;
+         errdefer {
+             x.retired[slot] = true;
+@@ -199,6 +201,7 @@
+         x.policy.depth.reset(slot);
+         const ids = s.prompt();
+         x.target.admit(slot, s.max_new);
++        x.target.bindStream(slot, s);
+         if (s.images.len > 0) try x.target.setImages(slot, s.images);
+         try x.target.firstMask(slot, try first_mask.take(x, st, s));
+         st.first = if (s.logprobs) |k| try x.target.scoredPrompt(slot, ids, s.sampling, ids.len, k, &st.first_row, false) else try x.target.prefill(slot, ids, s.sampling, ids.len);
+@@ -225,7 +228,8 @@
+             x.free.appendAssumeCapacity(slot);
+             return e;
+         };
+-        st.* = .{ .slot = slot };
++        st.* = .{ .slot = slot, .stream = s };
++        if (s.drafts) s.speculation.enable(.dspark, x.opts.shape.block);
+         x.by_slot[slot] = st;
+         errdefer {
+             x.retired[slot] = true;
+@@ -236,6 +240,7 @@
+         x.pass.reset(slot);
+         x.policy.depth.reset(slot);
+         x.target.admit(slot, s.max_new);
++        x.target.bindStream(slot, s);
+         if (s.images.len > 0) try x.target.setImages(slot, s.images);
+         const b = try x.target.begin(slot, s.prompt());
+         try x.streams.put(x.gpa, s, st);
+@@ -469,7 +474,7 @@
+             if (!dsparkRound(st, w)) continue;
+             var acc: u32 = 0;
+             while (acc + 1 < g.tokens.len and g.tokens[acc + 1] == c[acc]) acc += 1;
+-            cands[n] = .{ .slot = st.slot, .start = g.start, .accepted = acc, .bonus = c[acc], .sampling = g.sampling, .temp_scale = dspark.adaptiveScale(x.draft_temp_scale, x.draft_temp_adapt, st.conf_ema) };
++            cands[n] = .{ .slot = st.slot, .start = g.start, .accepted = acc, .bonus = c[acc], .sampling = g.sampling, .temp_scale = dspark.adaptiveScale(x.draft_temp_scale, x.draft_temp_adapt, st.conf_ema), .telemetry = &w.stream.speculation };
+             n += 1;
+         }
+         const asks = sp.launch(cands[0..n]);
+@@ -522,6 +527,7 @@
+         var n: usize = 0;
+         for (requests) |r| {
+             const st = try x.get(r.stream);
++            r.stream.held_source = null;
+             const asks_now = r.depth > 0 and !wide;
+             var at = st.len;
+             if (r.rows) |path| {
+@@ -586,6 +592,7 @@
+                 x.pass.setWidth(common_w);
+             }
+             try x.pass.propose(asks[0..n], props);
++            for (props, whose[0..n]) |p, st| if (st.stream) |s| s.speculation.propose(.dspark, p.count());
+         }
+         // draft-end warm: the pending row and only effective drafted tokens (skipping FULL3 zero-conf padding).
+         if (x.target.vtable.warm != null) {
+@@ -604,6 +611,7 @@
+             var eff_n = @min(d, b);
+             while (eff_n > 1 and p.conf[eff_n - 1] == 0.0) eff_n -= 1;
+             st.n = eff_n;
++            if (st.stream) |s| s.held_source = .dspark;
+             @memcpy(st.held[0..st.n], p.drafts[0..st.n]);
+             for (st.conf[0..st.n], p.conf[0..st.n]) |*q, f| q.* = f;
+             if (p.margin) |mg| {
+@@ -631,7 +639,7 @@
+         const tokens = try gpa.alloc(u32, total);
+         errdefer gpa.free(tokens);
+         @memcpy(tokens[0..st.n], st.held[0..st.n]);
+-        if (st.n_sib == 0) return .{ .count = total, .tokens = tokens };
++        if (st.n_sib == 0) return .{ .count = total, .tokens = tokens, .source = .dspark };
+         const parents = try gpa.alloc(i32, total);
+         for (parents[0..st.n], 0..) |*q, i| q.* = @as(i32, @intCast(i)) - 1;
+         var at: usize = st.n;
+@@ -642,7 +650,7 @@
+             }
+             at += len;
+         }
+-        return .{ .count = total, .tokens = tokens, .parents = parents };
++        return .{ .count = total, .tokens = tokens, .parents = parents, .source = .dspark };
+     }
+ 
+     /// Backend.held: the held chain's drafts as host tokens, the ones `verify` puts in a window's held rows.
+diff --git a/zig/src/families/deepseek_v41/draft/lanes_siblings.zig b/zig/src/families/deepseek_v41/draft/lanes_siblings.zig
+--- a/zig/src/families/deepseek_v41/draft/lanes_siblings.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes_siblings.zig
+@@ -17,6 +17,7 @@
+         st.sib_tokens[j][0] = sib.token;
+         const more = try tree.continuation(a, m, p.cand.?, p.base.?, c, sib.token, rows, ask.params, st.sib_tokens[j][1..]);
+         st.sib_len[j] = @intCast(1 + more);
++        if (st.stream) |s| s.speculation.propose(.dspark, st.sib_len[j]);
+     }
+     st.n_sib = @intCast(got);
+ }
+diff --git a/zig/src/families/deepseek_v41/draft/lookup.zig b/zig/src/families/deepseek_v41/draft/lookup.zig
+--- a/zig/src/families/deepseek_v41/draft/lookup.zig
++++ b/zig/src/families/deepseek_v41/draft/lookup.zig
+@@ -289,6 +289,7 @@
+     kind: Kind = .serial,
+     band: usize = 0,
+     out: std.ArrayList(u32) = .empty,
++    produced: u64 = 0, // actual copies built, including proposals discarded by EOS/pricing
+ 
+     pub fn deinit(r: *Request) void {
+         r.index.deinit();
+@@ -377,6 +378,7 @@
+                 try r.index.proposeRanked(count, p.set.min_match, &r.out)
+             else
+                 try r.index.propose(count, p.set.min_match, &r.out);
++            r.produced += r.out.items.len;
+             var ds = r.out.items;
+             for (ds, 0..) |d, i| if (std.mem.indexOfScalar(u32, eos, d) != null) {
+                 ds = ds[0..i];
+@@ -462,7 +464,7 @@
+         return .{ .ptr = x, .vtable = &vtable };
+     }
+ 
+-    const vtable: lanes.proposer.Proposer.VTable = .{ .propose = propose, .last_match = lastMatch, .priced = true, .round = round };
++    const vtable: lanes.proposer.Proposer.VTable = .{ .propose = propose, .last_match = lastMatch, .priced = true, .round = round, .produced = produced };
+ 
+     fn self(p: *anyopaque) *Proposer {
+         return @ptrCast(@alignCast(p));
+@@ -478,6 +480,10 @@
+         x.kept_k = ds.len; // the drafts are a prefix of req.out
+         x.asked = .{ .len = context.len, .max_draft = max_draft };
+         return ds;
++    }
++
++    fn produced(p: *anyopaque) u64 {
++        return self(p).req.produced;
+     }
+ 
+     fn lastMatch(_: *anyopaque) i64 {
+diff --git a/zig/src/families/deepseek_v41/draft/spec.zig b/zig/src/families/deepseek_v41/draft/spec.zig
+--- a/zig/src/families/deepseek_v41/draft/spec.zig
++++ b/zig/src/families/deepseek_v41/draft/spec.zig
+@@ -78,9 +78,10 @@
+     bonus: u32, // the choice after them: the next pending token
+     sampling: ?lanes.Sampling,
+     temp_scale: ?f64 = null,
++    telemetry: ?*lanes.spec_metrics.Stats = null,
+ };
+ 
+-const Win = struct { start: u64, accepted: u32, ask: iface.Ask, gen: u64, matched: ?bool = null };
++const Win = struct { start: u64, accepted: u32, ask: iface.Ask, gen: u64, matched: ?bool = null, telemetry: ?*lanes.spec_metrics.Stats = null };
+ 
+ pub const Spec = struct {
+     gpa: Allocator,
+@@ -207,7 +208,7 @@
+             const next = c.start + c.accepted + 1;
+             const ask: iface.Ask = .{ .slot = c.slot, .anchor = c.bonus, .start = next, .params = dspark.Params.ofScaled(c.sampling, next, c.temp_scale orelse s.settings.draft_temp_scale) };
+             s.asks[s.n] = ask;
+-            s.wins[c.slot] = .{ .start = c.start, .accepted = c.accepted, .ask = ask, .gen = s.gen[c.slot] };
++            s.wins[c.slot] = .{ .start = c.start, .accepted = c.accepted, .ask = ask, .gen = s.gen[c.slot], .telemetry = c.telemetry };
+             s.n += 1;
+         }
+         if (s.n == 0) return &.{};
+@@ -246,6 +247,14 @@
+         if (s.n > props.len) return error.TooManySlots;
+         s.proposals(props[0..s.n], trees);
+         try pass.propose(s.asks[0..s.n], props[0..s.n]);
++        s.produced(props[0..s.n]);
++    }
++
++    fn produced(s: *Spec, props: []const iface.Proposal) void {
++        for (s.asks[0..s.n], props) |ask, p| {
++            const win = s.wins[ask.slot] orelse continue;
++            if (win.telemetry) |stats| stats.propose(.dspark, p.count());
++        }
+     }
+ 
+     /// Collects a begun pass before other pass, target or ingest work (collective order); proposals stay for `take`.
+@@ -254,6 +263,7 @@
+         var props: [64]iface.Proposal = undefined;
+         s.proposals(props[0..s.n], s.trees);
+         try pass.vtable.collect.?(pass.ptr, props[0..s.n]);
++        s.produced(props[0..s.n]);
+         s.begun = false;
+     }
+ 
+diff --git a/zig/src/families/deepseek_v41/metrics_snapshot.zig b/zig/src/families/deepseek_v41/metrics_snapshot.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/metrics_snapshot.zig
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/metrics_snapshot.zig
+@@ -0,0 +1,200 @@
++//! CPU-only DeepSeek producer snapshot. Called only on the model/tier owner thread.
++const std = @import("std");
++const api = @import("engine_api");
++const telemetry = api.telemetry;
++const model = @import("cuda_model.zig");
++const budget = @import("kv").budget;
++
++fn wallNs(io: std.Io) u64 {
++    return @intCast(@max(0, std.Io.Clock.real.now(io).toNanoseconds()));
++}
++
++fn mapHistogram(src: anytype) telemetry.Histogram {
++    var out: telemetry.Histogram = .{};
++    out.buckets = src.buckets;
++    out.count = src.count;
++    out.sum_ns = src.sum_ns;
++    return out;
++}
++
++fn mapSession(src: anytype) telemetry.Session {
++    return .{
++        .ram_entries = src.ram_entries,
++        .ram_bounded_bytes = src.ram_bounded_bytes,
++        .ram_kv_bytes = src.ram_kv_bytes,
++        .resumes_ram_total = src.resumes_ram_total,
++        .resumes_nvme_total = src.resumes_nvme_total,
++        .evictions_total = src.evictions_total,
++        .drops_total = src.drops_total,
++        .covered_drops_total = src.covered_drops_total,
++    };
++}
++
++fn mapSpill(src: anytype) telemetry.Spill {
++    return .{
++        .budget_bytes = src.budget_bytes,
++        .charged_bytes = src.charged_bytes,
++        .stored_bytes = src.stored_bytes,
++        .entries = src.entries,
++        .written_total = src.written_total,
++        .written_bytes_total = src.written_bytes_total,
++        .loaded_total = src.loaded_total,
++        .loaded_tokens_total = src.loaded_tokens_total,
++        .loaded_bytes_total = src.loaded_bytes_total,
++        .restores_active = src.restores_active,
++        .writes_pending = src.writes_pending,
++        .write_failed_total = src.write_failed_total,
++        .crc_failed_total = src.crc_failed_total,
++        .load_failed_total = src.load_failed_total,
++        .load_unfit_total = src.load_unfit_total,
++        .disk_free_bytes = src.disk_free_bytes,
++        .disk_free_sampled_at_ns = src.disk_free_sampled_at_ns,
++        .recovery_recovered_total = src.recovery_recovered_total,
++        .recovery_rejected_total = src.recovery_rejected_total,
++        .recovery_invalid_total = src.recovery_invalid_total,
++        .restore_seconds = mapHistogram(src.restore_seconds),
++        .write_seconds = mapHistogram(src.write_seconds),
++    };
++}
++
++fn mapGraph(batch: anytype) telemetry.Graph {
++    const b = batch.stats;
++    var out: telemetry.Graph = .{
++        .windows_total = b.windows,
++        .rows_total = b.rows,
++        .padded_rows_total = b.padded,
++        .builds_total = b.builds,
++        .captures_total = b.captures,
++        .eager_total = b.eager,
++        .prep_ns = b.prep_ns,
++        .stage_ns = b.stage_ns,
++        .launch_ns = b.launch_ns,
++    };
++    if (batch.g) |g| {
++        const c = g.cache.stats;
++        out.replays_total = c.replayed;
++        out.evicted_total = c.evicted;
++        out.dropped_total = c.dropped;
++        out.floor_total = c.floor_hits;
++        out.failed = g.cache.failed;
++    }
++    return out;
++}
++
++fn mapEngram(rows: anytype, gate: anytype) telemetry.Engram {
++    const r = rows.stats;
++    var out: telemetry.Engram = .{
++        .hits_total = r.hits,
++        .misses_total = r.misses,
++        .issued_total = r.issued,
++        .reads_total = r.reads,
++        .read_bytes_total = r.bytes,
++        .wait_ns = if (@hasField(@TypeOf(r), "wait_ns")) r.wait_ns else 0,
++    };
++    if (gate) |g| {
++        out.rounds_total = g.stats.rounds;
++        out.warm_jobs_total = g.stats.warm;
++        out.syncs_total = g.stats.syncs;
++        out.failures_total = g.stats.failed;
++    }
++    return out;
++}
++
++fn sampleResource(m: *model.Model, now_ns: u64) telemetry.Resource {
++    const cadence_ns: u64 = std.time.ns_per_s;
++    if (m.resource_sample_ns == 0 or now_ns -| m.resource_sample_ns >= cadence_ns) {
++        const usage = @import("cuda").usage(false);
++        m.resource_device_held = usage.device;
++        m.resource_device_peak = usage.peak;
++        if (@import("sys").process_resident.read(m.io)) |p| m.resource_rss = p.resident_bytes;
++        if (budget.hardFloorGiB()) |gib| {
++            if (gib > 0) {
++                const floor: u64 = @intFromFloat(gib * (1 << 30));
++                m.resource_floor = floor;
++                if (budget.memAvailable()) |avail| m.resource_headroom = avail -| floor else |_| {}
++            }
++        } else |_| {}
++        m.resource_sample_ns = now_ns;
++    }
++    return .{
++        .device_held_bytes = m.resource_device_held,
++        .device_peak_bytes = m.resource_device_peak,
++        .process_rss_bytes = m.resource_rss,
++        .memory_floor_bytes = m.resource_floor,
++        .memory_headroom_bytes = m.resource_headroom,
++        .sampled_at_ns = m.resource_sample_ns,
++    };
++}
++
++pub fn snapshot(m: *model.Model) telemetry.Snapshot {
++    const now = wallNs(m.io);
++    var out: telemetry.Snapshot = .{
++        .rank = m.tcfg.rank,
++        .world = m.tcfg.world,
++        .sampled_at_ns = now,
++        .phase = .idle,
++    };
++    const f = &out.features;
++    // Sessions and the disk tier are DeepSeek features; absent configuration is disabled, not unsupported.
++    f[@backingInt(telemetry.Feature.sessions)] = .disabled;
++    f[@backingInt(telemetry.Feature.spill)] = .disabled;
++    f[@backingInt(telemetry.Feature.logical_pool)] = .unsupported;
++    f[@backingInt(telemetry.Feature.graph)] = .disabled;
++    f[@backingInt(telemetry.Feature.engram)] = .disabled;
++    f[@backingInt(telemetry.Feature.resource)] = .active;
++    f[@backingInt(telemetry.Feature.memory_floor)] = .disabled;
++    if (m.tcfg.rank == 0) f[@backingInt(telemetry.Feature.tool_emission)] = .active;
++    if (m.sessions) |s| {
++        out.sessions = mapSession(s.store.telemetrySnapshot());
++        f[@backingInt(telemetry.Feature.sessions)] = .active;
++        if (s.disk) |d| {
++            out.spill = mapSpill(d.telemetrySnapshot());
++            f[@backingInt(telemetry.Feature.spill)] = .active;
++        }
++    }
++    if (m.gt.rows) |b| {
++        out.graph = mapGraph(b);
++        f[@backingInt(telemetry.Feature.graph)] = .active;
++    }
++    if (m.f.engram_rows) |rows| {
++        out.engram = mapEngram(rows, @import("engram_gate_fwd.zig").of(&m.f));
++        f[@backingInt(telemetry.Feature.engram)] = .active;
++    }
++    out.resource = sampleResource(m, now);
++    if (out.resource.?.memory_floor_bytes != null) f[@backingInt(telemetry.Feature.memory_floor)] = .active;
++    if (m.startup_total_ns > 0) {
++        out.startup = .{
++            .weights_ns = m.startup_weights_ns,
++            .buffers_ns = m.startup_buffers_ns,
++            .sessions_ns = m.startup_sessions_ns,
++            .total_ns = m.startup_total_ns,
++        };
++        f[@backingInt(telemetry.Feature.startup)] = .active;
++    } else f[@backingInt(telemetry.Feature.startup)] = .unsupported;
++    return out;
++}
++
++pub fn read(ctx: *anyopaque) telemetry.Snapshot {
++    const m: *model.Model = @ptrCast(@alignCast(ctx));
++    return snapshot(m);
++}
++
++test "session and spill values map by value without aliasing producer storage" {
++    const src: @import("sessions").session_metrics.Spill = .{
++        .budget_bytes = 10,
++        .charged_bytes = 7,
++        .stored_bytes = 6,
++        .entries = 2,
++        .loaded_total = 3,
++        .loaded_tokens_total = 90,
++        .loaded_bytes_total = 120,
++    };
++    var spill = src;
++    spill.restore_seconds.observeNs(2_000_000);
++    const mapped = mapSpill(spill);
++    spill.charged_bytes = 9;
++    try std.testing.expectEqual(@as(u64, 7), mapped.charged_bytes);
++    try std.testing.expectEqual(@as(u64, 90), mapped.loaded_tokens_total);
++    try std.testing.expectEqual(@as(u64, 1), mapped.restore_seconds.count);
++    try std.testing.expectEqual(@as(u64, 2_000_000), mapped.restore_seconds.sum_ns);
++}
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -175,7 +175,7 @@
+                 const max_imgs = try @import("sys").environment.read(u32, "TF_DSV41_VISION_MAX_IMAGES", 50);
+                 const max_rows = try @import("sys").environment.read(u32, "TF_DSV41_VISION_MAX_ROWS", 40000);
+                 const sc = try gpa.create(vs_mod.Sidecar);
+-                sc.* = .{ .host = hp.host, .port = hp.port, .max_images = max_imgs, .max_rows = max_rows, .dim = m.f.cfg.hidden };
++                sc.* = .{ .io = io, .host = hp.host, .port = hp.port, .max_images = max_imgs, .max_rows = max_rows, .dim = m.f.cfg.hidden };
+                 s.vision_sc = sc;
+                 s.host.info_.vision = .{
+                     .ctx = sc,
+@@ -207,6 +207,9 @@
+                 std.log.warn("dsv41 vision: TF_DSV41_VISION_NATIVE=1 set, but checkpoint has no vision_config / vision tensors", .{});
+             }
+         }
++        if (m.f.kv != null) s.host.capacity = .{ .mode = .paged };
++        s.host.telemetry = .{ .ctx = s, .read = telemetrySource };
++        if (m.f.kv != null) s.host.pool_observer = .{ .ctx = s, .read = poolCensus };
+         // the lanes run on LaneHost's thread: the model's CUDA context must be current there
+         s.host.on_thread = .{ .ctx = m, .run = bindContext };
+         // /metrics' device memory: bytes this rank holds in cuda.DeviceBuffers (weights, KV pool, staging), peak
+@@ -458,6 +461,27 @@
+     }
+ };
+ 
++fn telemetrySource(ctx: *anyopaque) api.telemetry.Snapshot {
++    const s: *Served = @ptrCast(@alignCast(ctx));
++    var snap = @import("metrics_snapshot.zig").snapshot(s.m);
++    if (s.m.f.kv != null) snap.features[@backingInt(api.telemetry.Feature.logical_pool)] = .active;
++    snap.features[@backingInt(api.telemetry.Feature.vision)] = if (s.vision_sc != null or s.vision_native != null) .active else .disabled;
++    return snap;
++}
++
++fn poolCensus(ctx: *anyopaque) ?api.load_ledger.Pool {
++    const s: *Served = @ptrCast(@alignCast(ctx));
++    const kx = s.m.f.kv orelse return null;
++    const c = kx.pool.census();
++    return .{
++        .capacity = c.capacity,
++        .available = c.available,
++        .reclaimable = c.reclaimable,
++        .promised = c.promised,
++        .run = c.run,
++    };
++}
++
+ /// The engine as served, with each finished reply's prompt and reply ids appended to TF_DSV41_TRACE_TOKENS (when set).
+ pub const Recorder = struct {
+     gpa: Allocator,
+@@ -492,8 +516,8 @@
+         r.gpa.destroy(x);
+     }
+ 
+-    const plain_vtable: api.Engine.VTable = .{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory };
+-    const stall_vtable: api.Engine.VTable = .{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory, .configure_stall = configureStall };
++    const plain_vtable: api.Engine.VTable = .{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory, .load = load };
++    const stall_vtable: api.Engine.VTable = .{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory, .load = load, .configure_stall = configureStall };
+ 
+     pub fn engine(r: *Recorder) api.Engine {
+         if (r.path == null) return r.inner;
+@@ -514,6 +538,10 @@
+     }
+     fn memory(ctx: *anyopaque, reset_peak: bool) ?api.Memory {
+         return self(ctx).inner.memory(reset_peak);
++    }
++    fn load(ctx: *anyopaque, producer: ?api.load_ledger.Producer) void {
++        const r = self(ctx);
++        if (r.inner.vtable.load) |attach| attach(r.inner.ctx, producer);
+     }
+ 
+     fn configureStall(ctx: *anyopaque, config: api.stall.Config) !void {
+diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
+--- a/zig/src/families/deepseek_v41/sessions_gpu.zig
++++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
+@@ -496,6 +496,7 @@
+             return false;
+         }
+         try s.kx.dev.syncTables();
++        s.store.recordResume(id, s.store.entry(id).ram);
+         return true;
+     }
+ 
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -71,6 +71,8 @@
+     replay_runs: u64 = 0,
+     /// Per-slot images staged by `setImages` for the next prompt (borrowed until prefill finishes; 0074).
+     slot_images: [16][]const lanes.stream.Image = @splat(&.{}),
++    /// The current stream per slot, only for CPU telemetry such as the actual restore interval.
++    slot_streams: [16]?*lanes.Stream = @splat(null),
+     /// Per-slot active vision buffers across `begin`/`piece`/`finish` (TF_DSV41_PREFILL_PIECES=1; 0085).
+     slot_vision: [16]?SlotVision = @splat(null),
+ 
+@@ -87,7 +89,17 @@
+         return .{ .ptr = t, .vtable = &vtable };
+     }
+ 
+-    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .first_mask = firstMask, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt, .images = setImages };
++    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .first_mask = firstMask, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt, .images = setImages, .bind_stream = bindStream };
++
++    fn bindStream(p: *anyopaque, slot: u32, stream: *lanes.Stream) void {
++        const t = self_(p);
++        if (slot < t.slot_streams.len) t.slot_streams[slot] = stream;
++    }
++
++    fn setRestoring(t: *GpuTarget, slot: u32, on: bool) void {
++        if (slot >= t.slot_streams.len) return;
++        if (t.slot_streams[slot]) |s| s.restoring = on;
++    }
+ 
+     fn setImages(p: *anyopaque, slot: u32, images: []const lanes.stream.Image) anyerror!void {
+         const t = self_(p);
+@@ -218,6 +230,8 @@
+             break :blk m;
+         } else eff_ids.len;
+         const at: usize = if (t.sessions != null and (imgs.len == 0 or text_end >= ced.session_min)) blk: {
++            t.setRestoring(slot, true);
++            defer t.setRestoring(slot, false);
+             const probe = eff_ids[0..text_end];
+             const extra: u64 = @intCast(eff_ids.len - text_end);
+             const r = try @import("request_admission.zig").resumeRequest(t.sessions.?, probe, (max_new orelse 0) + extra);
+@@ -325,6 +339,8 @@
+         }
+         pf.state(t.f).taps_rows = 0;
+         const ss = t.sessions orelse return .{};
++        t.setRestoring(slot, true);
++        defer t.setRestoring(slot, false);
+         if (imgs.len > 0) {
+             if (text_end < ced.session_min) return .{};
+             const probe = ids[0..text_end];
+diff --git a/zig/src/families/deepseek_v41/vision_sidecar.zig b/zig/src/families/deepseek_v41/vision_sidecar.zig
+--- a/zig/src/families/deepseek_v41/vision_sidecar.zig
++++ b/zig/src/families/deepseek_v41/vision_sidecar.zig
+@@ -3,8 +3,10 @@
+ const Allocator = std.mem.Allocator;
+ const api = @import("engine_api");
+ const json = @import("json");
++const media = api.media_telemetry;
+ 
+ pub const Sidecar = struct {
++    io: std.Io = undefined,
+     host: [4]u8 = .{ 127, 0, 0, 1 },
+     port: u16 = 18950,
+     max_images: u32 = 50,
+@@ -98,6 +100,16 @@
+     /// receives BF16 [rows, 5120] rows packed into `PreparedImage.pixels` ([]f32).
+     pub fn prepare(ctx: *anyopaque, a: Allocator, bytes: []const u8, max_tokens: u32) anyerror!api.PreparedImage {
+         const self: *const Sidecar = @ptrCast(@alignCast(ctx));
++        var guard = media.begin(self.io, .image);
++        const prepared = self.prepareInner(a, bytes, max_tokens, &guard) catch |err| {
++            media.end(&guard, imageOutcome(err), 0, 0, 0);
++            return err;
++        };
++        media.end(&guard, .ok, 1, 0, prepared.tokens);
++        return prepared;
++    }
++
++    fn prepareInner(self: *const Sidecar, a: Allocator, bytes: []const u8, max_tokens: u32, guard: *media.Guard) anyerror!api.PreparedImage {
+         const enc_len = std.base64.standard.Encoder.calcSize(bytes.len);
+         const b64 = try a.alloc(u8, enc_len);
+         defer a.free(b64);
+@@ -107,6 +119,7 @@
+         const req = try std.fmt.allocPrint(a, "{{\"images\":[{{\"data\":\"{s}\"}}],\"max_rows\":{d}}}", .{ b64, cap });
+         defer a.free(req);
+ 
++        media.markRpc(guard);
+         const res = try self.rpc(a, req);
+         const imgs = res.hdr.get("images") orelse return error.VisionProtocol;
+         if (imgs != .array or imgs.array.len != 1 or imgs.array[0] != .object) return error.VisionProtocol;
+@@ -132,6 +145,15 @@
+         };
+     }
+ 
++    fn imageOutcome(err: anyerror) media.Outcome {
++        return switch (err) {
++            error.VisionConnect, error.VisionIo => .transport,
++            error.VisionProtocol => .protocol,
++            error.VisionFailed => .rejected,
++            else => .internal,
++        };
++    }
++
+     pub fn explain(err: anyerror) ?[]const u8 {
+         return switch (err) {
+             error.VisionConnect => "vision encoder sidecar is unreachable (TF_DSV41_VISION_ADDR)",
+diff --git a/zig/src/families/deepseek_v41/vision_native.zig b/zig/src/families/deepseek_v41/vision_native.zig
+--- a/zig/src/families/deepseek_v41/vision_native.zig
++++ b/zig/src/families/deepseek_v41/vision_native.zig
+@@ -9,6 +9,7 @@
+ const std = @import("std");
+ const Allocator = std.mem.Allocator;
+ const api = @import("engine_api");
++const media = api.media_telemetry;
+ const core = @import("core");
+ const picture = core.picture;
+ const cuda = @import("cuda");
+@@ -450,6 +451,16 @@
+     /// frees all temporary GPU/host buffers immediately, and returns packed BF16 rows in `PreparedImage.pixels`.
+     pub fn prepare(ctx_ptr: *anyopaque, a: Allocator, bytes: []const u8, max_tokens: u32) anyerror!api.PreparedImage {
+         const self: *NativeVision = @ptrCast(@alignCast(ctx_ptr));
++        var guard = media.begin(self.io, .image);
++        const prepared = self.prepareInner(a, bytes, max_tokens) catch |err| {
++            media.end(&guard, imageOutcome(err), 0, 0, 0);
++            return err;
++        };
++        media.end(&guard, .ok, 1, 0, prepared.tokens);
++        return prepared;
++    }
++
++    fn prepareInner(self: *NativeVision, a: Allocator, bytes: []const u8, max_tokens: u32) anyerror!api.PreparedImage {
+         const t0 = nowMs();
+ 
+         var c = self.cfg;
+@@ -761,6 +772,14 @@
+         };
+     }
+ 
++    fn imageOutcome(err: anyerror) media.Outcome {
++        return switch (err) {
++            error.TooManyRows, error.TooFewTokens, error.Oversized => .limits,
++            error.Invalid, error.Animated, error.CmykJpeg, error.VisionFailed => .rejected,
++            else => .internal,
++        };
++    }
++
+     pub fn explain(err: anyerror) ?[]const u8 {
+         return switch (err) {
+             error.TooManyRows => "image exceeds maximum visual token budget",

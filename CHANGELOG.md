@@ -1,5 +1,34 @@
 # Changelog
 
+## 2026-12-25 (Ported One-Spark PRs #1/#2/#4/#8/#9/#12, PR #8 recipe defaults & provenance docs)
+
+- Ported requested One-Spark PRs into the patch stack as `9008`–`9016`, numbered after the existing telemetry layer so lexical application remains valid on clean TensorFold `83b5b7f1`:
+  - `9008-dsv41-pr2-native-image-routing.patch`: PR #2 native image routing (clean engine diff; non-image `bias_vl` coverage adapted in `9016`).
+  - `9009`–`9012` PR #9 (`0103`–`0106`): vision finish bind/spans, vision routing/session snapshots, KV release before admission, and KV partial page reclaim. `9009` manually adds `lane_rounds.Ask.images`; `9010` is rebased over PR #2 with conditional `bias_vl`/serve-knob conflict resolution; `9012` restores `store.zig`'s `restoreRamSteal` export.
+  - `9013-dsv41-pr4-multimodal-prefix-kv-and-nvme-vision-cache.patch`: PR #4 multimodal prefix KV/NVMe vision cache rebased on PR #9, optional `SlotVision.vrows`, cache ids/spans, probe ids, prefill/finish/tail bindings, telemetry `setRestoring` preserved, native cache store wired.
+  - `9014-dsv41-pr8-x3ld-epi-pd-knob.patch`: PR #8 engine diff clean; recipe defaults in `scripts/config.sh` and README set TP=1 `L2PF=1`, `L2PF_PACE_GBPS=220`, `X3LD_EPI_PD=2` and forward `TF_DSV41_X3LD_EPI_PD`; TP=2 pace fallback stays 150.
+  - `9015-core-pr12-single-slot-graph-fingerprint-and-engram-send.patch`: PR #12 keep-graph streaming Wyhash fingerprint/Engram send changes (clean engine diff).
+  - `9016-dsv41-port-adaptations.patch`: local plan coverage for unused `bias_vl` names when `image_bias=false`, plus optional-vrows source-test adaptation.
+- Applied PR #1 as recipe scripts: added `scripts/prefill_dtopk.py` and `scripts/test_prefill_dtopk.py`, wired the unbounded `_dtopk` pairing after `aot-needs` in `scripts/generate_assets.sh`, and added `index_bound` to `prepared_state` in `scripts/config.sh`; PR #1 unit tests pass 3/3.
+- Adopted 0rand/2×-recipe session controls: `SESSION_DISK=0|1` RAM-only NVMe toggle (omits `TF_DSV41_SESSION_DISK` and the `/sessions` mount when 0), plus `SESSION_DISK_MIN` (default `1024`) and `SESSION_DELTA` (default `0`) engine-env wiring; default behavior is unchanged.
+- Updated README provenance and version documentation:
+  - One-Spark recipe origin has only branch `main` at `b08c320`, no tags/releases, latest CHANGELOG heading `v1214`; removed false `v1214` tag / `v1017` checkout wording.
+  - MiaAI 2× recipe reviewed at `v1.6.1` (`1035d44`, 134 patches `0001`–`0135`, integrated #313/#314 as `0134`–`0135`).
+  - 0rand telemetry origin: `main-0rand` HEAD `192a23e`, fork CHANGELOG `v1.5.2`, URL `https://github.com/0rand/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/tree/main-0rand`.
+  - Added per-patch origin/modification table and noted unported 2× candidates (`0104`, `0107`, `0111`, `0114`, `0115`, `0118`, `0121`, `0124`, `0126`–`0132`).
+  - PR #13 (`0107` CUDA load acceleration/direct no-cache-write route) remains intentionally deferred: MiaAI 2× `v1.6.1` patch `0107` is unrelated short-shared-prefix fallback, and reviewed 2× open PRs (#315–#334) provide no direct replacement.
+- Verification: all **141** patch files applied sequentially to clean `83b5b7f1` with the final tree matching the staged port tree; Docker `compile-dsv41-server` passed (`9/9` steps); host tests matched baseline failure names with no new failures (`39/50` steps succeeded, `858/881` passed, `9` skipped, `14` failed; remaining failures are pre-existing baseline issues).
+
+## 2026-12-23 (Ported 2× fixes, telemetry & clean-applying fixes)
+
+- Ported 12 selected fixes from `MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks` (`1035d44`) onto TensorFold `83b5b7f1`, preserving original patch filenames/numbers: `0100`, `0106`, `0108`, `0117`, `0119`, `0120`, `0122`, `0123`, `0125`, `0133`, `0134`, `0135`.
+- Added config-only defaults/wiring in `scripts/config.sh` and `start.sh`: `THINKING_BUDGET_LOW`, `THINKING_BUDGET_MEDIUM`, `LOOP_GUARD`, `STREAM_LAZY` (`TF_DSV41_STREAM_LAZY=1` default), and `ENGINE_MALLOC_TUNING` (`MALLOC_ARENA_MAX=2` + 128 KiB thresholds default on).
+- Added 11 clean-applying fixes from the 2× tree: `0085`, `0086`, `0094`, `0095`, `0098`, `0105`, `0109`, `0110`, `0112`, `0113`, `0116`.
+- Ported the `main-0rand` telemetry layer (`192a23e`) as `9001`, `9002`, `9003`, `9004`, `9006`; `9002` and `9006` were rebased for TP=1/local sync (`lane_rounds`, scheduler progress, KV prefill progress), and TP=2 follower patch `9005` was skipped. Telemetry adds request/inter-token latency, session RAM/spill, speculation/work accounting, prefill-progress metrics, `/v1/load`/`/v1/memory` snapshots, and the `TENSORFOLD_PHASE_METRICS=1` default in `scripts/config.sh`/engine env.
+- Ported TP=1 producer wiring from skipped `9005` as `9007-dsv41-tp1-telemetry-producer.patch`: `metrics_snapshot.zig`, `serve_engine` telemetry/pool/capacity/load wiring, model startup/resource fields, session resume/target restore timing, speculation producer counters, native and sidecar vision media telemetry (`vision` active for either path), and `TF_SESSIONS_DISK_URING` pass-through; TP=2-only follower/metrics HTTP and transport wiring remains skipped.
+- Verified sorted application of all **132** patch files onto a clean `83b5b7f1` tree, successful Docker `compile-dsv41-server`, `test-dsv41-metrics-host`, and offline `PortConfig` config/launch tests in `scripts/test_scripts.py`.
+- Test comparison: no new failures from the additions; same pre-existing host failures (`test-dsv41-cuda-host` 5, `test-dsv41-kv` 1) plus container io_uring `PermissionDenied` in `test-sessions`. `test-server-cpu` remains blocked by an unrelated Zig `std.lang` miscompilation compile error.
+
 ## 2026-12-17 (One DGX Spark · TP=1)
 
 - **Single DGX Spark (`TP=1`) full 1M KV + DSpark + Native CUDA Vision recipe (`./start.sh`, `./scripts/prepare-tp1.sh`):**

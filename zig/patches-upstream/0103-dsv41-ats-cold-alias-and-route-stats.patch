@@ -1,0 +1,519 @@
+diff --git a/zig/src/families/deepseek_v41/ats.zig b/zig/src/families/deepseek_v41/ats.zig
+new file mode 100644
+index 000000000..b2c5ed80d
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/ats.zig
+@@ -0,0 +1,170 @@
++//! GB10 ATS cold-expert alias: read-only shared mapping of selected expert trellis tensors.
++const std = @import("std");
++const Io = std.Io;
++
++pub const Entry = struct {
++    offset: u64,
++    len: u64,
++    dtype: []const u8,
++    shape: []const usize,
++};
++
++pub const Alias = struct {
++    arena: std.heap.ArenaAllocator,
++    dir: []const u8,
++    map: []align(std.heap.page_size_min) u8,
++    mapped_len: usize,
++    file_len: u64,
++    entries: std.StringHashMapUnmanaged(Entry),
++    digest: [32]u8,
++    cold_bytes: u64,
++    cold_count: usize,
++
++    fn deinit(a: *Alias) void {
++        std.posix.munmap(a.map);
++        a.arena.deinit();
++        a.* = undefined;
++    }
++
++    pub fn digestBytes(a: *const Alias) [32]u8 {
++        return a.digest;
++    }
++
++    pub fn entry(a: *const Alias, name: []const u8) ?Entry {
++        return a.entries.get(name);
++    }
++
++    pub fn isCold(a: *const Alias, name: []const u8) bool {
++        return a.entries.contains(name);
++    }
++
++    pub fn ptr(a: *const Alias, name: []const u8) ?u64 {
++        const e = a.entries.get(name) orelse return null;
++        return @intFromPtr(a.map.ptr) + e.offset;
++    }
++
++    pub fn bytes(a: *const Alias, name: []const u8) u64 {
++        const e = a.entries.get(name) orelse return 0;
++        return e.len;
++    }
++};
++
++var global: ?Alias = null;
++var global_checked: bool = false;
++
++fn init(gpa: std.mem.Allocator, io: Io) !void {
++    const dir = (try @import("sys").environment.path("TF_DSV41_ATS_ALIAS", @import("sys").environment.Process.get(.{}, "TF_DSV41_ATS_ALIAS"))) orelse return;
++    var arena = std.heap.ArenaAllocator.init(gpa);
++    errdefer arena.deinit();
++    const a = arena.allocator();
++    const manifest_path = try std.fs.path.join(a, &.{ dir, "manifest.json" });
++    const text = try Io.Dir.cwd().readFileAlloc(io, manifest_path, a, .limited(1 << 26));
++    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{});
++    if (parsed != .object) return error.BadAtsManifest;
++    const obj = parsed.object;
++    const fmt = obj.get("format") orelse return error.BadAtsManifest;
++    if (fmt != .string or !std.mem.eql(u8, fmt.string, "tf-dsv41-ats-v1")) return error.BadAtsManifest;
++    const file_name_val = obj.get("file") orelse return error.BadAtsManifest;
++    if (file_name_val != .string) return error.BadAtsManifest;
++    const align_val = obj.get("align") orelse return error.BadAtsManifest;
++    if (align_val != .number_string and align_val != .integer) return error.BadAtsManifest;
++    const alignment: u64 = if (align_val == .integer) @intCast(align_val.integer) else try std.fmt.parseInt(u64, align_val.number_string, 10);
++    if (alignment < 16 or (alignment & (alignment - 1)) != 0) return error.BadAtsManifest;
++    const bytes_val = obj.get("bytes") orelse return error.BadAtsManifest;
++    if (bytes_val != .number_string and bytes_val != .integer) return error.BadAtsManifest;
++    const declared_bytes: u64 = if (bytes_val == .integer) @intCast(bytes_val.integer) else try std.fmt.parseInt(u64, bytes_val.number_string, 10);
++    const tensors_val = obj.get("tensors") orelse return error.BadAtsManifest;
++    if (tensors_val != .object) return error.BadAtsManifest;
++
++    const file_path = try std.fs.path.join(a, &.{ dir, file_name_val.string });
++    const file = try Io.Dir.cwd().openFile(io, file_path, .{});
++    defer file.close(io);
++    const stat = try file.stat(io);
++    if (stat.size == 0) return error.BadAtsFile;
++    if (declared_bytes != stat.size) return error.BadAtsSize;
++    const mapped_len: usize = std.math.cast(usize, stat.size) orelse return error.BadAtsSize;
++    const map_len = std.mem.alignForward(usize, mapped_len, std.heap.pageSize());
++    const mem = try std.posix.mmap(null, map_len, .{ .READ = true }, .{ .TYPE = .SHARED }, file.handle, 0);
++    errdefer std.posix.munmap(mem);
++
++    var entries: std.StringHashMapUnmanaged(Entry) = .empty;
++    var cold_bytes: u64 = 0;
++    var cold_count: usize = 0;
++    var it = tensors_val.object.iterator();
++    while (it.next()) |kv| {
++        if (kv.value_ptr.* != .object) return error.BadAtsManifest;
++        const tobj = kv.value_ptr.object;
++        const off_val = tobj.get("offset") orelse return error.BadAtsManifest;
++        const len_val = tobj.get("len") orelse return error.BadAtsManifest;
++        const dtype_val = tobj.get("dtype") orelse return error.BadAtsManifest;
++        const shape_val = tobj.get("shape") orelse return error.BadAtsManifest;
++        if (dtype_val != .string or shape_val != .array) return error.BadAtsManifest;
++        const off: u64 = if (off_val == .integer) @intCast(off_val.integer) else try std.fmt.parseInt(u64, off_val.number_string, 10);
++        const len: u64 = if (len_val == .integer) @intCast(len_val.integer) else try std.fmt.parseInt(u64, len_val.number_string, 10);
++        if (off % alignment != 0) return error.BadAtsAlignment;
++        const end = std.math.add(u64, off, len) catch return error.BadAtsFile;
++        if (end > stat.size) return error.BadAtsFile;
++        if (!std.mem.eql(u8, dtype_val.string, "I16")) return error.BadAtsDtype;
++        const shape = try a.alloc(usize, shape_val.array.items.len);
++        for (shape_val.array.items, shape) |sv, *d| {
++            if (sv != .integer or sv.integer < 0) return error.BadAtsManifest;
++            d.* = @intCast(sv.integer);
++        }
++        const key = try a.dupe(u8, kv.key_ptr.*);
++        try entries.put(a, key, .{ .offset = off, .len = len, .dtype = try a.dupe(u8, dtype_val.string), .shape = shape });
++        cold_bytes += len;
++        cold_count += 1;
++    }
++    if (cold_count == 0) return error.BadAtsManifest;
++    var dig: [32]u8 = undefined;
++    var h = std.crypto.hash.sha2.Sha256.init(.{});
++    h.update("tf-dsv41-ats-v1");
++    h.update(text);
++    h.update(std.mem.asBytes(&stat.size));
++    h.final(&dig);
++    const dir_copy = try a.dupe(u8, dir);
++    global = .{ .arena = arena, .dir = dir_copy, .map = mem, .mapped_len = map_len, .file_len = stat.size, .entries = entries, .digest = dig, .cold_bytes = cold_bytes, .cold_count = cold_count };
++    if (!@import("builtin").is_test) std.log.scoped(.dsv41).info("ats alias: {d} cold expert tensors, {d:.2} GiB mapped read-only from {s}", .{ cold_count, @as(f64, @floatFromInt(cold_bytes)) / (1 << 30), dir_copy });
++}
++
++/// Loads the alias manifest named by TF_DSV41_ATS_ALIAS (unset: inactive). Call once at boot before prepared cache/open.
++pub fn initEnv(gpa: std.mem.Allocator, io: Io) !void {
++    if (global_checked) return;
++    global_checked = true;
++    try init(gpa, io);
++}
++
++
++pub fn deinit() void {
++    if (global) |*g| g.deinit();
++    global = null;
++    global_checked = false;
++}
++
++pub fn enabled() bool {
++    return global != null;
++}
++
++pub fn active() ?*const Alias {
++    return if (global) |*g| g else null;
++}
++
++pub fn digest() ?[32]u8 {
++    return if (global) |*g| g.digest else null;
++}
++
++pub fn isCold(name: []const u8) bool {
++    return if (global) |*g| g.isCold(name) else false;
++}
++
++pub fn entry(name: []const u8) ?Entry {
++    return if (global) |*g| g.entry(name) else null;
++}
++
++pub fn ptr(name: []const u8) ?u64 {
++    return if (global) |*g| g.ptr(name) else null;
++}
++
++pub fn coldBytes() u64 {
++    return if (global) |*g| g.cold_bytes else 0;
++}
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index d4d873739..e4fb44c4d 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -238,11 +238,13 @@ pub const Model = struct {
+         // rank 0's --prompt-cache-gib (or variable) on every rank: one resident limit, the same evictions
+         so.resident_bytes = try @import("session_budget.zig").agree(&m.session.plan, so.resident_bytes, o.prompt_cache_gib);
+         m.cfg = try Config.readBound(gpa, io, pack_dir, o.bound, false);
++        try @import("route_stats.zig").initEnv(gpa, io, m.cfg.layers, m.cfg.experts, m.cfg.topk);
+         // the release's FP8 blocks parse (Metal runs them); refused here, before any pack or launch on CUDA
+         try @import("cuda_format.zig").admit(&m.kernels, &m.ctx, io, &m.cfg, m.tcfg.rank, world);
+         try @import("block_admission.zig").serving(&m.cfg, world);
+         if (o.own_prefill) try @import("block_admission.zig").nativePrefill(&m.cfg, world);
+         m.pack = if (o.bound) |b| try Pack.openBound(gpa, io, b) else try Pack.open(gpa, io, pack_dir);
++        try @import("ats.zig").initEnv(gpa, io);
+         const backbone = try cuda_stage.backboneLayers(a, &m.cfg, o);
+         var ds: [8]u32 = undefined;
+         const blocks = if (o.drafts) try std.mem.concat(a, u32, &.{ backbone, dspark_emit.blocks(&m.cfg, &ds) }) else backbone;
+@@ -568,6 +570,8 @@ pub const Model = struct {
+             gpa.destroy(p);
+         }
+         m.runner.deinit();
++        @import("route_stats.zig").deinit();
++        @import("ats.zig").deinit();
+         if (m.paged_rope) |pr| {
+             m.f.paged_rope = null;
+             pr.deinit();
+diff --git a/zig/src/families/deepseek_v41/forms.zig b/zig/src/families/deepseek_v41/forms.zig
+index c17bbd984..bb2f0adcf 100644
+--- a/zig/src/families/deepseek_v41/forms.zig
++++ b/zig/src/families/deepseek_v41/forms.zig
+@@ -91,15 +91,34 @@ fn buildArena(a: std.mem.Allocator, s: *const Source, role: []const u8) !?[]cons
+         return out;
+     }
+     if (std.mem.startsWith(u8, what, "tp")) {
++        const ats = @import("ats.zig");
+         // trellis address = ragged base + offset, shared expert last; a uniform stack ("<w>.trellis"): same offsets
+         const data = s.weights.get(try std.fmt.allocPrint(a, "{s}.moe.{s}.data", .{ layer, w })) orelse uniform: {
+             const t = s.weights.get(try std.fmt.allocPrint(a, "{s}.moe.{s}.trellis", .{ layer, w })) orelse return error.MissingWeight;
+-            if (t.len != lay.trellisBytes()) return error.ExpertStackSize;
++            if (!ats.enabled() and t.len != lay.trellisBytes()) return error.ExpertStackSize;
+             break :uniform t;
+         };
+         const sh = s.weights.get(try std.fmt.allocPrint(a, "{s}.trellis", .{shared})) orelse return error.MissingWeight;
+         const out = try a.alloc(u8, 8 * (E + 1));
+-        for (0..E) |e| std.mem.writeInt(u64, out[8 * e ..][0..8], data.ptr + lay.byteOffset(e), .little);
++        var off: u64 = 0;
++        for (0..E) |e| {
++            var addr: u64 = 0;
++            const tr_name = try std.fmt.allocPrint(a, "{s}.trellis", .{lp.experts[proj].form.exl3.prefixes[e]});
++            if (ats.isCold(tr_name)) {
++                const ent = ats.entry(tr_name) orelse return error.AtsAliasMissing;
++                const want = 2 * @as(u64, lay.k_tiles) * lay.n_tiles * lay.words[e];
++                if (ent.len != want) return error.AtsAliasSize;
++                addr = ats.ptr(tr_name) orelse return error.AtsAliasMissing;
++                if (addr % 16 != 0) return error.AtsAliasAlignment;
++            } else {
++                addr = data.ptr + off;
++                off += 2 * @as(u64, lay.k_tiles) * lay.n_tiles * lay.words[e];
++            }
++            std.mem.writeInt(u64, out[8 * e ..][0..8], addr, .little);
++        }
++        if (ats.enabled()) {
++            if (off != data.len) return error.ExpertStackSize;
++        } else if (data.len != lay.trellisBytes()) return error.ExpertStackSize;
+         std.mem.writeInt(u64, out[8 * E ..][0..8], sh.ptr, .little);
+         return out;
+     }
+diff --git a/zig/src/families/deepseek_v41/named.zig b/zig/src/families/deepseek_v41/named.zig
+index 92c2f640d..7d36a63eb 100644
+--- a/zig/src/families/deepseek_v41/named.zig
++++ b/zig/src/families/deepseek_v41/named.zig
+@@ -189,9 +189,22 @@ pub const Builder = struct {
+         const l = &x.form.exl3.layout;
+         const e = l.count();
+         var nb: [160]u8 = undefined;
+-        if (l.kind == .stack) {
++        var has_cold = false;
++        var hot_elements: u64 = 0;
++        var trellis_nb: [256]u8 = undefined;
++        for (x.form.exl3.prefixes, 0..) |pre, ei| {
++            if (@import("ats.zig").isCold(try std.fmt.bufPrint(&trellis_nb, "{s}.trellis", .{pre}))) {
++                has_cold = true;
++            } else {
++                hot_elements += @as(u64, l.k_tiles) * l.n_tiles * l.words[ei];
++            }
++        }
++        if (l.kind == .stack and !has_cold) {
+             try b.put(try std.fmt.bufPrint(&nb, "{s}.trellis", .{base}), .i16, &.{ e, l.k_tiles, l.n_tiles, l.words[0] }, try b.copy(img.trellis));
+-        } else try b.put(try std.fmt.bufPrint(&nb, "{s}.data", .{base}), .i16, &.{@intCast(l.elements)}, try b.copy(img.trellis));
++        } else {
++            if (!b.metadata_only and img.trellis.len != hot_elements * 2) return error.ExpertStackSize;
++            try b.put(try std.fmt.bufPrint(&nb, "{s}.data", .{base}), .i16, &.{@intCast(hot_elements)}, try b.copy(img.trellis));
++        }
+         try b.put(try std.fmt.bufPrint(&nb, "{s}.suh", .{base}), .f16, &.{ e, 16 * @as(usize, l.k_tiles) }, try b.copy(img.suh));
+         try b.put(try std.fmt.bufPrint(&nb, "{s}.svh", .{base}), .f16, &.{ e, 16 * @as(usize, l.n_tiles) }, try b.copy(img.svh));
+     }
+diff --git a/zig/src/families/deepseek_v41/prepared.zig b/zig/src/families/deepseek_v41/prepared.zig
+index 814a71bd4..7215808cf 100644
+--- a/zig/src/families/deepseek_v41/prepared.zig
++++ b/zig/src/families/deepseek_v41/prepared.zig
+@@ -68,6 +68,7 @@ pub const Cache = struct {
+         h.update(std.mem.asBytes(&version));
+         for (sources) |s| h.update(s);
+         h.update(&pack_digest);
++        if (@import("ats.zig").digest()) |d| h.update(&d);
+         // canon's split is outside `sources`, so the key holds its result
+         const own = try @import("partition.zig").outputGroups(key.o_groups, key.rank, key.world);
+         h.update(std.mem.asBytes(&[_]u32{ key.rank, key.world, key.o_groups, @intFromBool(key.dspark), @intCast(key.blocks.len), own.lo, own.len }));
+diff --git a/zig/src/families/deepseek_v41/route_stats.zig b/zig/src/families/deepseek_v41/route_stats.zig
+new file mode 100644
+index 000000000..c259652c4
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/route_stats.zig
+@@ -0,0 +1,155 @@
++//! TF_DSV41_ROUTE_STATS=<path>: accumulate per-layer routed-expert counts over served windows.
++const std = @import("std");
++const cuda = @import("cuda");
++const calls = @import("block_calls.zig");
++const Io = std.Io;
++
++pub const Stats = struct {
++    gpa: std.mem.Allocator,
++    io: Io,
++    path: []u8,
++    layers: usize,
++    experts: usize,
++    topk: usize,
++    tokens: []u64,
++    counts: []u64,
++    scratch: std.ArrayList(i32) = .empty,
++    observations: u64 = 0,
++    last_flush_ns: i96 = 0,
++};
++
++var g: ?Stats = null;
++var checked: bool = false;
++
++fn parseLayer(name: []const u8) ?usize {
++    if (name.len < 3 or name[0] != 'L') return null;
++    const dot = std.mem.indexOfScalar(u8, name, '.') orelse return null;
++    return std.fmt.parseInt(usize, name[1..dot], 10) catch null;
++}
++
++pub fn initEnv(gpa: std.mem.Allocator, io: Io, layers: u32, experts: u32, topk: u32) !void {
++    if (checked) return;
++    checked = true;
++    const path = (try @import("sys").environment.path("TF_DSV41_ROUTE_STATS", @import("sys").environment.Process.get(.{}, "TF_DSV41_ROUTE_STATS"))) orelse return;
++    if (layers == 0 or experts == 0 or topk == 0) return error.BadRouteStats;
++    const a = gpa;
++    const tokens = try a.alloc(u64, layers);
++    errdefer a.free(tokens);
++    @memset(tokens, 0);
++    const counts = try a.alloc(u64, @as(usize, layers) * experts);
++    errdefer a.free(counts);
++    @memset(counts, 0);
++    g = .{
++        .gpa = a,
++        .io = io,
++        .path = try a.dupe(u8, path),
++        .layers = layers,
++        .experts = experts,
++        .topk = topk,
++        .tokens = tokens,
++        .counts = counts,
++        .last_flush_ns = Io.Clock.awake.now(io).toNanoseconds(),
++    };
++    if (!@import("builtin").is_test) std.log.scoped(.dsv41).info("route stats: accumulating to {s}", .{path});
++}
++
++pub fn enabled() bool {
++    return g != null;
++}
++
++pub fn flush() !void {
++    if (g == null) return;
++    var s = &g.?;
++    var buf: std.ArrayList(u8) = .empty;
++    defer buf.deinit(s.gpa);
++    var num: [64]u8 = undefined;
++    try buf.appendSlice(s.gpa, "{\"format\":\"tf-dsv41-route-stats-v1\",\"layers\":");
++    try buf.appendSlice(s.gpa, try std.fmt.bufPrint(&num, "{d},\"experts\":{d},\"top_k\":{d},\"tokens\":[", .{ s.layers, s.experts, s.topk }));
++    for (s.tokens, 0..) |v, i| {
++        if (i > 0) try buf.append(s.gpa, ',');
++        try buf.appendSlice(s.gpa, try std.fmt.bufPrint(&num, "{d}", .{v}));
++    }
++    try buf.appendSlice(s.gpa, "],\"counts\":[");
++    for (0..s.layers) |l| {
++        if (l > 0) try buf.append(s.gpa, ',');
++        try buf.append(s.gpa, '[');
++        const row = s.counts[l * s.experts ..][0..s.experts];
++        for (row, 0..) |v, e| {
++            if (e > 0) try buf.append(s.gpa, ',');
++            try buf.appendSlice(s.gpa, try std.fmt.bufPrint(&num, "{d}", .{v}));
++        }
++        try buf.append(s.gpa, ']');
++    }
++    try buf.appendSlice(s.gpa, "]}\n");
++    const tmp = try std.fmt.allocPrint(s.gpa, "{s}.tmp", .{s.path});
++    defer s.gpa.free(tmp);
++    const cwd = Io.Dir.cwd();
++    const file = try cwd.createFile(s.io, tmp, .{ .truncate = true });
++    defer file.close(s.io);
++    try file.writeStreamingAll(s.io, buf.items);
++    try cwd.rename(tmp, cwd, s.path, s.io);
++    s.last_flush_ns = Io.Clock.awake.now(s.io).toNanoseconds();
++}
++
++pub fn deinit() void {
++    if (g) |*s| {
++        flush() catch |e| std.log.scoped(.dsv41).warn("route stats flush failed: {t}", .{e});
++        s.scratch.deinit(s.gpa);
++        s.gpa.free(s.path);
++        s.gpa.free(s.tokens);
++        s.gpa.free(s.counts);
++    }
++    g = null;
++    checked = false;
++}
++
++/// Called after a router launch: copies the pick buffer back (eager windows only; run with GRAPHS=0).
++pub fn observe(r: anytype, c: *const calls.Call) !void {
++    if (g == null) return;
++    var s = &g.?;
++    if (!std.mem.eql(u8, c.name, "tf_dsv41_router_gemv_v2.route")) return;
++    var layer: ?usize = null;
++    var pick: ?calls.Tensor = null;
++    for (c.args) |arg| switch (arg.arg) {
++        .t => |t| {
++            switch (t.role) {
++                .weight => |w| {
++                    if (std.mem.endsWith(u8, w, ".moe.gate")) layer = parseLayer(w);
++                },
++                .buf => |b| {
++                    if (std.mem.eql(u8, b, "L.pick")) pick = t;
++                },
++                .empty => {},
++            }
++        },
++        else => {},
++    };
++    const li = layer orelse return;
++    const pt = pick orelse return;
++    if (li >= s.layers or pt.shape.len != 2) return;
++    const n: usize = @intCast(pt.shape[0]);
++    const slots: usize = @intCast(pt.shape[1]);
++    if (n == 0 or slots == 0) return;
++    try s.scratch.resize(s.gpa, n * slots);
++    const addr = try r.tensorAddr(pt);
++    r.stream.synchronize() catch return error.RouteStatsSync;
++    cuda.memory.download(r.d, addr, std.mem.sliceAsBytes(s.scratch.items[0 .. n * slots])) catch return error.RouteStatsDownload;
++    s.tokens[li] += n;
++    const use_k = @min(s.topk, slots);
++    for (0..n) |row| {
++        const base = row * slots;
++        for (0..use_k) |j| {
++            const id = s.scratch.items[base + j];
++            if (id < 0) continue;
++            const eid: usize = @intCast(id);
++            if (eid < s.experts) s.counts[li * s.experts + eid] += 1;
++        }
++    }
++    s.observations += 1;
++    if (s.observations % 2048 == 0) flush() catch {};
++}
++
++pub fn resetForTest() void {
++    checked = false;
++    g = null;
++}
+diff --git a/zig/src/families/deepseek_v41/run.zig b/zig/src/families/deepseek_v41/run.zig
+index 0d4778a39..1cf221816 100644
+--- a/zig/src/families/deepseek_v41/run.zig
++++ b/zig/src/families/deepseek_v41/run.zig
+@@ -440,6 +440,7 @@ pub const Runner = struct {
+         for (c.args, args) |x, *y| y.* = try r.extArg(a, x.arg);
+         var scratch: rp.Scratch = .{ .ptr = scratch_buf.?.ptr, .len = scratch_buf.?.len };
+         if (!try rp.call(r.kernels, stream, c.name[0..dot], c.name[dot + 1 ..], args, &.{}, &scratch)) return error.NoBinding;
++        if (@import("route_stats.zig").enabled() and std.mem.eql(u8, c.name, "tf_dsv41_router_gemv_v2.route")) try @import("route_stats.zig").observe(r, c);
+     }
+ 
+     /// Issues a window's calls in order (TF_DSV41_SYNC_EACH=1: synced after every call, a failing call named).
+diff --git a/zig/src/families/deepseek_v41/stage.zig b/zig/src/families/deepseek_v41/stage.zig
+index 7981f6e92..c62feb13d 100644
+--- a/zig/src/families/deepseek_v41/stage.zig
++++ b/zig/src/families/deepseek_v41/stage.zig
+@@ -54,23 +54,38 @@ pub const ExpertsImage = struct {
+ };
+ 
+ pub fn experts(gpa: std.mem.Allocator, io: Io, pack: *const Pack, x: *const plan.ExpertsPlan) !ExpertsImage {
++    const ats = @import("ats.zig");
+     const n = x.form.exl3.layout.count();
+     const kpart = 2 * @as(u64, x.form.exl3.layout.k_tiles) * 16;
+     const npart = 2 * @as(u64, x.form.exl3.layout.n_tiles) * 16;
+     var out: ExpertsImage = .{ .trellis = &.{}, .suh = &.{}, .svh = &.{}, .k2 = &.{}, .offsets = &.{} };
+     errdefer out.deinit(gpa);
+-    out.trellis = try gpa.alignedAlloc(u8, .@"16", @intCast(x.form.exl3.layout.trellisBytes()));
++    var hot_bytes: u64 = 0;
++    var trellis_name: [256]u8 = undefined;
++    for (x.form.exl3.parts, x.form.exl3.prefixes) |p, pre| {
++        const nm = try std.fmt.bufPrint(&trellis_name, "{s}.trellis", .{pre});
++        if (!ats.isCold(nm)) hot_bytes += p.trellis.bytes();
++    }
++    out.trellis = try gpa.alignedAlloc(u8, .@"16", @intCast(hot_bytes));
+     out.suh = try gpa.alloc(u8, @intCast(n * kpart));
+     out.svh = try gpa.alloc(u8, @intCast(n * npart));
+     out.k2 = try gpa.alloc(i32, n);
+     out.offsets = try gpa.alloc(u64, n);
+     var buf: [256]u8 = undefined;
++    var at: u64 = 0;
+     for (x.form.exl3.parts, x.form.exl3.prefixes, 0..) |p, pre, e| {
+-        const at = x.form.exl3.layout.byteOffset(e);
+-        out.offsets[e] = at;
++        const nm = try std.fmt.bufPrint(&buf, "{s}.trellis", .{pre});
++        if (ats.isCold(nm)) {
++            const ent = ats.entry(nm) orelse return error.AtsAliasMissing;
++            if (ent.len != p.trellis.bytes()) return error.AtsAliasSize;
++            out.offsets[e] = 0;
++        } else {
++            out.offsets[e] = at;
++            const t = out.trellis[@intCast(at)..][0..@intCast(p.trellis.bytes())];
++            try pack.read(io, try pack.need(nm), p.trellis, t);
++            at += p.trellis.bytes();
++        }
+         out.k2[e] = @intCast(p.group.k2());
+-        const t = out.trellis[@intCast(at)..][0..@intCast(p.trellis.bytes())];
+-        try pack.read(io, try pack.need(try std.fmt.bufPrint(&buf, "{s}.trellis", .{pre})), p.trellis, t);
+         try pack.read(io, try pack.need(try std.fmt.bufPrint(&buf, "{s}.suh", .{pre})), p.suh, out.suh[@intCast(e * kpart)..][0..@intCast(kpart)]);
+         try pack.read(io, try pack.need(try std.fmt.bufPrint(&buf, "{s}.svh", .{pre})), p.svh, out.svh[@intCast(e * npart)..][0..@intCast(npart)]);
+     }
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 8ebaed9b3..fd37665ba 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -3,6 +3,8 @@ const std = @import("std");
+ const Rule = @import("environment.zig").Rule;
+ 
+ pub const rules = [_]Rule{
++    .{ .name = "TF_DSV41_ATS_ALIAS", .scope = .dsv41, .kind = .path, .forms = "a directory path without control characters holding manifest.json + experts.bin" },
++    .{ .name = "TF_DSV41_ROUTE_STATS", .scope = .dsv41, .kind = .path, .forms = "a path without control characters for the route-stats JSON" },
+     .{ .name = "TF_DSV41_MHC_DEFER", .scope = .dsv41, .kind = .toggle, .trim = " \t", .no_word = false, .forms = "0, 1, true, false, on, off or yes (any case)" },
+     .{ .name = "TF_DSV41_COEF_LATE", .scope = .dsv41, .kind = .toggle, .trim = " \t", .no_word = false, .forms = "0, 1, true, false, on, off or yes (any case)" },
+     .{ .name = "TF_DSV41_LOOKUP", .scope = .dsv41, .kind = .toggle, .trim = " \t", .forms = "0, 1, true, false, on, off, yes or no (any case); blank turns lookup drafts off" },

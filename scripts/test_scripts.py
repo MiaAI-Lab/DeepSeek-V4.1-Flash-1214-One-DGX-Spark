@@ -493,5 +493,110 @@ class PreparedState(ScriptTest):
                 self.assertChanges({var: value})
 
 
+@unittest.skipIf(BASH is None, "needs bash 4 or later")
+class PortConfig(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="tf-port-config-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        bin_ = self.tmp / "bin"
+        bin_.mkdir()
+        docker = bin_ / "docker"
+        docker.write_text("#!/bin/sh\nexit 1\n")
+        docker.chmod(0o755)
+        self.env = {
+            "PATH": f"{bin_}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "HOME": str(self.home),
+            "LANG": "C",
+        }
+
+    def bash(self, body, extra=None):
+        env = {**self.env, **(extra or {})}
+        script = f"set -euo pipefail\ncd {ROOT}\nsource ./scripts/config.sh\nsource ./scripts/nodes.sh\n{body}\n"
+        p = subprocess.run([BASH, "-c", script], env=env, capture_output=True, text=True, timeout=20)
+        return p.returncode, p.stdout + p.stderr
+
+    def launch(self, extra=None, args=("start.sh",)):
+        env = {**self.env, "DRY_RUN": "1", "PREPARE": "0", "MIN_AVAIL_GIB": "0",
+               "MEMGUARD_GIB": "0", "SPARK_ATTIC": "0", **(extra or {})}
+        p = subprocess.run([BASH, *args], cwd=ROOT, env=env, capture_output=True, text=True, timeout=20)
+        return p.returncode, p.stdout + p.stderr
+
+    def test_defaults_and_engine_environment(self):
+        code, out = self.bash(
+            'printf "vars %s %s %s %s %s %s\\n" "$THINKING_BUDGET_LOW" "$THINKING_BUDGET_MEDIUM" "$LOOP_GUARD" "$STREAM_LAZY" "$ENGINE_MALLOC_TUNING" "$TENSORFOLD_PHASE_METRICS"\n'
+            'dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"')
+        self.assertEqual(code, 0, out)
+        self.assertIn("vars 0 0 0 1 1 1", out.splitlines())
+        env = [x for x in out.splitlines() if "=" in x]
+        self.assertIn("TF_DSV41_STREAM_LAZY=1", env)
+        self.assertIn("MALLOC_ARENA_MAX=2", env)
+        self.assertIn("MALLOC_MMAP_THRESHOLD_=131072", env)
+        self.assertIn("MALLOC_TRIM_THRESHOLD_=131072", env)
+        self.assertIn("TENSORFOLD_PHASE_METRICS=1", env)
+        self.assertIn("TF_DSV41_L2PF=1", env)
+        self.assertIn("TF_DSV41_L2PF_PACE_GBPS=220", env)
+        self.assertIn("TF_DSV41_X3LD_EPI_PD=2", env)
+        self.assertIn("TF_DSV41_SESSION_DISK=/sessions", env)
+        self.assertIn("TF_DSV41_SESSION_DISK_MIN=1024", env)
+        self.assertIn("TF_DSV41_SESSION_DELTA=0", env)
+
+    def test_session_disk_ram_only(self):
+        code, out = self.bash(
+            'dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"',
+            {"SESSION_DISK": "0"})
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("TF_DSV41_SESSION_DISK=", out)
+        self.assertIn("TF_DSV41_SESSION_DISK_MIN=1024", out)
+        self.assertIn("TF_DSV41_SESSION_DELTA=0", out)
+        code, out = self.launch({"SESSION_DISK": "0"})
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("/sessions:/sessions", out)
+        self.assertNotIn("TF_DSV41_SESSION_DISK=", out)
+
+    def test_stream_and_malloc_opt_outs(self):
+        code, out = self.bash(
+            'dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"',
+            {"STREAM_LAZY": "0", "ENGINE_MALLOC_TUNING": "0", "TENSORFOLD_PHASE_METRICS": "0"})
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("TF_DSV41_STREAM_LAZY=", out)
+        self.assertNotIn("MALLOC_", out)
+        self.assertIn("TENSORFOLD_PHASE_METRICS=0", out)
+        code, out = self.bash(
+            'printf "%s\\n" "$STREAM_LAZY"\ndsv41_engine_env E\nprintf "%s\\n" "${E[@]}"',
+            {"TF_DSV41_STREAM_LAZY": "0"})
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.splitlines()[0], "0", out)
+        self.assertNotIn("TF_DSV41_STREAM_LAZY=1", out)
+
+    def test_start_forwards_budgets_and_loop_guard(self):
+        code, out = self.launch({"THINKING_BUDGET_LOW": "1024", "THINKING_BUDGET_MEDIUM": "4096", "LOOP_GUARD": "1"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("--thinking-budget-low 1024", out)
+        self.assertIn("--thinking-budget-medium 4096", out)
+        self.assertIn("--loop-guard", out)
+        self.assertIn("TF_DSV41_STREAM_LAZY=1", out)
+        self.assertIn("TF_DSV41_L2PF_PACE_GBPS=220", out)
+        self.assertIn("TF_DSV41_X3LD_EPI_PD=2", out)
+        self.assertIn("TF_DSV41_SESSION_DISK=/sessions", out)
+
+    def test_invalid_settings_fail_before_launch(self):
+        for var, bad in [
+            ("THINKING_BUDGET_LOW", "-1"),
+            ("THINKING_BUDGET_LOW", "4294967296"),
+            ("THINKING_BUDGET_LOW", "abc"),
+            ("THINKING_BUDGET_MEDIUM", "-1"),
+            ("LOOP_GUARD", "2"),
+            ("STREAM_LAZY", "2"),
+            ("ENGINE_MALLOC_TUNING", "maybe"),
+            ("SESSION_DISK", "maybe"),
+        ]:
+            with self.subTest(var=var, bad=bad):
+                code, out = self.launch({var: bad})
+                self.assertNotEqual(code, 0, out)
+                self.assertIn(f"{var} must be", out)
+
+
 if __name__ == "__main__":
     unittest.main()

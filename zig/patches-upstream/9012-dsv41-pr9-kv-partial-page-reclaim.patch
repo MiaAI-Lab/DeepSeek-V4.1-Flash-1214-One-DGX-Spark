@@ -1,0 +1,404 @@
+Subject: [PATCH] 9012-dsv41-pr9-kv-partial-page-reclaim
+
+Source: MiaAI-Lab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark PR #9 (crescit), patch 0106 (KV partial tail page reclaim at full-pool admission).
+Modified: store.zig hunks had reject conflicts; manually restored pub const restoreRamSteal = @import("store_ram.zig").restoreRamSteal; accepted the session admission/reclaim changes and tests.
+The local TP=1 telemetry store_ram definition already contains restoreRamSteal; this export keeps the PR #9 call path compiling.
+
+---
+diff --git a/zig/src/families/deepseek_v41/kv/sess.zig b/zig/src/families/deepseek_v41/kv/sess.zig
+index 4dd5f49ed0aa245d7cba0b49363dfac955c6c3e4..f005bfb4c2cf48c9b6d316602d44c8be30fa4650 100644
+--- a/zig/src/families/deepseek_v41/kv/sess.zig
++++ b/zig/src/families/deepseek_v41/kv/sess.zig
+@@ -21,11 +21,21 @@ pub fn admit(store: *sessions.Store, hit: ?sessions.store.Hit, prompt: u64, max_
+     const shared: u32 = if (hit) |h| (if (h.ram) @intCast(h.pos / pool.page) else 0) else 0;
+     const want = need - @min(need, shared) + extra;
+     if (pool.available() >= want) return .{ .need = need, .want = want };
+-    if (!try store.planSpill(want, held, spills)) {
+-        spills.clearRetainingCapacity();
+-        return .{ .need = need, .want = want, .wait = true };
+-    }
+-    return .{ .need = need, .want = want };
++    if (try store.planSpill(want, held, spills)) return .{ .need = need, .want = want };
++    // A non-page-aligned RAM hit owns one partial tail page (`ceil` vs `floor` shared). When `need` fills the
++    // pool, keeping `hit` pinned in RAM leaves `want - 1` free pages and deadlocks forever; allow admitting by
++    // spilling any other holders of that tail page so restore can adopt it in place and drop `hit` from RAM.
++    if (extra == 0) if (hit) |h| if (h.ram and h.pos % pool.page != 0) {
++        var held_count: usize = 0;
++        for (held) |id| if (id == h.id) {
++            held_count += 1;
++        };
++        if (held_count <= 1 and try store.planSpillPartial(h.id, need, held, spills)) {
++            return .{ .need = need, .want = want };
++        }
++    };
++    spills.clearRetainingCapacity();
++    return .{ .need = need, .want = want, .wait = true };
+ }
+ 
+ /// The snapshot point (last 16-grid point before n) if past `cached` and >= 64 tokens; same rule as ced.savePoint.
+@@ -100,3 +110,156 @@ test "the measure is the reference's Bounded.nbytes (golden.py: 96 and >= 128 po
+     try std.testing.expectEqual(@as(u64, 127), stashRows(1696, 1488 - 127));
+     try std.testing.expectEqual(@as(u64, 10), stashRows(10, 0));
+ }
++
++test "partial-page RAM hit admits full-pool request on 262K pool without stalling" {
++    const a = std.testing.allocator;
++    const fams = [_]sessions.Family{.{ .name = "kv", .ratio = 1, .row_bytes = 1 }};
++    const Bound = struct {
++        released: bool = false,
++        fn bytes(_: *anyopaque) u64 {
++            return 1;
++        }
++        fn blobs(_: *anyopaque, _: std.mem.Allocator) ![]sessions.disk.Blob {
++            return error.Unused;
++        }
++        fn release(p: *anyopaque) void {
++            @as(*@This(), @ptrCast(@alignCast(p))).released = true;
++        }
++        fn value(b: *@This()) sessions.store.Bounded {
++            return .{ .ptr = b, .vtable = &.{ .nbytes = bytes, .blobs = blobs, .release = release } };
++        }
++    };
++    // Exact Boot 4 geometry: 262,144-token pool (1024 x 256-token pages), 262,144-token slot capacity.
++    var pool = try sessions.Pool.init(a, .{ .families = &fams, .page = 256 }, 262_144, 1, 0);
++    defer pool.deinit();
++    var host = try sessions.HostPool.init(a, &pool);
++    defer host.deinit();
++    var store = try sessions.Store.init(a, std.testing.io, &pool, host.store(), null, .{ .ram_bytes = 1 << 30 });
++    defer store.deinit();
++    const slot = try pool.newSlot(262_144);
++
++    // Previous turn saved prompt snapshot at 129,248 (504 full pages + 224-token partial page -> 505 pages)
++    // and turn end at 129,536 (506 pages total -> 518 free).
++    const prev_turn = try a.alloc(i32, 129_536);
++    defer a.free(prev_turn);
++    for (prev_turn, 0..) |*tok, i| tok.* = @intCast(100 + (i % 50_000));
++    try slot.ensure(prev_turn.len);
++    var b_prompt: Bound = .{};
++    var b_turn: Bound = .{};
++    const hit_id = (try store.save(slot, b_prompt.value(), prev_turn[0..129_248], 1, 1)).?;
++    _ = (try store.save(slot, b_turn.value(), prev_turn, 1, 0)).?;
++    _ = try slot.releaseAll();
++    try std.testing.expectEqual(@as(u32, 518), pool.available());
++
++    // Next turn: 132,832 prompt tokens matching the 129,248 prompt snapshot (diverging after 129,248) with 131,072 max_new.
++    const next_prompt = try a.alloc(i32, 132_832);
++    defer a.free(next_prompt);
++    @memcpy(next_prompt[0..129_248], prev_turn[0..129_248]);
++    for (next_prompt[129_248..], 0..) |*tok, i| tok.* = @intCast(60_000 + (i % 50_000));
++    const hit = (try store.find(1, next_prompt)).?;
++    try std.testing.expectEqual(hit_id, hit.id);
++    try std.testing.expectEqual(@as(u64, 129_248), hit.pos);
++
++    var spills: std.ArrayList(u32) = .empty;
++    defer spills.deinit(a);
++    const plan = try admit(&store, hit, next_prompt.len, 131_072, slot.capacity, &.{hit.id}, 0, &spills);
++    try std.testing.expectEqual(@as(u32, 1024), plan.need);
++    try std.testing.expectEqual(@as(u32, 520), plan.want);
++    try std.testing.expect(!plan.wait);
++    for (spills.items) |id| _ = try store.evict(id);
++    try store.settleAll();
++    try std.testing.expect(b_turn.released and !b_prompt.released);
++    slot.reserve(plan.need);
++    try std.testing.expect(store.shouldReclaimPartial(hit.id, slot));
++    _ = try store.restoreRamSteal(hit.id, slot);
++    try store.drop(hit.id);
++    try std.testing.expect(b_prompt.released);
++    try std.testing.expectEqual(@as(u32, 505), slot.len);
++    try std.testing.expectEqual(@as(u32, 0), pool.available());
++    try slot.ensure(262_144);
++    try std.testing.expectEqual(@as(u32, 1024), slot.len);
++    _ = try slot.releaseAll();
++    try std.testing.expectEqual(@as(u32, 1024), pool.available());
++}
++
++test "partial-page RAM hit handles split residues, full-pool last-page hit, and waits behind active slot" {
++    const a = std.testing.allocator;
++    const fams = [_]sessions.Family{.{ .name = "kv", .ratio = 1, .row_bytes = 1, .split = true }};
++    const Bound = struct {
++        fn bytes(_: *anyopaque) u64 {
++            return 1;
++        }
++        fn blobs(_: *anyopaque, _: std.mem.Allocator) ![]sessions.disk.Blob {
++            return error.Unused;
++        }
++        fn release(_: *anyopaque) void {}
++        fn value(b: *@This()) sessions.store.Bounded {
++            return .{ .ptr = b, .vtable = &.{ .nbytes = bytes, .blobs = blobs, .release = release } };
++        }
++    };
++    // Split world=2 with both even and odd partial tail pages at full pool capacity.
++    for ([_]usize{ 4 * 256 + 16, 5 * 256 + 16, 7 * 256 + 16 }) |hit_len| {
++        var pool = try sessions.Pool.init(a, .{ .families = &fams, .page = 256 }, 8 * 256, 2, 0);
++        defer pool.deinit();
++        var host = try sessions.HostPool.init(a, &pool);
++        defer host.deinit();
++        var store = try sessions.Store.init(a, std.testing.io, &pool, host.store(), null, .{ .ram_bytes = 1 << 30 });
++        defer store.deinit();
++        const slot = try pool.newSlot(8 * 256);
++        const ids = try a.alloc(i32, hit_len);
++        defer a.free(ids);
++        for (ids, 0..) |*tok, i| tok.* = @intCast(10 + i);
++        try slot.ensure(ids.len);
++        var b: Bound = .{};
++        _ = (try store.save(slot, b.value(), ids, 1, 1)).?;
++        _ = try slot.releaseAll();
++
++        const prompt = try a.alloc(i32, hit_len + 16);
++        defer a.free(prompt);
++        @memcpy(prompt[0..hit_len], ids);
++        @memset(prompt[hit_len..], 999_999);
++        const hit = (try store.find(1, prompt)).?;
++        var spills: std.ArrayList(u32) = .empty;
++        defer spills.deinit(a);
++        const plan = try admit(&store, hit, prompt.len, 8 * 256, slot.capacity, &.{hit.id}, 0, &spills);
++        try std.testing.expectEqual(@as(u32, 8), plan.need);
++        try std.testing.expect(!plan.wait);
++        for (spills.items) |id| _ = try store.evict(id);
++        slot.reserve(plan.need);
++        try std.testing.expect(store.shouldReclaimPartial(hit.id, slot));
++        _ = try store.restoreRamSteal(hit.id, slot);
++        try store.drop(hit.id);
++        try slot.ensure(8 * 256);
++        try std.testing.expectEqual(@as(u32, 8), slot.len);
++        _ = try slot.releaseAll();
++        try std.testing.expectEqual(@as(u32, 8), pool.available());
++    }
++
++    // Active slot holding pages must still cause full-pool admission to wait rather than over-commit.
++    var pool = try sessions.Pool.init(a, .{ .families = &fams, .page = 256 }, 8 * 256, 1, 0);
++    defer pool.deinit();
++    var host = try sessions.HostPool.init(a, &pool);
++    defer host.deinit();
++    var store = try sessions.Store.init(a, std.testing.io, &pool, host.store(), null, .{ .ram_bytes = 1 << 30 });
++    defer store.deinit();
++    const s0 = try pool.newSlot(8 * 256);
++    const s1 = try pool.newSlot(8 * 256);
++    const ids = try a.alloc(i32, 4 * 256 + 16);
++    defer a.free(ids);
++    for (ids, 0..) |*tok, i| tok.* = @intCast(10 + i);
++    try s0.ensure(ids.len);
++    var b: Bound = .{};
++    _ = (try store.save(s0, b.value(), ids, 1, 1)).?;
++    _ = try s0.releaseAll();
++    try s1.ensure(256); // s1 is live and holds 1 page
++    const prompt = try a.alloc(i32, ids.len + 16);
++    defer a.free(prompt);
++    @memcpy(prompt[0..ids.len], ids);
++    @memset(prompt[ids.len..], 999_999);
++    const hit = (try store.find(1, prompt)).?;
++    var spills: std.ArrayList(u32) = .empty;
++    defer spills.deinit(a);
++    const plan = try admit(&store, hit, prompt.len, 8 * 256, s0.capacity, &.{hit.id}, 0, &spills);
++    try std.testing.expect(plan.wait);
++    _ = try s1.releaseAll();
++}
+diff --git a/zig/src/families/deepseek_v41/request_admission_test.zig b/zig/src/families/deepseek_v41/request_admission_test.zig
+index a343014366f0ad974c385e26111f569ef2d48802..69f93588284a386dc52c4ab0c3ebe8f6968f6f43 100644
+--- a/zig/src/families/deepseek_v41/request_admission_test.zig
++++ b/zig/src/families/deepseek_v41/request_admission_test.zig
+@@ -53,7 +53,9 @@ const Host = struct {
+                 try h.store.drop(entry.id);
+                 return .{ .damaged = true, .miss = miss };
+             }
+-            _ = try h.store.restoreRam(entry.id, h.kx.slot);
++            const reclaim = h.store.shouldReclaimPartial(entry.id, h.kx.slot);
++            _ = if (reclaim) try h.store.restoreRamSteal(entry.id, h.kx.slot) else try h.store.restoreRam(entry.id, h.kx.slot);
++            if (reclaim) try h.store.drop(entry.id);
+             return .{ .at = entry.pos, .miss = miss };
+         }
+         return .{ .miss = miss };
+@@ -188,3 +190,36 @@ test "pool growth: a planned restore miss preserves the original reply reservati
+     try slot.ensure(320);
+     _ = try slot.releaseAll();
+ }
++
++test "pool growth: non-page-aligned RAM hit reclaims partial tail page instead of deadlocking at full pool" {
++    const a = t.allocator;
++    var pool = try sessions.Pool.init(a, .{ .families = &fams, .page = 256 }, 262_144, 1, 0);
++    defer pool.deinit();
++    var host = try sessions.HostPool.init(a, &pool);
++    defer host.deinit();
++    var store = try sessions.Store.init(a, t.io, &pool, host.store(), null, .{ .ram_bytes = 1 << 30 });
++    defer store.deinit();
++    const slot = try pool.newSlot(262_144);
++    const prev = try a.alloc(i32, 129_536);
++    defer a.free(prev);
++    for (prev, 0..) |*tok, i| tok.* = @intCast(100 + (i % 50_000));
++    try slot.ensure(prev.len);
++    var b_prompt: Bound = .{};
++    var b_turn: Bound = .{};
++    _ = (try store.save(slot, b_prompt.value(), prev[0..129_248], 41, 1)).?;
++    _ = (try store.save(slot, b_turn.value(), prev, 41, 0)).?;
++    _ = try slot.releaseAll();
++    try t.expectEqual(@as(u32, 518), pool.available());
++
++    const next_prompt = try a.alloc(u32, 132_832);
++    defer a.free(next_prompt);
++    for (prev[0..129_248], 0..) |tok, i| next_prompt[i] = @intCast(tok);
++    for (next_prompt[129_248..], 0..) |*tok, i| tok.* = @intCast(60_000 + (i % 50_000));
++    var h: Host = .{ .gpa = a, .store = &store, .kx = .{ .slot = slot } };
++    const r = try admission.resumeRequest(&h, next_prompt, 131_072);
++    try t.expectEqual(@as(u64, 129_248), r.at);
++    try t.expect(b_turn.released and b_prompt.released);
++    try slot.ensure(262_144);
++    _ = try slot.releaseAll();
++    try t.expectEqual(@as(u32, 1024), pool.available());
++}
+diff --git a/zig/src/families/deepseek_v41/sched_host.zig b/zig/src/families/deepseek_v41/sched_host.zig
+index 7bbe0f8afedf5c2f4b51e32fcdef138cbf274f2f..c192dbd90404346de882bd8ccde9ac2e614417e5 100644
+--- a/zig/src/families/deepseek_v41/sched_host.zig
++++ b/zig/src/families/deepseek_v41/sched_host.zig
+@@ -89,6 +89,7 @@ pub const SchedHost = struct {
+         // deferred releases settle. Reclaim them before pricing admissions:
+         // a request waiting for those pages cannot reach `admitted` to do it.
+         h.gt.settleReleases();
++        if (h.gt.sessions) |ss| ss.store.settleAll() catch {};
+         h.round.deinit(h.gpa);
+         h.round = h.p.beginAdmit();
+         _ = h.said.reset(.retain_capacity);
+@@ -177,6 +178,7 @@ pub const SchedHost = struct {
+     fn admitted(ctx: *anyopaque) anyerror!void {
+         const h = self(ctx);
+         h.gt.settleReleases();
++        if (h.gt.sessions) |ss| ss.store.settleAll() catch {};
+         h.spills_due = true;
+     }
+ 
+diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
+index 6da3c765bc75483f4b71cefa6429efc1ae2c3c92..205f6a437b039b2b55ef8af379d84393ddb2ffe1 100644
+--- a/zig/src/families/deepseek_v41/sessions_gpu.zig
++++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
+@@ -505,8 +505,9 @@ pub const Sessions = struct {
+         if (want) |w| try w.check(&s.store.index, id);
+         const e = s.store.entry(id);
+         const pos = e.pos;
++        const reclaim = e.ram and s.store.shouldReclaimPartial(id, s.kx.slot);
+         if (e.ram) {
+-            const b = try s.store.restoreRam(id, s.kx.slot);
++            const b = if (reclaim) try s.store.restoreRamSteal(id, s.kx.slot) else try s.store.restoreRam(id, s.kx.slot);
+             try s.uploadSnap(@ptrCast(@alignCast(b.ptr)));
+         } else try s.restoreDisk(id);
+         if (s.f.slot.pos != pos) return error.RestoredPosition;
+@@ -519,6 +520,7 @@ pub const Sessions = struct {
+             y.* = @intCast(t);
+         };
+         try s.store.historyOf(id, given, h.items);
++        if (reclaim) try s.store.drop(id);
+     }
+ 
+     fn restoreDisk(s: *Sessions, id: u32) !void {
+diff --git a/zig/src/sessions/store.zig b/zig/src/sessions/store.zig
+index 9c271498332a9d7535d950e1ecd303429c0abaab..156d296196510e12e61e815845278a7e4a002dfd 100644
+--- a/zig/src/sessions/store.zig
++++ b/zig/src/sessions/store.zig
+@@ -200,6 +200,7 @@ pub const Store = struct {
+     // RAM ownership transfers live in a separate module; helpers below also serve disk policy work.
+     pub const save = @import("store_ram.zig").save;
+     pub const restoreRam = @import("store_ram.zig").restoreRam;
++    pub const restoreRamSteal = @import("store_ram.zig").restoreRamSteal;
+     pub const telemetrySnapshot = @import("store_ram.zig").telemetrySnapshot;
+     pub const recordResume = @import("store_ram.zig").recordResume;
+ 
+@@ -555,6 +556,11 @@ pub const Store = struct {
+         return gone;
+     }
+ 
++    fn fitsResidues(free_by: []const u32, need_by: []const u32) bool {
++        for (free_by, need_by) |f, n| if (f < n) return false;
++        return true;
++    }
++
+     /// RAM entries to let go of (coldest first, never keep) so need pages are free: [] if they are, null if impossible.
+     pub fn planSpill(s: *Store, need: u32, keep: []const u32, out: *std.ArrayList(u32)) !bool {
+         out.clearRetainingCapacity();
+@@ -576,6 +582,64 @@ pub const Store = struct {
+         return avail >= need;
+     }
+ 
++    /// Plans spills assuming `hit_id`'s unshared partial tail page will be adopted in place by the restoring slot
++    /// (with `hit_id` dropped from RAM after restore). Exact per residue mod `pool.world`, preventing a 1-page
++    /// deadlock when `need_pages` fills the pool on a non-page-aligned RAM snapshot.
++    pub fn planSpillPartial(s: *Store, hit_id: u32, need_pages: u32, keep: []const u32, out: *std.ArrayList(u32)) !bool {
++        out.clearRetainingCapacity();
++        const e = s.index.get(hit_id);
++        const p = s.pool;
++        if (!e.ram or e.extra.job != null or e.pos % p.page == 0) return false;
++        const full: u32 = @intCast(e.pos / p.page);
++        if (full >= e.extra.pages.len or need_pages <= full) return false;
++        const src = e.extra.pages[full];
++        if (p.slot_refs[src] != 0) return false;
++        var need_by: [pool_mod.max_world]u32 = undefined;
++        pool_mod.span(full + 1, need_pages, p.world, &need_by);
++        var free_by: [pool_mod.max_world]u32 = undefined;
++        for (0..p.world) |r| free_by[r] = p.free[r].count() -| p.reserved[r];
++
++        var left: std.AutoHashMapUnmanaged(u32, u16) = .empty;
++        defer left.deinit(s.gpa);
++        var id = s.oldest;
++        while (id != none) : (id = s.index.get(id).extra.newer) {
++            if (std.mem.indexOfScalar(u32, keep, id) != null or s.index.get(id).extra.job != null) continue;
++            const src_rem = left.get(src) orelse p.refs[src];
++            if (src_rem == 1 and fitsResidues(free_by[0..p.world], need_by[0..p.world])) break;
++            try out.append(s.gpa, id);
++            for (s.index.get(id).extra.pages) |pg| {
++                const g = try left.getOrPut(s.gpa, pg);
++                if (!g.found_existing) g.value_ptr.* = p.refs[pg];
++                g.value_ptr.* -= 1;
++                if (g.value_ptr.* == 0) free_by[pg % p.world] += 1;
++            }
++        }
++        const src_rem = left.get(src) orelse p.refs[src];
++        if (src_rem != 1 or p.slot_refs[src] != 0 or !fitsResidues(free_by[0..p.world], need_by[0..p.world])) {
++            out.clearRetainingCapacity();
++            return false;
++        }
++        return true;
++    }
++
++    /// True when restoring RAM entry `id` into empty `slot` must adopt `id`'s unshared partial tail page in place
++    /// (and drop `id` from RAM after restore) because no spare page remains on that residue past reservations.
++    pub fn shouldReclaimPartial(s: *Store, id: u32, slot: *const Slot) bool {
++        const e = s.index.get(id);
++        const p = s.pool;
++        if (!e.ram or e.extra.job != null or e.pos % p.page == 0) return false;
++        const full: u32 = @intCast(e.pos / p.page);
++        if (full >= e.extra.pages.len) return false;
++        const src = e.extra.pages[full];
++        if (p.refs[src] != 1 or p.slot_refs[src] != 0) return false;
++        const q = slot.quota orelse return false;
++        if (q <= full) return false;
++        var adopted: [pool_mod.max_world]u32 = undefined;
++        pool_mod.span(0, full, p.world, &adopted);
++        const r = full % p.world;
++        return p.free[r].count() < p.reserved[r] -| adopted[r];
++    }
++
+     /// Rebuilds NVMe entries on restart (single rank); split tiers use reconcileSplit with rank agreement.
+     pub fn reconcile(s: *Store) !u32 {
+         const d = s.disk orelse return 0;
+diff --git a/zig/src/sessions/store_ram.zig b/zig/src/sessions/store_ram.zig
+index c26a2fdb5d433b0fc584889c1570981bb3d7c6ad..6000e3d429df8a1d64f263c2d73e106a2ce2bf14 100644
+--- a/zig/src/sessions/store_ram.zig
++++ b/zig/src/sessions/store_ram.zig
+@@ -123,3 +123,20 @@ pub fn restoreRam(s: *Store, id: u32, slot: *Slot) !Bounded {
+     s.stats.hits_ram += 1;
+     return e.extra.bounded.?;
+ }
++
++/// A RAM entry into an empty slot, adopting its unshared partial tail page in place (no copy-on-write page).
++/// The caller must drop `id` from RAM (`store.drop(id)`) after using the returned `Bounded` and index history,
++/// before the slot writes past `e.pos`.
++pub fn restoreRamSteal(s: *Store, id: u32, slot: *Slot) !Bounded {
++    const e = s.index.get(id);
++    if (!e.ram) return error.NotInRam;
++    const full: u32 = @intCast(e.pos / s.pool.page);
++    if (e.pos % s.pool.page == 0) return restoreRam(s, id, slot);
++    const src = e.extra.pages[full];
++    if (s.pool.refs[src] != 1 or s.pool.slot_refs[src] != 0 or e.extra.job != null) return error.Busy;
++    try slot.adopt(e.extra.pages[0 .. full + 1]);
++    if (e.extra.origin) |o| slot.origin = .{ .key = o.key, .pages = @min(o.pages, full) };
++    s.touch(id);
++    s.stats.hits_ram += 1;
++    return e.extra.bounded.?;
++}

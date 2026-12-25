@@ -1,0 +1,97 @@
+Subject: [PATCH] 9015-core-pr12-single-slot-graph-fingerprint-and-engram-send
+
+Source: MiaAI-Lab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark PR #12 (Yearly1825, fix/single-slot-engram-graph; source commit 11a7b0142ac9c457fe9704019a5a2e0bd06a01a3, keep-graph.patch).
+Applied cleanly: streaming Wyhash graph fingerprint (beyond the old 64-word cap) and Engram send width sizing, plus the host-only regression; no source modifications.
+
+---
+diff --git a/zig/src/families/deepseek_v41/forward_graph.zig b/zig/src/families/deepseek_v41/forward_graph.zig
+index e32af016ee1239a85162b902d4b03a48368aabb6..70d4ced44597d3144f2bcc93ceef9797aecdccdb 100644
+--- a/zig/src/families/deepseek_v41/forward_graph.zig
++++ b/zig/src/families/deepseek_v41/forward_graph.zig
+@@ -110,24 +110,19 @@ pub fn graphBody(ctx: *anyopaque, stream: cuda.Stream) anyerror!void {
+ 
+ /// The addresses a graphed window bakes in beyond the runner's bound roles: any change drops every graph.
+ pub fn fingerprint(f: *const Forward, g: *const Graphed) u64 {
+-    var words: [64]u64 = undefined;
+-    var m: usize = 0;
++    // The TP1 runner alone can fill the old 64-word array. Always include
++    // exchange buffers and stages, even when the runner owns many roles.
++    var h = std.hash.Wyhash.init(0x5107);
+     for (f.runner.owned.items) |b| {
+-        if (m + 2 > words.len) break;
+-        words[m] = b.ptr;
+-        words[m + 1] = b.len;
+-        m += 2;
++        h.update(std.mem.asBytes(&b.ptr));
++        h.update(std.mem.asBytes(&b.len));
+     }
+-    for ([_]?cuda.DeviceBuffer{ f.runner.scratch, f.send, f.gathered, g.statics.dev }) |b| if (b) |x| {
+-        if (m + 1 > words.len) break;
+-        words[m] = x.ptr;
+-        m += 1;
+-    };
+-    for (g.stages.items) |st| if (m < words.len) {
+-        words[m] = st.dev.ptr;
+-        m += 1;
+-    };
+-    return graphs.gc.fingerprintOf(words[0..m]);
++    for ([_]?cuda.DeviceBuffer{ f.runner.scratch, f.send, f.gathered, g.statics.dev }) |b| {
++        const ptr: u64 = if (b) |x| x.ptr else 0;
++        h.update(std.mem.asBytes(&ptr));
++    }
++    for (g.stages.items) |st| h.update(std.mem.asBytes(&st.dev.ptr));
++    return h.final();
+ }
+ 
+ /// The graphed path's state: the cache, window statics, Engram stages, programs by key (emitted at the bucket's end).
+@@ -184,7 +179,8 @@ pub const Graphed = struct {
+         const W: usize = f.comm.world();
+         // at the planned rows, so an eager window of more rows than a graph takes moves nothing (the fingerprint)
+         const most: usize = f.planned_rows;
+-        _ = try f.sendBuffer(r, 2 * most * D);
++        const width = if (f.engram) |h| @max(D, f.engramCols(h)) else D;
++        _ = try f.sendBuffer(r, 2 * most * width);
+         if (f.engram) |h| {
+             var la = std.heap.ArenaAllocator.init(f.gpa);
+             defer la.deinit();
+@@ -271,3 +267,23 @@ test "row mode: a failed decode replacement releases the old front tensors and l
+     try t.expectEqual(@as(usize, 0), g.programs.entries.count());
+     try t.expectEqual(@as(u64, 1), g.programs.evicted);
+ }
++
++test "row mode: single-slot decode fingerprint tracks send relocation with many owned buffers" {
++    // 32 owned buffers filled the old 64-word fingerprint before it reached the send pointer.
++    var owned: [40]cuda.DeviceBuffer = undefined;
++    var r: run.Runner = undefined;
++    r.owned = .initBuffer(&owned);
++    for (0..owned.len) |i| r.owned.appendAssumeCapacity(.{ .d = undefined, .ptr = (i + 1) * 256, .len = 256 });
++    r.scratch = null;
++    var f: Forward = undefined;
++    f.runner = &r;
++    f.send = .{ .d = undefined, .ptr = 16 << 20, .len = 10 << 20 };
++    f.gathered = null;
++    var g: Graphed = undefined;
++    g.statics.dev = .{ .d = undefined, .ptr = 1 << 20, .len = 256 };
++    g.stages = .empty;
++
++    const before = fingerprint(&f, &g);
++    f.send.?.ptr = 32 << 20;
++    try std.testing.expect(fingerprint(&f, &g) != before);
++}
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_glue.zig b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+index 6fa30b62c23ca50f8926e7901f7e679255ea206c..4a07574f0790d72dbc84dec947b17234d465fe14 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+@@ -100,9 +100,10 @@ pub fn ready(f: *Forward) !void {
+     // a segment's exchange send and Engram rows at their largest (decode's would grow them on the first segment)
+     const rows: usize = @intCast(f.opts.prefill_rows);
+     const W: usize = f.comm.world();
+-    _ = try f.sendBuffer(r, 2 * rows * f.cfg.hidden);
++    // Eager Engram rows share the send buffer captured by decode graphs.
++    const cols = if (f.engram) |h| f.engramCols(h) else 0;
++    _ = try f.sendBuffer(r, 2 * rows * @max(f.cfg.hidden, cols));
+     if (f.engram) |h| {
+-        const cols = h.headShard(f.comm.rank(), f.comm.world())[1] * @as(usize, f.cfg.engram_head_dim);
+         _ = try grow(&f.gathered, r.d, W * 2 * rows * cols);
+         for (0..h.layer_ids.len) |li| _ = try f.rows_stage[li].take(r.d, 2 * rows * cols);
+     }

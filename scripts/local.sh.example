@@ -34,6 +34,28 @@
 # PAGED_ROPE=1
 # PAGED_ROPE_MIB=64
 
+# Optional reasoning caps and loop guard (0 disables).
+# THINKING_BUDGET_LOW=1024
+# THINKING_BUDGET_MEDIUM=4096
+# LOOP_GUARD=0
+
+# Engine stream-scratch laziness and glibc malloc tuning (default: both on).
+# STREAM_LAZY=1
+# ENGINE_MALLOC_TUNING=1
+
+# TP=1 PR #8 decode defaults (TP=2 retains L2PF_PACE_GBPS=150).
+# L2PF=1
+# L2PF_PACE_GBPS=220
+# X3LD_EPI_PD=2
+
+# Prefix-session KV storage; set SESSION_DISK=0 for RAM-only sessions (no /sessions mount or disk writes).
+# SESSION_DISK=1
+# SESSION_DISK_MIN=1024
+# SESSION_DELTA=0
+
+# Queue-phase histogram families in /metrics (default: on).
+# TENSORFOLD_PHASE_METRICS=1
+
 # spark-attic (GB10 display carveout lending, +2,044 MiB) — REQUIRED for single-Spark (TP=1) 1M KV + DSpark + Vision.
 # ATTIC=auto enables automatically when /run/spark-attic/attic.sock and /etc/spark-attic/key exist.
 # ATTIC=auto

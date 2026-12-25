@@ -1,0 +1,244 @@
+Subject: [PATCH] 9010-dsv41-pr9-vision-routing-and-session-snapshots
+
+Source: MiaAI-Lab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark PR #9 (crescit), patch 0104 (CUDA vision pieces save before image and arm Engram keep).
+Modified/rebased: conflicts with PR #2 are resolved in favor of PR #2 conditional bias_vl routing and existing serve-knob duplicates; accepted KV snapshot/text-prefix routing, resumePlanned/resumeRequest, names/plan comments, and image_opts imagesNative.
+The names.ignored change is paired with the non-image bias_vl coverage adaptation in 9016.
+
+---
+diff --git a/zig/src/families/deepseek_v41/image_opts.zig b/zig/src/families/deepseek_v41/image_opts.zig
+index 108965404aa1d58d1e1436ba1c1e146a7aea9fe5..85a9c928ac88df0a19137ec78cac3257d5db0676 100644
+--- a/zig/src/families/deepseek_v41/image_opts.zig
++++ b/zig/src/families/deepseek_v41/image_opts.zig
+@@ -22,6 +22,11 @@ pub fn hasImage(ids: []const u32) bool {
+     return false;
+ }
+ 
++/// TF_DSV41_IMAGES=native (environment word `native` parses as 1).
++pub fn imagesNative() !bool {
++    return try @import("sys").environment.read(u64, "TF_DSV41_IMAGES", 0) == 1;
++}
++
+ /// The plan's options: the keep buffer when images are on, both MoE calls at full rows with the image bias.
+ pub fn planWith(o: block.Options, images: bool, bias: bool) block.Options {
+     var p = o;
+diff --git a/zig/src/families/deepseek_v41/kv/sched.zig b/zig/src/families/deepseek_v41/kv/sched.zig
+index 5eb917c9dd8a649f3b2c825f6ff4d9e0ac263148..a0f9fcb825bec16cb73283159e2c41545ab86762 100644
+--- a/zig/src/families/deepseek_v41/kv/sched.zig
++++ b/zig/src/families/deepseek_v41/kv/sched.zig
+@@ -27,6 +27,15 @@ pub fn spanEnd(images: []const ImageSpan, end: u64) u64 {
+ /// One image's exclusive token span in the prompt (api.Image.at / .tokens).
+ pub const ImageSpan = struct { at: u64, tokens: u64 };
+ 
++/// Text prefix before the first image; `n` when the prompt has no image.
++pub fn textEnd(n: u64, images: []const ImageSpan) u64 {
++    var end = n;
++    for (images) |im| if (im.at < end) {
++        end = im.at;
++    };
++    return end;
++}
++
+ /// The last grid point strictly before a prompt's end.
+ pub fn snapshotPoint(n: u64) u64 {
+     return if (n > 0) (n - 1) / grid * grid else 0;
+@@ -448,13 +457,15 @@ pub const Planner = struct {
+         r.admitted += 1;
+         const imgs = try p.gpa.dupe(ImageSpan, job.images);
+         errdefer p.gpa.free(imgs);
+-        try p.seqs.append(p.gpa, .{ .key = job.key, .n = job.n, .submitted = job.submitted, .done = cached, .cached = cached, .save_at = p.savePoint(job.n, cached), .long = long, .price = price, .images = imgs });
++        try p.seqs.append(p.gpa, .{ .key = job.key, .n = job.n, .submitted = job.submitted, .done = cached, .cached = cached, .save_at = p.savePoint(job.n, cached, job.images), .long = long, .price = price, .images = imgs });
+         return .{ .admit = .{ .need = pp.need, .hit = hit, .miss = look.miss } };
+     }
+ 
+-    fn savePoint(p: *const Planner, n: u64, cached: u64) ?u64 {
++    fn savePoint(p: *const Planner, n: u64, cached: u64, images: []const ImageSpan) ?u64 {
+         if (!p.s.sessions) return null;
+-        const s = snapshotPoint(n);
++        // Image prompts snapshot the text prefix, matching the non-pieces CED path.
++        const n_save = if (images.len > 0) textEnd(n, images) + 1 else n;
++        const s = snapshotPoint(n_save);
+         return if (s > cached and s >= p.s.session_min) s else null;
+     }
+ 
+@@ -514,7 +525,8 @@ pub const Planner = struct {
+             if (decoding and p.fair.rounds == 0) continue;
+             if (left > p.s.short and !allow) continue;
+             const target = if (x.save_at) |s| (if (x.done < s) s else x.n - 1) else x.n - 1;
+-            const end = @min(target, spanEnd(x.images, pieceEnd(x.done, target, budget, grid)));
++            // spanEnd may pass a save point that landed inside an image; never cut the span back.
++            const end = @min(x.n - 1, spanEnd(x.images, pieceEnd(x.done, target, budget, grid)));
+             const save = x.save_at != null and end == x.save_at.?;
+             try out.append(p.gpa, .{ .key = x.key, .start = x.done, .end = end, .save = save, .run = !x.damaged });
+             // a piece is at least one grid step and may overrun the budget: saturating to 0 ends the round
+@@ -568,7 +580,7 @@ pub const Planner = struct {
+             x.done = 0;
+             x.decoding = false;
+             x.long = x.n > p.s.long_prompt;
+-            x.save_at = if (p.s.sessions) snapshotPoint(x.n) else null;
++            x.save_at = p.savePoint(x.n, 0, x.images);
+         };
+         var prefilling = false;
+         for (p.seqs.items) |x| prefilling = prefilling or !x.decoding;
+diff --git a/zig/src/families/deepseek_v41/kv/sched_vision_pieces_test.zig b/zig/src/families/deepseek_v41/kv/sched_vision_pieces_test.zig
+index 6bccc09e7e3516dd8a052f75f465acad2ee2da56..8853c43d7f99d236296f2a039463f4d6883536db 100644
+--- a/zig/src/families/deepseek_v41/kv/sched_vision_pieces_test.zig
++++ b/zig/src/families/deepseek_v41/kv/sched_vision_pieces_test.zig
+@@ -54,3 +54,68 @@ test "plan without images still cuts at the 512-row pieceEnd" {
+     try t.expectEqual(@as(usize, 1), out.items.len);
+     try t.expectEqual(@as(u64, 512), out.items[0].end);
+ }
++
++test "admit snapshots an image prompt on the text prefix before the first image" {
++    var p = sched.Planner.init(t.allocator, .{ .rows = 512, .short = 512, .sessions = true, .session_min = 64 });
++    defer p.deinit();
++    var round = p.beginAdmit();
++    defer round.deinit(p.gpa);
++    const spans = [_]sched.ImageSpan{.{ .at = 7516, .tokens = 200 }};
++    const v = try p.admit(&round, .{ .key = 1, .n = 7728, .max_new = 8, .submitted = 1, .images = &spans }, null, 0, null);
++    try t.expect(v == .admit);
++    const seq = p.seq(1) orelse return error.TestMissingSeq;
++    try t.expectEqual(@as(?u64, 7504), seq.save_at);
++    try t.expectEqual(@as(u64, 7516), sched.textEnd(7728, seq.images));
++}
++
++test "admit skips a snapshot when the text prefix before the image is under session_min" {
++    var p = sched.Planner.init(t.allocator, .{ .rows = 512, .short = 512, .sessions = true, .session_min = 64 });
++    defer p.deinit();
++    var round = p.beginAdmit();
++    defer round.deinit(p.gpa);
++    const spans = [_]sched.ImageSpan{.{ .at = 28, .tokens = 200 }};
++    const v = try p.admit(&round, .{ .key = 1, .n = 236, .max_new = 8, .submitted = 1, .images = &spans }, null, 0, null);
++    try t.expect(v == .admit);
++    const seq = p.seq(1) orelse return error.TestMissingSeq;
++    try t.expectEqual(@as(?u64, null), seq.save_at);
++}
++
++test "plan does not cut a save point that landed inside an image span" {
++    var p = sched.Planner.init(t.allocator, .{ .rows = 512, .short = 512, .sessions = true });
++    defer p.deinit();
++    const spans = try t.allocator.dupe(sched.ImageSpan, &.{.{ .at = 28, .tokens = 200 }});
++    try p.seqs.append(p.gpa, .{ .key = 1, .n = 236, .submitted = 1, .done = 0, .save_at = 224, .images = spans });
++    var out: std.ArrayList(sched.Piece) = .empty;
++    defer out.deinit(p.gpa);
++    var finals: std.ArrayList(usize) = .empty;
++    defer finals.deinit(p.gpa);
++    try p.plan(null, &out, &finals);
++    try t.expectEqual(@as(usize, 1), out.items.len);
++    try t.expectEqual(@as(u64, 0), out.items[0].start);
++    try t.expectEqual(@as(u64, 228), out.items[0].end);
++    try t.expect(!out.items[0].save);
++}
++
++test "plan snapshots an image prompt at the text-prefix save point" {
++    var p = sched.Planner.init(t.allocator, .{ .rows = 1024, .short = 1024, .sessions = true });
++    defer p.deinit();
++    const spans = try t.allocator.dupe(sched.ImageSpan, &.{.{ .at = 7516, .tokens = 200 }});
++    try p.seqs.append(p.gpa, .{ .key = 1, .n = 7728, .submitted = 1, .done = 0, .save_at = 7504, .images = spans });
++    var out: std.ArrayList(sched.Piece) = .empty;
++    defer out.deinit(p.gpa);
++    var finals: std.ArrayList(usize) = .empty;
++    defer finals.deinit(p.gpa);
++    var saved = false;
++    var rounds: usize = 0;
++    while (rounds < 16) : (rounds += 1) {
++        try p.plan(null, &out, &finals);
++        if (out.items.len == 0) break;
++        try t.expect(out.items[0].end <= 7504);
++        if (out.items[0].save) {
++            try t.expectEqual(@as(u64, 7504), out.items[0].end);
++            saved = true;
++            break;
++        }
++    }
++    try t.expect(saved);
++}
+diff --git a/zig/src/families/deepseek_v41/names.zig b/zig/src/families/deepseek_v41/names.zig
+index e94341ac85469accab3ca0ab2eb94468ee811093..468da6fe21c7a52cf1bf2859d2a0ff3c3fb36fbc 100644
+--- a/zig/src/families/deepseek_v41/names.zig
++++ b/zig/src/families/deepseek_v41/names.zig
+@@ -261,10 +261,10 @@ pub fn dsparkNatives(c: *const Config) !Natives {
+ pub const dspark_confidence = "confidence_head.proj.weight";
+ pub const dspark_main_proj = "main_proj";
+ 
+-/// Names the text engine never reads: vision tower, image markers, image routing bias, bf16 copies of EXL3 groups.
++/// Names the text engine never reads: vision tower, image markers, bf16 copies of EXL3 groups.
+ pub fn ignored(name: []const u8, has: anytype) bool {
+     for ([_][]const u8{ "vision.", "aligner.", "image_" }) |p| if (std.mem.startsWith(u8, name, p)) return true;
+-    if (std.mem.endsWith(u8, name, ".ffn.gate.bias_vl") or std.mem.endsWith(u8, name, ".attn.compressor.ape")) return true;
++    if (std.mem.endsWith(u8, name, ".attn.compressor.ape")) return true;
+     if (std.mem.endsWith(u8, name, ".weight")) {
+         var buf: [256]u8 = undefined;
+         const base = name[0 .. name.len - ".weight".len];
+@@ -312,7 +312,7 @@ test "natives and the ignore list" {
+     try testing.expect(ignored("layers.2.attn.indexer.wk.weight", Has{}));
+     try testing.expect(!ignored("layers.2.attn.kv_norm.weight", Has{}));
+     try testing.expect(ignored("vision.blocks.3.mlp.w1.weight", Has{}));
+-    try testing.expect(ignored("layers.9.ffn.gate.bias_vl", Has{}));
++    try testing.expect(!ignored("layers.9.ffn.gate.bias_vl", Has{}));
+     try testing.expect(Store.half.accepts(.f16) and !Store.f32.accepts(.bf16));
+     try testing.expect(Store.bias.accepts(.f16) and Store.bias.accepts(.bf16) and !Store.f32.accepts(.f16));
+ }
+diff --git a/zig/src/families/deepseek_v41/plan.zig b/zig/src/families/deepseek_v41/plan.zig
+index 5d0dee10d3c5e893a954060ee657c85ace94e95c..4d4256a56ae6b12c5cb19127da88081cec498b52 100644
+--- a/zig/src/families/deepseek_v41/plan.zig
++++ b/zig/src/families/deepseek_v41/plan.zig
+@@ -400,7 +400,7 @@ pub fn build(gpa: std.mem.Allocator, c: *const Config, pack: *const Pack, o: Opt
+         top = try b.a.alloc(NativePlan, 1);
+         top[0] = try b.native(embed.suffix, embed);
+     }
+-    // coverage: every stored name was planned or is knowingly left (vision, image routing, bf16 copies of groups)
++    // coverage: every stored name was planned or is knowingly left (vision tower, bf16 copies of groups)
+     var left: std.ArrayList([]const u8) = .empty;
+     if (full) for (pack.names.keys()) |k| {
+         if (b.used.contains(k) or names.ignored(k, pack)) continue;
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index 852e3cce6ca9a69615c9dbce80f84b1baec6a856..78da48cd64aa056b0e1489a8cc906bed04f87012 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -474,9 +474,15 @@ pub const GpuTarget = struct {
+     fn tail(p: *anyopaque, slot: u32, ids: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!?u32 {
+         _ = draw;
+         const t = self_(p);
++        // CED finishPrompt needs this slot's vision rows, as `finish` does.
++        if (slot < t.slot_vision.len) if (t.slot_vision[slot]) |*sv| {
++            t.f.vision = &sv.vrows;
++        };
++        defer t.f.vision = null;
++        const eff_ids: []const u32 = if (slot < t.slot_vision.len) if (t.slot_vision[slot]) |sv| sv.vid_ids else ids else ids;
+         _ = t.takeFirst(slot); // the first token comes from the round's window, its bits the lane core's
+         try t.onSlot(slot);
+-        if (ids.len == 0 or t.f.slot.pos != ids.len - 1) return error.NotAChain;
++        if (eff_ids.len == 0 or t.f.slot.pos != eff_ids.len - 1) return error.NotAChain;
+         _ = try t.keyedOf(sampling); // refused here as `finish` would, not in the round
+         if (pf.state(t.f).mode == .replay and !t.takeReplayed(slot)) {
+             pf.state(t.f).taps_rows = 0;
+@@ -569,6 +575,7 @@ pub const GpuTarget = struct {
+     fn replays(p: *anyopaque, list: []const iface.Target.Final) anyerror!void {
+         const t = self_(p);
+         if (list.len < 2 or pf.state(t.f).mode != .replay or t.f.pf_switch == null) return;
++        for (list) |q| if (q.slot < t.slot_vision.len and t.slot_vision[q.slot] != null) return;
+         var segs: [16]pf.MultiSeg = undefined;
+         var n: usize = 0;
+         for (list) |q| {
+diff --git a/zig/src/families/deepseek_v41/vision_pieces_finish_test.zig b/zig/src/families/deepseek_v41/vision_pieces_finish_test.zig
+index 92db58a0441ef729130b7702de34ff22205f0c57..9319de4d30f9fa00ddbcf364aef1c763d212489b 100644
+--- a/zig/src/families/deepseek_v41/vision_pieces_finish_test.zig
++++ b/zig/src/families/deepseek_v41/vision_pieces_finish_test.zig
+@@ -13,6 +13,17 @@ test "cuda finish binds SlotVision before CED finishPrompt" {
+     try t.expect(bind < replay);
+ }
+ 
++test "cuda tail binds SlotVision before CED finishPrompt" {
++    const src = @embedFile("target.zig");
++    const start = std.mem.indexOf(u8, src, "fn tail(p: *anyopaque, slot: u32, ids: []const u32") orelse return error.TestNoTail;
++    const rest = src[start..];
++    const end = std.mem.indexOf(u8, rest, "\n    /// The releases held") orelse rest.len;
++    const tail = rest[0..end];
++    const bind = std.mem.indexOf(u8, tail, "t.f.vision = &sv.vrows") orelse return error.TailVisionUnbound;
++    const replay = std.mem.indexOf(u8, tail, "try t.f.finishPrompt()") orelse return error.TailNoReplay;
++    try t.expect(bind < replay);
++}
++
+ test "cuda vision pieces GPU: skip without a CUDA device" {
+     const file = std.Io.Dir.openFileAbsolute(t.io, "/dev/nvidia0", .{}) catch return error.SkipZigTest;
+     file.close(t.io);

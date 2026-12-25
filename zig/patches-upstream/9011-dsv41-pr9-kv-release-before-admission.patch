@@ -1,0 +1,74 @@
+Subject: [PATCH] 9011-dsv41-pr9-kv-release-before-admission
+
+Source: MiaAI-Lab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark PR #9 (crescit), patch 0105 (KV release before admission).
+Applied cleanly to the local stack; no source changes beyond rebasing context.
+
+---
+diff --git a/zig/build/dsv41_draft.zig b/zig/build/dsv41_draft.zig
+index ac33389a34b99544f9539ab6b8e09775b55716a6..2e527cd94bbad60767e9ba872094c87ec56b331d 100644
+--- a/zig/build/dsv41_draft.zig
++++ b/zig/build/dsv41_draft.zig
+@@ -40,6 +40,8 @@ pub fn steps(b: *std.Build) void {
+             b.step("compile-dsv41-sampler", "Emit the actual Linux sampler check, never execute").dependOn(&sampler.step);
+         } else {
+             b.step("test-dsv41-device-host", "Host checks of actual row and device plans, no device work").dependOn(&b.addRunArtifact(tests).step);
++            const admission_release = b.addTest(.{ .root_module = root, .filters = &.{"Completion ownership:"} });
++            b.step("test-dsv41-admission-release-host", "Deferred completion releases precede new admissions").dependOn(&b.addRunArtifact(admission_release).step);
+             const selected = b.addTest(.{ .root_module = root, .filters = &.{ "layer hash:", "Draft state:", "row mode:", "session protocol:", "restore identity:" } });
+             b.step("test-dsv41-diagnostic-integration-host", "DeepSeek trace, row and session integration without the full AOT enumeration").dependOn(&b.addRunArtifact(selected).step);
+             const stall = b.addTest(.{ .root_module = root, .filters = &.{ "token recorder:", "round progress:", "snapshot stall:", "KV union stall:" } });
+diff --git a/zig/src/families/deepseek_v41/review_constructors_test.zig b/zig/src/families/deepseek_v41/review_constructors_test.zig
+index 915c0e73999958b1eced0a3911c4b339551463c2..353f73a71ace6056eef59f1ebdf807e3f317ca7c 100644
+--- a/zig/src/families/deepseek_v41/review_constructors_test.zig
++++ b/zig/src/families/deepseek_v41/review_constructors_test.zig
+@@ -107,7 +107,7 @@ test "Completion ownership: SlotPass host-array allocation sweep leaves callback
+         try t.expectEqual(@as(usize, 0), f.init_owners.items.len);
+     }
+ }
+-test "Completion ownership: deferred target release retains failed rollback until the retry succeeds" {
++test "Completion ownership: deferred release retries before admission after failed rollback" {
+     var d = mock.init();
+     var runner: run.Runner = .{ .gpa = t.allocator, .d = &d, .stream = .{ .d = &d, .handle = null }, .kernels = undefined, .triton = undefined, .weights = undefined };
+     var cfg: @import("config.zig").Config = .{};
+@@ -132,7 +132,12 @@ test "Completion ownership: deferred target release retains failed rollback unti
+     try t.expect(target.releasing[0]);
+     try t.expectEqual(@as(?u32, 2), f.transaction.state.pending);
+     mock.fail_copy = false;
+-    target.settleReleases();
++    var scheduler = @import("sched_host.zig").SchedHost.init(t.allocator, t.io, &target, .{});
++    defer scheduler.deinit();
++    // A completed slot must be released before pricing a new prompt. If the
++    // new prompt cannot fit beside it, no later successful admission can help.
++    const rounds = scheduler.rounds();
++    rounds.vtable.begin_admit(rounds.ctx);
+     try t.expect(target.target().available(0));
+     try t.expect(!target.releasing[0]);
+     try t.expectEqual(@as(u64, 0), f.slot.pos);
+diff --git a/zig/src/families/deepseek_v41/sched_host.zig b/zig/src/families/deepseek_v41/sched_host.zig
+index a0f4f6f36467948a3de478ef21cec17aba6db172..7bbe0f8afedf5c2f4b51e32fcdef138cbf274f2f 100644
+--- a/zig/src/families/deepseek_v41/sched_host.zig
++++ b/zig/src/families/deepseek_v41/sched_host.zig
+@@ -85,6 +85,10 @@ pub const SchedHost = struct {
+ 
+     fn beginAdmit(ctx: *anyopaque) void {
+         const h = self(ctx);
++        // Finished requests may still own pages and reservations until their
++        // deferred releases settle. Reclaim them before pricing admissions:
++        // a request waiting for those pages cannot reach `admitted` to do it.
++        h.gt.settleReleases();
+         h.round.deinit(h.gpa);
+         h.round = h.p.beginAdmit();
+         _ = h.said.reset(.retain_capacity);
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index 78da48cd64aa056b0e1489a8cc906bed04f87012..1fbd25fea77b118a55d67a8b8287abaf46614fe5 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -58,7 +58,7 @@ pub const GpuTarget = struct {
+     /// each slot's last `prefill`'s resume point and miss account (`resumed` / `missed`, for the reply's cache stats)
+     last_resumed: [16]u64 = @splat(0),
+     last_miss: [16]?@import("kv").sessions.store.Miss = @splat(null),
+-    /// releases wait for `settleReleases` (the rounds: after the next round's admissions are decided)
++    /// releases wait for `settleReleases` (the rounds: before the next admission pass)
+     defer_release: bool = false,
+     /// TF_DSV41_ENGRAM_WARM=1 (`warm`): commit and draft-end Engram warms (every rank alike)
+     engram_warm: bool = false,

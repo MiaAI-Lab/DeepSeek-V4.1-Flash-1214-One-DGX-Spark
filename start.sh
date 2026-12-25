@@ -26,6 +26,13 @@ done
 (( CONTEXT <= 1048576 )) || die "CONTEXT is at most 1048576, not $CONTEXT"
 (( PARALLEL <= 16 )) || die "PARALLEL is 1 to 16, not $PARALLEL"
 [[ -z "$REASONING_EFFORT" || "$REASONING_EFFORT" =~ ^(low|medium|high|xhigh|max)$ ]] || die "REASONING_EFFORT must be low, medium, high, xhigh or max"
+[[ "$LOOP_GUARD" =~ ^[01]$ ]] || die "LOOP_GUARD must be 0 or 1, not $LOOP_GUARD"
+[[ "$STREAM_LAZY" =~ ^[01]$ ]] || die "STREAM_LAZY must be 0 or 1, not $STREAM_LAZY"
+[[ "$ENGINE_MALLOC_TUNING" =~ ^[01]$ ]] || die "ENGINE_MALLOC_TUNING must be 0 or 1, not $ENGINE_MALLOC_TUNING"
+[[ "$SESSION_DISK" =~ ^[01]$ ]] || die "SESSION_DISK must be 0 or 1, not $SESSION_DISK"
+for v in THINKING_BUDGET_LOW THINKING_BUDGET_MEDIUM; do
+  [[ "${!v}" =~ ^(0|[1-9][0-9]{0,9})$ ]] && (( ${!v} <= 4294967295 )) || die "$v must be an integer from 0 to 4294967295, not ${!v}"
+done
 
 # Rank 0 command
 SERVE=(tensorfold-dsv41 serve /model --host "$HOST" --port "$PORT" --name "$SERVED_NAME"
@@ -33,6 +40,9 @@ SERVE=(tensorfold-dsv41 serve /model --host "$HOST" --port "$PORT" --name "$SERV
 [[ "$THINKING" != 0 ]] || SERVE+=(--no-thinking)
 [[ "$DRAFTS" != 0 ]] || SERVE+=(--no-drafts)
 [[ -z "$REASONING_EFFORT" ]] || SERVE+=(--reasoning-effort "$REASONING_EFFORT")
+[[ "${THINKING_BUDGET_LOW:-0}" == 0 ]] || SERVE+=(--thinking-budget-low "$THINKING_BUDGET_LOW")
+[[ "${THINKING_BUDGET_MEDIUM:-0}" == 0 ]] || SERVE+=(--thinking-budget-medium "$THINKING_BUDGET_MEDIUM")
+[[ "$LOOP_GUARD" != 1 ]] || SERVE+=(--loop-guard)
 [[ "$API_KEY" != 1 ]] || SERVE+=(--api-key-file "$API_KEY_IN_CONTAINER")
 SERVE+=("$@")
 
@@ -49,7 +59,8 @@ STEPS=5
 step() { printf '%s[%s/%s]%s %s%s%s\n' "$M" "$1" "$STEPS" "$R" "$B" "$2" "$R"; }
 
 command -v docker >/dev/null || die "docker is not installed"
-mkdir -p "$STATE_DIR" "$LOG_DIR" "$PREPARED_DIR" "$SESSIONS_DIR" "$RUNTIME_CACHE_DIR"
+mkdir -p "$STATE_DIR" "$LOG_DIR" "$PREPARED_DIR" "$RUNTIME_CACHE_DIR"
+[[ "$SESSION_DISK" != 1 ]] || mkdir -p "$SESSIONS_DIR"
 exec 8>"$STATE_DIR/start.lock"
 flock -n 8 || die "another start script is already running; wait for it to finish"
 (( DRY )) && log "DRY_RUN=1: printing docker commands; nothing is stopped, started or prepared"
@@ -220,13 +231,20 @@ if [[ "${VISION:-0}" == 1 ]]; then
   fi
 fi
 
+if [[ -n "${ATS_ALIAS_DIR:-}" ]]; then
+  [[ -f "$ATS_ALIAS_DIR/manifest.json" && -f "$ATS_ALIAS_DIR/experts.bin" ]] || \
+    die "ATS_ALIAS_DIR $ATS_ALIAS_DIR must hold manifest.json and experts.bin"
+fi
+[[ -z "${ROUTE_STATS_DIR:-}" ]] || mkdir -p "$ROUTE_STATS_DIR"
 here=(docker run -d --name "$CONTAINER_NAME" $RUN_ARGS $SECCOMP_ARG_LOCAL
       -v "$MODEL_DIR:/model:ro"
       -v "$HEAD_ENGRAM_DIR:/engram:ro"
       -v "$ASSETS_DIR:/assets:ro"
       -v "$PREPARED_DIR:/prepared"
-      -v "$SESSIONS_DIR:/sessions"
       -v "$RUNTIME_CACHE_DIR:/cache")
+[[ "$SESSION_DISK" != 1 ]] || here+=(-v "$SESSIONS_DIR:/sessions")
+if [[ -n "${ATS_ALIAS_DIR:-}" ]]; then here+=(-v "$ATS_ALIAS_DIR:/ats:ro"); fi
+if [[ -n "${ROUTE_STATS_DIR:-}" ]]; then here+=(-v "$ROUTE_STATS_DIR:/route_stats"); fi
 if [[ "$API_KEY" == 1 ]]; then here+=(-v "$API_KEY_FILE:$API_KEY_IN_CONTAINER:ro"); fi
 if (( ATTIC_ENABLED )); then
   log "Display carveout (spark-attic): enabled (${ATTIC_MIB} MiB via $ATTIC_SOCKET)"

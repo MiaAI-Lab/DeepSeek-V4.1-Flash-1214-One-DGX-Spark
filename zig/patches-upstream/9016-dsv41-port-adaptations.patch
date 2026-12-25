@@ -1,0 +1,41 @@
+Subject: [PATCH] 9016-dsv41-port-adaptations
+
+Source: local adaptation for the ported PRs, not an external PR patch.
+- plan.zig coverage skips unused .ffn.gate.bias_vl names when image_bias=false, preserving non-image plan digests and zero leftover expectations after PR #2/#9 removed bias_vl from names.ignored.
+- vision_pieces_finish_test.zig updates the PR #9 source-text checks to the PR #4 optional-vrows binding (t.f.vision = vr) before finishPrompt.
+
+---
+diff --git a/zig/src/families/deepseek_v41/plan.zig b/zig/src/families/deepseek_v41/plan.zig
+index 4d4256a56ae6b12c5cb19127da88081cec498b52..857e624c1e7297e07e440e293fb63a5597911c34 100644
+--- a/zig/src/families/deepseek_v41/plan.zig
++++ b/zig/src/families/deepseek_v41/plan.zig
+@@ -404,6 +404,7 @@ pub fn build(gpa: std.mem.Allocator, c: *const Config, pack: *const Pack, o: Opt
+     var left: std.ArrayList([]const u8) = .empty;
+     if (full) for (pack.names.keys()) |k| {
+         if (b.used.contains(k) or names.ignored(k, pack)) continue;
++        if (!o.image_bias and std.mem.endsWith(u8, k, ".ffn.gate.bias_vl")) continue;
+         try left.append(b.a, try b.dupe(k));
+     };
+     return .{ .arena = arena, .rank = o.rank, .world = o.world, .layers = layers, .top = top, .head = head, .dspark = ds, .leftovers = left.items };
+diff --git a/zig/src/families/deepseek_v41/vision_pieces_finish_test.zig b/zig/src/families/deepseek_v41/vision_pieces_finish_test.zig
+index 9319de4d30f9fa00ddbcf364aef1c763d212489b..fcb3ce34630887f65bf7b129e03b4e754b152f80 100644
+--- a/zig/src/families/deepseek_v41/vision_pieces_finish_test.zig
++++ b/zig/src/families/deepseek_v41/vision_pieces_finish_test.zig
+@@ -8,7 +8,7 @@ test "cuda finish binds SlotVision before CED finishPrompt" {
+     const rest = src[start..];
+     const end = std.mem.indexOf(u8, rest, "\n    fn pieces(") orelse rest.len;
+     const finish = rest[0..end];
+-    const bind = std.mem.indexOf(u8, finish, "t.f.vision = &sv.vrows") orelse return error.FinishVisionUnbound;
++    const bind = std.mem.indexOf(u8, finish, "t.f.vision = vr") orelse return error.FinishVisionUnbound;
+     const replay = std.mem.indexOf(u8, finish, "try t.f.finishPrompt()") orelse return error.FinishNoReplay;
+     try t.expect(bind < replay);
+ }
+@@ -19,7 +19,7 @@ test "cuda tail binds SlotVision before CED finishPrompt" {
+     const rest = src[start..];
+     const end = std.mem.indexOf(u8, rest, "\n    /// The releases held") orelse rest.len;
+     const tail = rest[0..end];
+-    const bind = std.mem.indexOf(u8, tail, "t.f.vision = &sv.vrows") orelse return error.TailVisionUnbound;
++    const bind = std.mem.indexOf(u8, tail, "t.f.vision = vr") orelse return error.TailVisionUnbound;
+     const replay = std.mem.indexOf(u8, tail, "try t.f.finishPrompt()") orelse return error.TailNoReplay;
+     try t.expect(bind < replay);
+ }

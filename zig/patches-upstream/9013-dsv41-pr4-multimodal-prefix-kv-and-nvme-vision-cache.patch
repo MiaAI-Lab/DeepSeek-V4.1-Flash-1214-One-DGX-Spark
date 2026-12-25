@@ -1,0 +1,468 @@
+Subject: [PATCH] 9013-dsv41-pr4-multimodal-prefix-kv-and-nvme-vision-cache
+
+Source: MiaAI-Lab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark PR #4 (elliotxin, feat/multimodal-prefix-cache; patch 0103-dsv41-multimodal-prefix-cache.patch).
+Modified/rebased on PR #9: discarded duplicate lane_rounds Ask/images edits; accepted sched_host/sessions_gpu; adapted target.zig SlotVision to optional vrows with cache_ids/spans, content-hash probe ids, resumePlanned/resumeRequest and prefill/finish/tail bindings while preserving PR #9 telemetry setRestoring; wired vision_native cache hit/store plus out_img/tryStoreVisionCache store on return.
+PR #4 optional vrows requires the PR #9 source-test adjustment in 9016.
+
+---
+diff --git a/zig/src/families/deepseek_v41/sched_host.zig b/zig/src/families/deepseek_v41/sched_host.zig
+index c192dbd90404346de882bd8ccde9ac2e614417e5..ff34a4c98911a124b1302c83dc5b42b5f5e66a22 100644
+--- a/zig/src/families/deepseek_v41/sched_host.zig
++++ b/zig/src/families/deepseek_v41/sched_host.zig
+@@ -161,6 +161,16 @@ pub const SchedHost = struct {
+         const h = self(ctx);
+         std.debug.assert(key == h.cur.key);
+         const ss = h.gt.sessions.?;
++        if (h.cur.images.len > 0) {
++            const cids = try h.gpa.dupe(u32, h.cur.prompt);
++            defer h.gpa.free(cids);
++            for (h.cur.images) |im| {
++                if (@as(u64, im.at) + im.tokens > cids.len) return error.BadImageSpan;
++                for (0..im.tokens) |k| cids[im.at + k] = @import("target.zig").GpuTarget.cacheVid(im.hash, k);
++            }
++            const x = try ss.find(cids);
++            return .{ .hit = if (x) |y| .{ .id = y.id, .pos = y.pos, .ram = y.ram } else null, .miss = ss.store.last };
++        }
+         const x = try ss.find(h.cur.prompt);
+         return .{ .hit = if (x) |y| .{ .id = y.id, .pos = y.pos, .ram = y.ram } else null, .miss = ss.store.last };
+     }
+diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
+index 205f6a437b039b2b55ef8af379d84393ddb2ffe1..81364cb2b1c83f5d41801da5c355ccf016000793 100644
+--- a/zig/src/families/deepseek_v41/sessions_gpu.zig
++++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
+@@ -281,6 +281,16 @@ pub const Sessions = struct {
+         for (ids) |t| s.hist[slot].appendAssumeCapacity(@intCast(t));
+     }
+ 
++    /// Rewrite committed history ids in `[start .. start + ids.len]` with content-hashed image ids
++    /// so the session prefix trie distinguishes distinct images while forward uses dense VBASE offsets.
++    pub fn replaceHistAt(s: *Sessions, slot: u32, start: usize, ids: []const u32) void {
++        if (slot >= s.hist.len) return;
++        const h = s.hist[slot].items;
++        if (start >= h.len) return;
++        const n = @min(ids.len, h.len - start);
++        for (0..n) |i| h[start + i] = @intCast(ids[i]);
++    }
++
+     pub fn reserveAt(s: *Sessions, slot: u32, ids: []const u32) !void {
+         if (slot >= s.hist.len) return error.SlotRange;
+         for (ids) |t| if (t > std.math.maxInt(i32)) return error.BadToken;
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index 1fbd25fea77b118a55d67a8b8287abaf46614fe5..38f600414e9b47f61966e80453f14a643e097d34 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -76,10 +76,16 @@ pub const GpuTarget = struct {
+     /// Per-slot active vision buffers across `begin`/`piece`/`finish` (TF_DSV41_PREFILL_PIECES=1; 0085).
+     slot_vision: [16]?SlotVision = @splat(null),
+ 
++    const ImageSpan = struct {
++        at: usize,
++        end: usize,
++    };
++
+     const SlotVision = struct {
+         vid_ids: []u32,
+-        vrows: @import("vision_cuda.zig").Rows,
+-        text_end: usize,
++        cache_ids: []u32,
++        spans: []ImageSpan,
++        vrows: ?@import("vision_cuda.zig").Rows,
+     };
+ 
+     /// A request's admission (kv/sched.zig Admission + the round's spills, with its first admission).
+@@ -116,8 +122,12 @@ pub const GpuTarget = struct {
+     fn clearSlotVision(t: *GpuTarget, slot: u32) void {
+         if (slot >= t.slot_vision.len) return;
+         if (t.slot_vision[slot]) |*sv| {
+-            if (t.f.vision == @as(?*anyopaque, @ptrCast(&sv.vrows))) t.f.vision = null;
+-            sv.vrows.deinit();
++            if (sv.vrows) |*vr| {
++                if (t.f.vision == @as(?*anyopaque, @ptrCast(vr))) t.f.vision = null;
++                vr.deinit();
++            }
++            t.f.gpa.free(sv.spans);
++            t.f.gpa.free(sv.cache_ids);
+             t.f.gpa.free(sv.vid_ids);
+             t.slot_vision[slot] = null;
+         }
+@@ -136,6 +146,41 @@ pub const GpuTarget = struct {
+         return out;
+     }
+ 
++    /// Content-addressed 31-bit virtual token id for the session prefix trie (outside vocab and VBASE dense range).
++    pub fn cacheVid(hash: u64, pos: usize) u32 {
++        var x: u64 = hash ^ (@as(u64, @intCast(pos)) *% 0x9e37_79b9_7f4a_7c15);
++        x = (x ^ (x >> 30)) *% 0xbf58_476d_1ce4_e5b9;
++        x = (x ^ (x >> 27)) *% 0x94d0_49bb_1331_11eb;
++        x = x ^ (x >> 31);
++        return 0x4000_0000 | @as(u32, @truncate(x & 0x3fff_ffff));
++    }
++
++    fn buildCacheIds(a: std.mem.Allocator, ids: []const u32, images: []const lanes.stream.Image) ![]u32 {
++        const out = try a.dupe(u32, ids);
++        errdefer a.free(out);
++        for (images) |im| {
++            if (@as(u64, im.at) + im.tokens > out.len) return error.BadImageSpan;
++            for (0..im.tokens) |k| out[im.at + k] = cacheVid(im.hash, k);
++        }
++        return out;
++    }
++
++    fn buildSpans(a: std.mem.Allocator, images: []const lanes.stream.Image) ![]ImageSpan {
++        const spans = try a.alloc(ImageSpan, images.len);
++        for (images, spans) |im, *sp| sp.* = .{ .at = @intCast(im.at), .end = @as(usize, @intCast(im.at)) + im.tokens };
++        return spans;
++    }
++
++    fn insideImageSpan(spans: []const ImageSpan, pos: usize) bool {
++        for (spans) |sp| if (pos > sp.at and pos < sp.end) return true;
++        return false;
++    }
++
++    fn anyImageAfter(spans: []const ImageSpan, pos: usize) bool {
++        for (spans) |sp| if (sp.end > pos) return true;
++        return false;
++    }
++
+     fn admit(p: *anyopaque, slot: u32, max_new: u64) void {
+         const t = self_(p);
+         if (slot < t.max_new.len) t.max_new[slot] = max_new;
+@@ -211,6 +256,10 @@ pub const GpuTarget = struct {
+         const imgs = t.takeImages(slot);
+         var vid_ids_owned: ?[]u32 = null;
+         defer if (vid_ids_owned) |b| t.f.gpa.free(b);
++        var cache_ids_owned: ?[]u32 = null;
++        defer if (cache_ids_owned) |b| t.f.gpa.free(b);
++        var spans_owned: ?[]ImageSpan = null;
++        defer if (spans_owned) |b| t.f.gpa.free(b);
+         var vrows: ?@import("vision_cuda.zig").Rows = null;
+         defer {
+             if (vrows) |*vr| {
+@@ -220,24 +269,22 @@ pub const GpuTarget = struct {
+         }
+         const eff_ids: []const u32 = if (imgs.len > 0) blk: {
+             vid_ids_owned = try buildVidIds(t.f.gpa, ids, imgs);
+-            vrows = try @import("vision_cuda.zig").Rows.fromImages(t.f.runner.d, t.f.runner.stream, imgs, t.f.cfg.hidden);
+-            t.f.vision = &vrows.?;
++            cache_ids_owned = try buildCacheIds(t.f.gpa, ids, imgs);
++            spans_owned = try buildSpans(t.f.gpa, imgs);
+             break :blk vid_ids_owned.?;
+         } else ids;
+-        const text_end: usize = if (imgs.len > 0) blk: {
+-            var m: usize = eff_ids.len;
+-            for (imgs) |im| m = @min(m, @as(usize, im.at));
+-            break :blk m;
+-        } else eff_ids.len;
+-        const at: usize = if (t.sessions != null and (imgs.len == 0 or text_end >= ced.session_min)) blk: {
++        const probe_ids: []const u32 = cache_ids_owned orelse ids;
++        const at: usize = if (t.sessions != null) blk: {
+             t.setRestoring(slot, true);
+             defer t.setRestoring(slot, false);
+-            const probe = eff_ids[0..text_end];
+-            const extra: u64 = @intCast(eff_ids.len - text_end);
+-            const r = try @import("request_admission.zig").resumeRequest(t.sessions.?, probe, (max_new orelse 0) + extra);
++            const r = try @import("request_admission.zig").resumeRequest(t.sessions.?, probe_ids, max_new orelse 0);
+             if (slot < t.last_miss.len) t.last_miss[slot] = r.miss;
+-            break :blk @intCast(@min(r.at, text_end));
++            break :blk @intCast(r.at);
+         } else 0;
++        if (imgs.len > 0 and anyImageAfter(spans_owned.?, at)) {
++            vrows = try @import("vision_cuda.zig").Rows.fromImages(t.f.runner.d, t.f.runner.stream, imgs, t.f.cfg.hidden);
++            t.f.vision = &vrows.?;
++        }
+         if (slot < t.last_resumed.len) t.last_resumed[slot] = at;
+         const rest = eff_ids[at..];
+         if (t.own_prefill and t.prompt_tail == .verify) {
+@@ -245,18 +292,24 @@ pub const GpuTarget = struct {
+             const sp = pk.promptSplit(rest.len, .verify);
+             pf.state(t.f).taps_rows = 0; // a one-token prompt prefills nothing: no stale taps handed over
+             // sessions: the prompt's snapshot at its replay point: its rows prefilled, an entry, then the rest
+-            const save_at: ?u64 = if (t.sessions == null) null else if (imgs.len == 0) ced.savePoint(eff_ids.len, at) else blk: {
+-                const s_at = ced.savePoint(text_end + 1, at) orelse break :blk null;
+-                break :blk if (s_at <= at + sp.prefill) s_at else null;
++            const save_at: ?u64 = if (t.sessions == null) null else blk: {
++                const s_at = ced.savePoint(eff_ids.len, at) orelse break :blk null;
++                if (spans_owned) |sps| if (insideImageSpan(sps, @intCast(s_at))) break :blk null;
++                break :blk s_at;
+             };
+             if (save_at) |s_at| {
+                 const cut: usize = @intCast(s_at);
+                 try t.f.prefill(eff_ids[at..cut]);
++                if (cache_ids_owned) |cids| if (t.sessions) |ss| ss.replaceHistAt(slot, at, cids[at..cut]);
+                 // full mode: the piece's last rows to the drafter first, so the snapshot's drafter rings hold them
+                 if (pf.state(t.f).mode == .full) try t.handTaps(slot);
+                 _ = try t.sessions.?.savePrompt();
+                 try t.f.prefill(eff_ids[cut .. at + sp.prefill]);
+-            } else try t.f.prefill(rest[0..sp.prefill]);
++                if (cache_ids_owned) |cids| if (t.sessions) |ss| ss.replaceHistAt(slot, cut, cids[cut .. at + sp.prefill]);
++            } else {
++                try t.f.prefill(rest[0..sp.prefill]);
++                if (cache_ids_owned) |cids| if (t.sessions) |ss| ss.replaceHistAt(slot, at, cids[at .. at + sp.prefill]);
++            }
+             // the decoder replay over the prompt's tail (full mode: nothing)
+             try t.f.finishPrompt();
+             if (vrows != null) t.f.vision = null;
+@@ -328,35 +381,46 @@ pub const GpuTarget = struct {
+             if (t.sessions != null) t.abandon(slot);
+         }
+         const imgs = t.takeImages(slot);
+-        var text_end: usize = ids.len;
++        var vid_ids_opt: ?[]u32 = null;
++        var cache_ids_opt: ?[]u32 = null;
++        var spans_opt: ?[]ImageSpan = null;
+         if (imgs.len > 0) {
+-            const vid_ids = try buildVidIds(t.f.gpa, ids, imgs);
+-            errdefer t.f.gpa.free(vid_ids);
+-            var vrows = try @import("vision_cuda.zig").Rows.fromImages(t.f.runner.d, t.f.runner.stream, imgs, t.f.cfg.hidden);
+-            errdefer vrows.deinit();
+-            for (imgs) |im| text_end = @min(text_end, @as(usize, im.at));
+-            t.slot_vision[slot] = .{ .vid_ids = vid_ids, .vrows = vrows, .text_end = text_end };
++            vid_ids_opt = try buildVidIds(t.f.gpa, ids, imgs);
++            errdefer t.f.gpa.free(vid_ids_opt.?);
++            cache_ids_opt = try buildCacheIds(t.f.gpa, ids, imgs);
++            errdefer t.f.gpa.free(cache_ids_opt.?);
++            spans_opt = try buildSpans(t.f.gpa, imgs);
++            errdefer t.f.gpa.free(spans_opt.?);
+         }
+         pf.state(t.f).taps_rows = 0;
+-        const ss = t.sessions orelse return .{};
+-        t.setRestoring(slot, true);
+-        defer t.setRestoring(slot, false);
+-        if (imgs.len > 0) {
+-            if (text_end < ced.session_min) return .{};
+-            const probe = ids[0..text_end];
+-            const extra: u64 = @intCast(ids.len - text_end);
+-            const before = ss.stats.damaged;
+-            const r = try @import("request_admission.zig").resumeRequest(ss, probe, (max_new orelse 0) + extra);
+-            return .{ .at = @min(r.at, text_end), .damaged = ss.stats.damaged != before, .miss = r.miss };
++        var begun: iface.Target.Begun = .{};
++        if (t.sessions) |ss| {
++            t.setRestoring(slot, true);
++            defer t.setRestoring(slot, false);
++            const probe_ids: []const u32 = cache_ids_opt orelse ids;
++            if (planned) |a| {
++                const r = try ss.resumePlanned(probe_ids, a.need, a.hit, a.spills, a.miss);
++                if (r.damaged) try @import("request_admission.zig").afterMiss(ss, probe_ids, max_new orelse 0);
++                begun = .{ .at = r.at, .damaged = r.damaged, .miss = r.miss };
++            } else {
++                const before = ss.stats.damaged;
++                const r = try @import("request_admission.zig").resumeRequest(ss, probe_ids, max_new orelse 0);
++                begun = .{ .at = r.at, .damaged = ss.stats.damaged != before, .miss = r.miss };
++            }
+         }
+-        if (planned) |a| {
+-            const r = try ss.resumePlanned(ids, a.need, a.hit, a.spills, a.miss);
+-            if (r.damaged) try @import("request_admission.zig").afterMiss(ss, ids, max_new orelse 0);
+-            return .{ .at = r.at, .damaged = r.damaged, .miss = r.miss };
++        if (imgs.len > 0) {
++            var vrows: ?@import("vision_cuda.zig").Rows = null;
++            if (anyImageAfter(spans_opt.?, @intCast(begun.at))) {
++                vrows = try @import("vision_cuda.zig").Rows.fromImages(t.f.runner.d, t.f.runner.stream, imgs, t.f.cfg.hidden);
++            }
++            t.slot_vision[slot] = .{
++                .vid_ids = vid_ids_opt.?,
++                .cache_ids = cache_ids_opt.?,
++                .spans = spans_opt.?,
++                .vrows = vrows,
++            };
+         }
+-        const before = ss.stats.damaged;
+-        const r = try @import("request_admission.zig").resumeRequest(ss, ids, max_new orelse 0);
+-        return .{ .at = r.at, .damaged = ss.stats.damaged != before, .miss = r.miss };
++        return begun;
+     }
+ 
+     fn piece(p: *anyopaque, slot: u32, ids: []const u32, start: u64, end: u64, save: bool) anyerror!void {
+@@ -364,9 +428,9 @@ pub const GpuTarget = struct {
+         try t.onSlot(slot);
+         const sv_opt = if (slot < t.slot_vision.len) &t.slot_vision[slot] else null;
+         const eff_ids: []const u32 = if (sv_opt) |o| if (o.*) |sv| sv.vid_ids else ids else ids;
+-        const allow_save = save and (if (sv_opt) |o| if (o.*) |sv| end <= sv.text_end else true else true);
+-        if (sv_opt) |o| if (o.*) |*sv| {
+-            t.f.vision = &sv.vrows;
++        const allow_save = save and (if (sv_opt) |o| if (o.*) |sv| !insideImageSpan(sv.spans, @intCast(end)) else true else true);
++        if (sv_opt) |o| if (o.*) |*sv| if (sv.vrows) |*vr| {
++            t.f.vision = vr;
+         };
+         defer t.f.vision = null;
+         if (start == end and allow_save) {
+@@ -384,6 +448,9 @@ pub const GpuTarget = struct {
+             if (err == error.PoolExhausted) t.abandon(slot);
+             return err;
+         };
++        if (sv_opt) |o| if (o.*) |sv| if (t.sessions) |ss| {
++            ss.replaceHistAt(slot, @intCast(start), sv.cache_ids[@intCast(start)..@intCast(end)]);
++        };
+         const End = struct {
+             target: *GpuTarget,
+             slot: u32,
+@@ -404,8 +471,8 @@ pub const GpuTarget = struct {
+         const t = self_(p);
+         defer t.clearSlotVision(slot);
+         // CED finishPrompt needs this slot's vision rows.
+-        if (slot < t.slot_vision.len) if (t.slot_vision[slot]) |*sv| {
+-            t.f.vision = &sv.vrows;
++        if (slot < t.slot_vision.len) if (t.slot_vision[slot]) |*sv| if (sv.vrows) |*vr| {
++            t.f.vision = vr;
+         };
+         defer t.f.vision = null;
+         const eff_ids: []const u32 = if (slot < t.slot_vision.len) if (t.slot_vision[slot]) |sv| sv.vid_ids else ids else ids;
+@@ -475,8 +542,8 @@ pub const GpuTarget = struct {
+         _ = draw;
+         const t = self_(p);
+         // CED finishPrompt needs this slot's vision rows, as `finish` does.
+-        if (slot < t.slot_vision.len) if (t.slot_vision[slot]) |*sv| {
+-            t.f.vision = &sv.vrows;
++        if (slot < t.slot_vision.len) if (t.slot_vision[slot]) |*sv| if (sv.vrows) |*vr| {
++            t.f.vision = vr;
+         };
+         defer t.f.vision = null;
+         const eff_ids: []const u32 = if (slot < t.slot_vision.len) if (t.slot_vision[slot]) |sv| sv.vid_ids else ids else ids;
+diff --git a/zig/src/families/deepseek_v41/vision_native.zig b/zig/src/families/deepseek_v41/vision_native.zig
+index cb262428da36031fcee753a4528fc83492657370..732f199ea0f40b6eb46c932579916d5bc9d3837f 100644
+--- a/zig/src/families/deepseek_v41/vision_native.zig
++++ b/zig/src/families/deepseek_v41/vision_native.zig
+@@ -274,6 +274,108 @@ fn readFileSmall(gpa: Allocator, path: []const u8, limit: usize) ![]u8 {
+     return buf;
+ }
+ 
++
++fn fmtZ(buf: []u8, comptime fmt: []const u8, args: anytype) ?[:0]const u8 {
++    if (buf.len == 0) return null;
++    const out = std.fmt.bufPrint(buf[0 .. buf.len - 1], fmt, args) catch return null;
++    buf[out.len] = 0;
++    return buf[0..out.len :0];
++}
++
++const VISION_CACHE_MAGIC: u64 = 0x5643_4143_4845_3031; // "VCACHE01"
++const VisionCacheHdr = extern struct {
++    magic: u64,
++    gh: u32,
++    gw: u32,
++    tokens: u32,
++    reserved: u32,
++    hash: u64,
++    pixels_len: u64,
++};
++
++fn visionCacheDir() ?[]const u8 {
++    if (std.c.getenv("TF_DSV41_VISION_CACHE")) |v| {
++        const s = std.mem.span(v);
++        if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "off")) return null;
++    }
++    if (std.c.getenv("TF_DSV41_VISION_CACHE_DIR")) |v| {
++        const s = std.mem.span(v);
++        if (s.len > 0) return s;
++    }
++    return "/cache/vision";
++}
++
++fn tryLoadVisionCache(a: Allocator, dir: []const u8, byte_hash: u64, max_tokens: u32) ?api.PreparedImage {
++    var path_buf: [512]u8 = undefined;
++    const path_z = fmtZ(&path_buf, "{s}/{x:0>16}_{d}.bin", .{ dir, byte_hash, max_tokens }) orelse return null;
++    const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY });
++    if (fd < 0) return null;
++    defer {
++        if (posix_fadvise_fn) |fa| _ = fa(fd, 0, 0, POSIX_FADV_DONTNEED);
++        _ = std.c.close(fd);
++    }
++    var hdr: VisionCacheHdr = undefined;
++    preadExact(fd, std.mem.asBytes(&hdr), 0) catch return null;
++    if (hdr.magic != VISION_CACHE_MAGIC or hdr.tokens == 0 or hdr.tokens > max_tokens or hdr.pixels_len == 0) return null;
++    const expected_bytes: u64 = @sizeOf(VisionCacheHdr) + hdr.pixels_len * 4;
++    const end = std.c.lseek(fd, 0, std.c.SEEK.END);
++    if (end < 0 or @as(u64, @intCast(end)) != expected_bytes) return null;
++    const pixels = a.alloc(f32, @intCast(hdr.pixels_len)) catch return null;
++    preadExact(fd, std.mem.sliceAsBytes(pixels), @sizeOf(VisionCacheHdr)) catch {
++        a.free(pixels);
++        return null;
++    };
++    return .{
++        .pixels = pixels,
++        .gh = hdr.gh,
++        .gw = hdr.gw,
++        .tokens = hdr.tokens,
++        .hash = hdr.hash,
++    };
++}
++
++fn writeAllFd(fd: std.c.fd_t, data: []const u8) bool {
++    var off: usize = 0;
++    while (off < data.len) {
++        const n = std.c.write(fd, data.ptr + off, data.len - off);
++        if (n <= 0) return false;
++        off += @intCast(n);
++    }
++    return true;
++}
++
++fn tryStoreVisionCache(dir: []const u8, byte_hash: u64, max_tokens: u32, img: api.PreparedImage) void {
++    var dir_buf: [384]u8 = undefined;
++    const dir_z = fmtZ(&dir_buf, "{s}", .{dir}) orelse return;
++    _ = std.c.mkdir(dir_z.ptr, 0o755);
++
++    var tmp_buf: [512]u8 = undefined;
++    var final_buf: [512]u8 = undefined;
++    const tid = std.Thread.getCurrentId();
++    const tmp_z = fmtZ(&tmp_buf, "{s}/{x:0>16}_{d}.tmp.{d}", .{ dir, byte_hash, max_tokens, tid }) orelse return;
++    const final_z = fmtZ(&final_buf, "{s}/{x:0>16}_{d}.bin", .{ dir, byte_hash, max_tokens }) orelse return;
++
++    const fd = std.c.open(tmp_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
++    if (fd < 0) return;
++    var ok = true;
++    const hdr = VisionCacheHdr{
++        .magic = VISION_CACHE_MAGIC,
++        .gh = img.gh,
++        .gw = img.gw,
++        .tokens = img.tokens,
++        .reserved = 0,
++        .hash = img.hash,
++        .pixels_len = img.pixels.len,
++    };
++    if (!writeAllFd(fd, std.mem.asBytes(&hdr))) ok = false;
++    if (ok and !writeAllFd(fd, std.mem.sliceAsBytes(img.pixels))) ok = false;
++    if (posix_fadvise_fn) |fa| _ = fa(fd, 0, 0, POSIX_FADV_DONTNEED);
++    _ = std.c.close(fd);
++    if (!ok or std.c.rename(tmp_z.ptr, final_z.ptr) != 0) {
++        _ = std.c.unlink(tmp_z.ptr);
++    }
++}
++
+ fn preadExact(fd: std.c.fd_t, out: []u8, off: u64) !void {
+     var got: usize = 0;
+     while (got < out.len) {
+@@ -467,6 +569,17 @@ pub const NativeVision = struct {
+         c.max_tokens = @min(@min(max_tokens, self.max_rows), self.cfg.max_tokens);
+         if (c.max_tokens < 5) return error.TooFewTokens;
+ 
++        const byte_hash = picture.identity.ofBytes(0x6473_7634_3176, bytes);
++        if (visionCacheDir()) |cdir| {
++            if (tryLoadVisionCache(a, cdir, byte_hash, c.max_tokens)) |cached_img| {
++                const dt_ms = nowMs() - t0;
++                log.info("dsv41 vision (native): cache hit {d} B -> {d} rows in {d} ms (0 MiB GPU)", .{
++                    bytes.len, cached_img.tokens, dt_ms,
++                });
++                return cached_img;
++            }
++        }
++
+         // 1. CPU decode + Pillow resample + gray-127 pad + BF16 patchify (parallel across HTTP threads)
+         var src = try picture.decode(self.io, self.gpa, bytes);
+         defer src.deinit(self.gpa);
+@@ -763,13 +876,15 @@ pub const NativeVision = struct {
+             bytes.len, pl.llm_h, pl.llm_w, span_toks, n_patches, dt_ms, gpu_total >> 20,
+         });
+ 
+-        return .{
++        const out_img: api.PreparedImage = .{
+             .pixels = pixels,
+             .gh = span_toks,
+             .gw = @intCast(out_dim),
+             .tokens = span_toks,
+             .hash = hash,
+         };
++        if (visionCacheDir()) |cdir| tryStoreVisionCache(cdir, byte_hash, c.max_tokens, out_img);
++        return out_img;
+     }
+ 
+     fn imageOutcome(err: anyerror) media.Outcome {
