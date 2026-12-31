@@ -1,0 +1,69 @@
+diff --git a/zig/kernels/cuda/exl3_block/x3seg.cu b/zig/kernels/cuda/exl3_block/x3seg.cu
+index 565fb448..c4053310 100644
+--- a/zig/kernels/cuda/exl3_block/x3seg.cu
++++ b/zig/kernels/cuda/exl3_block/x3seg.cu
+@@ -22,7 +22,7 @@ using namespace tf_exl3;
+ namespace dsv41_x3seg {  // program p = (nb, split) of the last segment with p0 <= p: the unfused launch's bits
+ 
+ constexpr int MAXSEG = 8;
+-enum DType : int { F16 = 0, BF16 = 1, F32 = 2 };
++enum DType : int { F16 = 0, BF16 = 1, F32 = 2, F32_KIT = 3 };
+ 
+ // -- upstream linear.cu's helpers, verbatim -------------------------------------------------------------------------
+ __device__ __forceinline__ void load4(const void* p, int dtype, size_t i, float (&v)[4]) {
+@@ -45,6 +45,12 @@ __device__ __forceinline__ void load4(const void* p, int dtype, size_t i, float
+ __device__ __forceinline__ void store4(void* p, int dtype, size_t i, const float (&v)[4]) {
+     if (dtype == F32) {
+         *reinterpret_cast<float4*>(static_cast<float*>(p) + i) = make_float4(v[0], v[1], v[2], v[3]);
++    } else if (dtype == F32_KIT) {
++        *reinterpret_cast<float4*>(static_cast<float*>(p) + i) = make_float4(
++            __bfloat162float(__float2bfloat16_rn(v[0])),
++            __bfloat162float(__float2bfloat16_rn(v[1])),
++            __bfloat162float(__float2bfloat16_rn(v[2])),
++            __bfloat162float(__float2bfloat16_rn(v[3])));
+     } else if (dtype == BF16) {
+         __nv_bfloat162 a = __floats2bfloat162_rn(v[0], v[1]), b = __floats2bfloat162_rn(v[2], v[3]);
+         uint2 u;
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 07609d31..dfa5de57 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -587,11 +587,37 @@ pub const Emitter = struct {
+         try e.ext("tensorfold_exl3_linear_v4.rot_in", &.{ x, try e.weight("{s}.suh", .{w}, .f16, &.{k}), xh });
+         const pl = dense.plan(@intCast(k), @intCast(n));
+         const st = dense.strides(@intCast(k), @intCast(k2));
++        if (pl[0] != 1) return error.Unsupported; // no upstream linear on the decode path splits K
++        // 0105: run the LM head on dense3 coalesced uint4 lanes (+ lin2 two-tile pass for 17-32 rows).
++        // With all three head sites on s.head.lanes, forms_inplace converts head.trellis in place (0 extra VRAM).
++        const lanes_k2_ok = (k2 == 4 or k2 == 6 or k2 == 8 or k2 == 10 or k2 == 12);
++        const lanes_ok = std.mem.eql(u8, w, "head") and lanes_k2_ok and @rem(k, 128) == 0 and @rem(n, 128) == 0 and
++            e.n >= 1 and e.n <= dense.rows_max and (pl[1] == 4 or pl[1] == 8) and
++            @rem(@divExact(@divExact(k, 16), @as(i64, @intCast(pl[1]))), @as(i64, @intCast(dense.groupSteps(@intCast(k2))))) == 0;
++        if (lanes_ok) {
++            const T_lanes = try e.words(w, @intCast(k), @intCast(n), "lanes");
++            const svh = try e.weight("{s}.svh", .{w}, .f16, &.{n});
++            const meta = [_]i64{ k, n, @intCast(pl[0]), @intCast(pl[1]), st[0], st[1], 0, 0, 0, 0, 0 };
++            try e.ext(if (kit) "tf_dsv41_dense3_v1.linear_kit" else "tf_dsv41_dense3_v1.linear", &.{
++                xh,
++                .{ .list = try e.a.dupe(Arg, &.{T_lanes}) },
++                .{ .list = try e.a.dupe(Arg, &.{svh}) },
++                .{ .list = try e.a.dupe(Arg, &.{y}) },
++                .none,
++                try e.buf("L.{s}.cnt", .{w}, .i32, &.{8 * @divExact(n, 128)}),
++                try e.ints(&meta),
++                .{ .i = @divExact(n, 128) * @as(i64, @intCast(pl[0])) },
++                .{ .i = k2 },
++                .{ .i = @intCast(pl[1]) },
++                .{ .i = if (pl[1] == 8) 1 else 3 },
++                .{ .b = false },
++            });
++            return;
++        }
+         const T = if (n == 128)
+             try e.view(.{ .weight = try e.fmt("{s}.trellis", .{w}) }, .i32, &.{ 1, @divExact(k, 16), 8, 4 * k2 }, &.{ 32 * k2, 32 * k2, 4 * k2, 1 }, 0)
+         else
+             try e.strips(w, k, n);
+-        if (pl[0] != 1) return error.Unsupported; // no upstream linear on the decode path splits K
+         try e.ext(if (kit) "tensorfold_exl3_linear_v4.linear_kit" else "tensorfold_exl3_linear_v4.linear", &.{
+             xh,                                                            T,            .{ .i = st[0] }, .{ .i = st[1] },           try e.weight("{s}.svh", .{w}, .f16, &.{n}), .none, y, .none,
+             try e.buf("L.{s}.cnt", .{w}, .i32, &.{8 * @divExact(n, 128)}), .{ .i = k2 }, .{ .i = 2 },     .{ .i = @intCast(pl[0]) }, .{ .i = @intCast(pl[1]) },

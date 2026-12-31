@@ -1,0 +1,708 @@
+--- a/zig/kernels/cuda/deepseek_v41/attn_pf_cuda.cu
++++ b/zig/kernels/cuda/deepseek_v41/attn_pf_cuda.cu
+@@ -442,10 +442,40 @@
+     return ((((hg * 4 + d) * 16) + row) * 16) + (col_pair ^ (row & 15));
+ }
+ 
++struct AttnFp8Out {
++    const half* suh[8];
++    uint8_t* x8[8];
++    float* xsc[8];
++    int row0;
++    int _pad;
++};
++static_assert(sizeof(AttnFp8Out) == 200, "AttnFp8Out ABI");
++
++__device__ __forceinline__ void fwht128_local(float (&v)[4], int lane) {
++    const float a = v[0] + v[1], b = v[0] - v[1], c = v[2] + v[3], d = v[2] - v[3];
++    v[0] = a + c; v[1] = b + d; v[2] = a - c; v[3] = b - d;
++#pragma unroll
++    for (int m = 1; m < 32; m <<= 1) {
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const float o = __shfl_xor_sync(0xffffffffu, v[j], m);
++            v[j] = (lane & m) ? o - v[j] : v[j] + o;
++        }
++    }
++}
++
++__device__ __forceinline__ uint32_t cvt_e4m3x4_local(float a, float b, float c, float d) {
++    uint16_t lo, hi;
++    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(lo) : "f"(b), "f"(a));
++    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(hi) : "f"(d), "f"(c));
++    return (uint32_t)lo | ((uint32_t)hi << 16);
++}
++
+ }  // namespace dsv41_attn_pf_v4
+ 
+-// R4 P3c: Exact BF16 BMQ=64 CSA2 prefill attention (1x raw + cp16 + bank-conflict-free S_red[4][4] + all-4-ds softmax + per-hg bar.sync).
+-extern "C" __global__ void __launch_bounds__(dsv41_attn_pf::NT, 1) dsv41_attn_pf_bmq64_v4(
++// R4 P3c / R5 fused FP8 epilogue: Exact BF16 BMQ=64 CSA2 prefill attention.
++template <bool FUSE_FP8>
++__device__ __forceinline__ void dsv41_attn_pf_bmq64_v4_body(
+     const __nv_bfloat16* __restrict__ Q,
+     const uint8_t* __restrict__ CV, const uint8_t* __restrict__ CSC, long long cvs, long long css,
+     const int* __restrict__ TOK, long long t_stride, const int* __restrict__ CNT,
+@@ -453,11 +483,13 @@
+     const int* __restrict__ LO, const int* __restrict__ POS,
+     const float* __restrict__ SINK, const float* __restrict__ CS, long long cs_stride,
+     __nv_bfloat16* __restrict__ OUT,
+-    const int* __restrict__ PT, int psh, int ring, int comp, int hg_out, int OR) {
++    const int* __restrict__ PT, int psh, int ring, int comp, int hg_out, int OR,
++    const dsv41_attn_pf_v4::AttnFp8Out* __restrict__ fp8) {
+     using namespace dsv41_attn_pf_v4;
+     extern __shared__ __align__(16) uint8_t sm[];
+     __shared__ int sh_prow[2][KT];
+     __shared__ uint32_t sh_ok[2];
++    __shared__ float sh_amax[NHG][2][4];
+ 
+     const int r = blockIdx.x, tid = threadIdx.x;
+     const int warp = tid >> 5, lane = tid & 31;
+@@ -689,23 +721,131 @@
+     bar_hg(hg);
+     const float sc0 = alpha_sm[hg * 16 + g], sc1 = alpha_sm[hg * 16 + g + 8];
+     const int h0 = hg * 16 + g, h1 = h0 + 8;
+-    const long long dst_h0 = ((long long)(h0 / hg_out) * OR + r) * hg_out + (h0 % hg_out);
+-    const long long dst_h1 = ((long long)(h1 / hg_out) * OR + r) * hg_out + (h1 % hg_out);
+-    __nv_bfloat16* O0 = OUT + dst_h0 * D + ds * 128;
+-    __nv_bfloat16* O1 = OUT + dst_h1 * D + ds * 128;
+-#pragma unroll
+-    for (int nt = 0; nt < 16; ++nt) {
+-        float v0 = o_acc[nt][0] * sc0, v1 = o_acc[nt][1] * sc0;
+-        float v2 = o_acc[nt][2] * sc1, v3 = o_acc[nt][3] * sc1;
+-        if (ds == 3 && nt >= 8) {
+-            const int rp = (nt - 8) * 4 + t;
+-            const float* csrow = CS + (long long)pos * cs_stride;
+-            const float cv = csrow[rp], sv = csrow[32 + rp];
+-            const float ne0 = v0 * cv + v1 * sv, no0 = v1 * cv - v0 * sv;
+-            const float ne1 = v2 * cv + v3 * sv, no1 = v3 * cv - v2 * sv;
+-            v0 = ne0; v1 = no0; v2 = ne1; v3 = no1;
++    if constexpr (!FUSE_FP8) {
++        const long long dst_h0 = ((long long)(h0 / hg_out) * OR + r) * hg_out + (h0 % hg_out);
++        const long long dst_h1 = ((long long)(h1 / hg_out) * OR + r) * hg_out + (h1 % hg_out);
++        __nv_bfloat16* O0 = OUT + dst_h0 * D + ds * 128;
++        __nv_bfloat16* O1 = OUT + dst_h1 * D + ds * 128;
++#pragma unroll
++        for (int nt = 0; nt < 16; ++nt) {
++            float v0 = o_acc[nt][0] * sc0, v1 = o_acc[nt][1] * sc0;
++            float v2 = o_acc[nt][2] * sc1, v3 = o_acc[nt][3] * sc1;
++            if (ds == 3 && nt >= 8) {
++                const int rp = (nt - 8) * 4 + t;
++                const float* csrow = CS + (long long)pos * cs_stride;
++                const float cv = csrow[rp], sv = csrow[32 + rp];
++                const float ne0 = v0 * cv + v1 * sv, no0 = v1 * cv - v0 * sv;
++                const float ne1 = v2 * cv + v3 * sv, no1 = v3 * cv - v2 * sv;
++                v0 = ne0; v1 = no0; v2 = ne1; v3 = no1;
++            }
++            *reinterpret_cast<__nv_bfloat162*>(O0 + nt * 8 + 2 * t) = __floats2bfloat162_rn(v0, v1);
++            *reinterpret_cast<__nv_bfloat162*>(O1 + nt * 8 + 2 * t) = __floats2bfloat162_rn(v2, v3);
++        }
++    } else {
++        // Fused rot_in (suh + fwht128 + fp16) + k16-permuted E4M3 quant directly into wo_a.{0..7} scratch.
++        // Reuses sm[0..65535] (completely free after final KV loop bar.sync). Bit-identical to L.o -> rot_quant_e4m3_batch8!
++        constexpr float HAD_SCALE = 0.08838834764831845f;
++        __nv_bfloat16* eb = reinterpret_cast<__nv_bfloat16*>(sm);
++        half* eh = reinterpret_cast<half*>(sm);
++        __nv_bfloat16* O0 = eb + h0 * D + ds * 128;
++        __nv_bfloat16* O1 = eb + h1 * D + ds * 128;
++#pragma unroll
++        for (int nt = 0; nt < 16; ++nt) {
++            float v0 = o_acc[nt][0] * sc0, v1 = o_acc[nt][1] * sc0;
++            float v2 = o_acc[nt][2] * sc1, v3 = o_acc[nt][3] * sc1;
++            if (ds == 3 && nt >= 8) {
++                const int rp = (nt - 8) * 4 + t;
++                const float* csrow = CS + (long long)pos * cs_stride;
++                const float cv = csrow[rp], sv = csrow[32 + rp];
++                const float ne0 = v0 * cv + v1 * sv, no0 = v1 * cv - v0 * sv;
++                const float ne1 = v2 * cv + v3 * sv, no1 = v3 * cv - v2 * sv;
++                v0 = ne0; v1 = no0; v2 = ne1; v3 = no1;
++            }
++            *reinterpret_cast<__nv_bfloat162*>(O0 + nt * 8 + 2 * t) = __floats2bfloat162_rn(v0, v1);
++            *reinterpret_cast<__nv_bfloat162*>(O1 + nt * 8 + 2 * t) = __floats2bfloat162_rn(v2, v3);
++        }
++        bar_hg(hg);
++#pragma unroll
++        for (int sg = 0; sg < 2; ++sg) {
++            const int gi = hg * 2 + sg;
++            const half* suh = fp8->suh[gi];
++            float amax = 0.0f;
++#pragma unroll
++            for (int hh = 0; hh < 8; ++hh) {
++                const int h = gi * 8 + hh;
++                const int col = hh * D + ds * 128 + 4 * lane;
++                const uint2 u = *reinterpret_cast<const uint2*>(eb + h * D + ds * 128 + 4 * lane);
++                const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
++                const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
++                const uint2 su = __ldg(reinterpret_cast<const uint2*>(suh + col));
++                const float2 sa = __half22float2(*reinterpret_cast<const half2*>(&su.x));
++                const float2 sb = __half22float2(*reinterpret_cast<const half2*>(&su.y));
++                float v[4] = { a.x * sa.x, a.y * sa.y, b.x * sb.x, b.y * sb.y };
++                fwht128_local(v, lane);
++                const half2 h0v = __floats2half2_rn(v[0] * HAD_SCALE, v[1] * HAD_SCALE);
++                const half2 h1v = __floats2half2_rn(v[2] * HAD_SCALE, v[3] * HAD_SCALE);
++                uint2 hu;
++                hu.x = *reinterpret_cast<const uint32_t*>(&h0v);
++                hu.y = *reinterpret_cast<const uint32_t*>(&h1v);
++                *reinterpret_cast<uint2*>(eh + h * D + ds * 128 + 4 * lane) = hu;
++                const float2 f0 = __half22float2(h0v);
++                const float2 f1 = __half22float2(h1v);
++                amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y))));
++            }
++#pragma unroll
++            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
++            if (lane == 0) sh_amax[hg][sg][ds] = amax;
++        }
++        bar_hg(hg);
++        const int q = lane & 3, base = lane & ~3;
++#pragma unroll
++        for (int sg = 0; sg < 2; ++sg) {
++            const int gi = hg * 2 + sg;
++            const float m = fmaxf(fmaxf(sh_amax[hg][sg][0], sh_amax[hg][sg][1]),
++                                  fmaxf(sh_amax[hg][sg][2], sh_amax[hg][sg][3]));
++            const float sc = fmaxf(m, 1e-12f) / 448.0f;
++            const float inv_s = 1.0f / sc;
++            if (ds == 0 && lane == 0) fp8->xsc[gi][fp8->row0 + r] = sc;
++            uint8_t* orow = fp8->x8[gi] + (size_t)(fp8->row0 + r) * (8 * D);
++#pragma unroll
++            for (int hh = 0; hh < 8; ++hh) {
++                const int h = gi * 8 + hh;
++                const int col = hh * D + ds * 128 + 4 * lane;
++                const uint2 raw = *reinterpret_cast<const uint2*>(eh + h * D + ds * 128 + 4 * lane);
++                const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&raw.x));
++                const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&raw.y));
++                const uint32_t p = cvt_e4m3x4_local(f0.x * inv_s, f0.y * inv_s, f1.x * inv_s, f1.y * inv_s);
++                const uint32_t pa = __shfl_sync(0xffffffffu, p, base | (q >> 1));
++                const uint32_t pb = __shfl_sync(0xffffffffu, p, base | ((q >> 1) + 2));
++                *reinterpret_cast<uint32_t*>(orow + col) = (q & 1) ? __byte_perm(pa, pb, 0x7632) : __byte_perm(pa, pb, 0x5410);
++            }
+         }
+-        *reinterpret_cast<__nv_bfloat162*>(O0 + nt * 8 + 2 * t) = __floats2bfloat162_rn(v0, v1);
+-        *reinterpret_cast<__nv_bfloat162*>(O1 + nt * 8 + 2 * t) = __floats2bfloat162_rn(v2, v3);
+     }
+ }
++
++extern "C" __global__ void __launch_bounds__(dsv41_attn_pf::NT, 1) dsv41_attn_pf_bmq64_v4(
++    const __nv_bfloat16* __restrict__ Q,
++    const uint8_t* __restrict__ CV, const uint8_t* __restrict__ CSC, long long cvs, long long css,
++    const int* __restrict__ TOK, long long t_stride, const int* __restrict__ CNT,
++    const uint8_t* __restrict__ SV, const uint8_t* __restrict__ SSC, long long svs, long long sss,
++    const int* __restrict__ LO, const int* __restrict__ POS,
++    const float* __restrict__ SINK, const float* __restrict__ CS, long long cs_stride,
++    __nv_bfloat16* __restrict__ OUT,
++    const int* __restrict__ PT, int psh, int ring, int comp, int hg_out, int OR) {
++    dsv41_attn_pf_bmq64_v4_body<false>(Q, CV, CSC, cvs, css, TOK, t_stride, CNT, SV, SSC, svs, sss,
++                                       LO, POS, SINK, CS, cs_stride, OUT, PT, psh, ring, comp, hg_out, OR, nullptr);
++}
++
++extern "C" __global__ void __launch_bounds__(dsv41_attn_pf::NT, 1) dsv41_attn_pf_bmq64_v4_fp8(
++    const __nv_bfloat16* __restrict__ Q,
++    const uint8_t* __restrict__ CV, const uint8_t* __restrict__ CSC, long long cvs, long long css,
++    const int* __restrict__ TOK, long long t_stride, const int* __restrict__ CNT,
++    const uint8_t* __restrict__ SV, const uint8_t* __restrict__ SSC, long long svs, long long sss,
++    const int* __restrict__ LO, const int* __restrict__ POS,
++    const float* __restrict__ SINK, const float* __restrict__ CS, long long cs_stride,
++    __nv_bfloat16* __restrict__ OUT,
++    const int* __restrict__ PT, int psh, int ring, int comp, int hg_out, int OR,
++    const dsv41_attn_pf_v4::AttnFp8Out fp8) {
++    dsv41_attn_pf_bmq64_v4_body<true>(Q, CV, CSC, cvs, css, TOK, t_stride, CNT, SV, SSC, svs, sss,
++                                      LO, POS, SINK, CS, cs_stride, OUT, PT, psh, ring, comp, hg_out, OR, &fp8);
++}
+--- a/zig/kernels/cuda/deepseek_v41/pointwise.cu
++++ b/zig/kernels/cuda/deepseek_v41/pointwise.cu
+@@ -27,6 +27,19 @@
+     }
+ }
+ 
++// g [R, ldg], u [R, ldu], act [R, lda]; n columns a row (bf16 variant for shared expert DRAM reduction)
++extern "C" __global__ void __launch_bounds__(256) dsv41_swiglu_bf16_kernel(const __nv_bfloat16* __restrict__ g, long long ldg,
++                                                                           const __nv_bfloat16* __restrict__ u, long long ldu,
++                                                                           __nv_bfloat16* __restrict__ act, long long lda, int n, float limit) {
++    const int r = blockIdx.y;
++    for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < n; c += gridDim.x * blockDim.x) {
++        const float gv = __bfloat162float(g[r * ldg + c]);
++        const float uv = __bfloat162float(u[r * ldu + c]);
++        const float a = tf_common::silu(dsv41_pointwise::clamp_max(gv, limit));
++        act[r * lda + c] = __float2bfloat16_rn(a * dsv41_pointwise::clamp(uv, -limit, limit));
++    }
++}
++
+ __global__ void __launch_bounds__(256) add_kernel(float* __restrict__ out, const float* __restrict__ b, long long n) {
+     for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long long)gridDim.x * blockDim.x)
+         out[i] = out[i] + b[i];
+--- a/zig/kernels/cuda/exl3_block/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_block/exl3_experts.cu
+@@ -266,6 +266,32 @@
+     o[1] = __halves2bfloat162(__float2bfloat16_rn(__fadd_rn(a2, s.z)), __float2bfloat16_rn(__fadd_rn(a3, s.w)));
+ }
+ 
++// P2/R5: BF16-y and BF16-sy twin of combine_add_kernel (halves shared expert w2 output DRAM traffic).
++extern "C" __global__ void combine_add_bf16_sy_kernel(const __nv_bfloat16* __restrict__ y, const float* __restrict__ wts,
++                                                      const __nv_bfloat16* __restrict__ sy, __nv_bfloat16* __restrict__ out,
++                                                      int D, int slots) {
++    const int r = blockIdx.x;
++    const int d = (blockIdx.y * blockDim.x + threadIdx.x) * 4;
++    if (d >= D) return;
++    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
++    for (int k = 0; k < slots; ++k) {
++        const float w = wts[r * slots + k];
++        const uint2 u = *reinterpret_cast<const uint2*>(y + ((size_t)r * slots + k) * D + d);
++        const float2 p0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
++        const float2 p1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
++        a0 = fmaf(w, p0.x, a0);
++        a1 = fmaf(w, p0.y, a1);
++        a2 = fmaf(w, p1.x, a2);
++        a3 = fmaf(w, p1.y, a3);
++    }
++    const uint2 su = *reinterpret_cast<const uint2*>(sy + (size_t)r * D + d);
++    const float2 s0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&su.x));
++    const float2 s1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&su.y));
++    __nv_bfloat162* o = reinterpret_cast<__nv_bfloat162*>(out + (size_t)r * D + d);
++    o[0] = __halves2bfloat162(__float2bfloat16_rn(__fadd_rn(a0, s0.x)), __float2bfloat16_rn(__fadd_rn(a1, s0.y)));
++    o[1] = __halves2bfloat162(__float2bfloat16_rn(__fadd_rn(a2, s1.x)), __float2bfloat16_rn(__fadd_rn(a3, s1.y)));
++}
++
+ // down_epilogue_kernel then combine_kernel in one launch, the same arithmetic in the same order (the same bits).
+ __device__ __forceinline__ void store_out(float* o, float v) { *o = v; }
+ __device__ __forceinline__ void store_out(__nv_bfloat16* o, float v) { *o = __float2bfloat16_rn(v); }
+--- a/zig/src/cuda/exl3_block_exl3.zig
++++ b/zig/src/cuda/exl3_block_exl3.zig
+@@ -141,6 +141,7 @@
+     combine: cuda.Function,
+     combine_add: cuda.Function,
+     combine_add_bf16: ?cuda.Function = null,
++    combine_add_bf16_sy: ?cuda.Function = null,
+     down_combine: [2]cuda.Function, // fp32, bf16 out
+     gm_gu: [gm_k2s.len][2][gu_tiles.len]Gm, // [k2][xm - 1][cfg]
+     gm_dn: [gm_k2s.len][dn_tiles.len]Gm,
+@@ -179,6 +180,7 @@
+         f.combine = try experts.function(up_sym.combine);
+         f.combine_add = try experts.function(up_sym.combine_add);
+         f.combine_add_bf16 = experts.function("combine_add_bf16_kernel") catch null;
++        f.combine_add_bf16_sy = experts.function("combine_add_bf16_sy_kernel") catch null;
+         f.down_combine = .{ try experts.function(up_sym.down_combine_f32), try experts.function(up_sym.down_combine_bf16) };
+         return f;
+     }
+@@ -514,6 +516,16 @@
+         var a: cuda.Args = .{};
+         for ([_]u64{ y, wts, sy, out }) |v| a.add(v);
+         for ([_]usize{ D, slots }) |v| a.add(int(v));
++        try go(f, o.s, .{ rows, (D / 4 + 255) / 256, 1 }, 256, 0, false, &a);
++    }
++
++    /// R5: combineAdd reading BF16 routed down output y AND BF16 shared expert output sy.
++    pub fn combineAddBf16Sy(o: Ops, y: u64, wts: u64, sy: u64, out: u64, rows: usize, D: usize, slots: usize) !void {
++        if (D % 4 != 0) return error.Shape;
++        const f = o.f.combine_add_bf16_sy orelse return error.Unsupported;
++        var a: cuda.Args = .{};
++        for ([_]u64{ y, wts, sy, out }) |v| a.add(v);
++        for ([_]usize{ D, slots }) |v| a.add(int(v));
+         try go(f, o.s, .{ rows, (D / 4 + 255) / 256, 1 }, 256, 0, false, &a);
+     }
+ 
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -127,6 +127,10 @@
+         if (k.ops.attn_pf_bmq64_v4) |pf4_fn| {
+             if (!try exl3.fitShared(pf4_fn, "dsv41_attn_pf_bmq64_v4", 88704, optin)) k.ops.attn_pf_bmq64_v4 = null;
+         }
++        k.ops.attn_pf_bmq64_v4_fp8 = m[30].function("dsv41_attn_pf_bmq64_v4_fp8") catch null;
++        if (k.ops.attn_pf_bmq64_v4_fp8) |pf4f_fn| {
++            if (!try exl3.fitShared(pf4f_fn, "dsv41_attn_pf_bmq64_v4_fp8", 88704, optin)) k.ops.attn_pf_bmq64_v4_fp8 = null;
++        }
+         k.sms = @intCast(try ctx.attribute(.multiprocessor_count));
+         try k.loadLin2(d, blk: {
+             var lm = try dense.lin2ModeWk(env("TF_DSV41_LIN2"), env("TF_DSV41_LIN2_PF"), env("TF_DSV41_LIN2_WK"));
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -32,6 +32,7 @@
+     attn_pf_bmq64: ?cuda.Function = null,
+     /// R4 P3c: exact BF16 BMQ=64 with 1x raw + cp16 + conflict-free S_red[4][4] + all-4-ds softmax + per-hg bar.sync
+     attn_pf_bmq64_v4: ?cuda.Function = null,
++    attn_pf_bmq64_v4_fp8: ?cuda.Function = null,
+     mhc: [2][mhc.instances.len]cuda.Function, // [tail][instance]
+     mhc_coef: cuda.Function,
+     mhc_proj_coef: cuda.Function,
+@@ -60,6 +61,7 @@
+     /// 64-bit (fp32 value, 32-bit col) keys for C > 65536 (e.g. TP=1 V=129,280)
+     topk_keys_col32: ?cuda.Function = null,
+     swiglu: cuda.Function,
++    swiglu_bf16: ?cuda.Function = null,
+     add: cuda.Function,
+     add_bf16: cuda.Function,
+     kv_dense: cuda.Function,
+@@ -196,6 +198,7 @@
+         f.topk_keys_wide = try m_keys.function("_ZN15dsv41_topk_keys16topk_kernel_wideEPKfxiiPfPx");
+         f.topk_keys_col32 = m_keys.function("dsv41_topk_kernel_col32") catch null;
+         f.swiglu = try m_pw.function("_ZN15dsv41_pointwise13swiglu_kernelEPKfxS1_xPfxif");
++        f.swiglu_bf16 = m_pw.function("dsv41_swiglu_bf16_kernel") catch null;
+         f.add = try m_pw.function("_ZN15dsv41_pointwise10add_kernelEPfPKfx");
+         f.add_bf16 = try m_pw.function("_ZN15dsv41_pointwise15add_bf16_kernelEPKfS1_P13__nv_bfloat16x");
+         f.kv_dense = try m_kv.function("_ZN13dsv41_kvsplit12dense_kernelENS_9DenseArgsE");
+@@ -558,9 +561,69 @@
+         try o.go(f, .{ R, 1, 1 }, 512, if (use_v4) 88704 else 99200, null, &a);
+     }
+ 
++    pub const AttnFp8Out = extern struct {
++        suh: [8]u64 = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
++        x8: [8]u64 = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
++        xsc: [8]u64 = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
++        row0: c_int = 0,
++        _pad: c_int = 0,
++    };
++
++    comptime {
++        std.debug.assert(@sizeOf(AttnFp8Out) == 200);
++    }
++
++    /// R5: BMQ=64 prefill CSA2 attention v4 with fused wo_a.{0..7} rot_quant_e4m3 epilogue into pfd_fp8_scratch.
++    pub fn attnPfBmq64Fp8(o: Ops, q: u64, cv: u64, csc: u64, cvs: i64, css: i64, tok: u64, t_stride: i64, cnt: u64, sv: u64, ssc: u64, svs: i64, sss: i64, lo: u64, pos_ptr: u64, sink: u64, cs: u64, cs_stride: i64, out: u64, pt: u64, psh: c_int, ring: c_int, comp: c_int, hg_out: c_int, or_rows: c_int, R: usize, suh_ptrs: [8]u64) !void {
++        if (R == 0) return;
++        const f = o.f.attn_pf_bmq64_v4_fp8 orelse return o.attnPfBmq64(q, cv, csc, cvs, css, tok, t_stride, cnt, sv, ssc, svs, sss, lo, pos_ptr, sink, cs, cs_stride, out, pt, psh, ring, comp, hg_out, or_rows, R);
++        const K: usize = 4096;
++        const slice_x8 = (R * K + 255) & ~@as(usize, 255);
++        const slice_xsc = (R * @sizeOf(f32) + 255) & ~@as(usize, 255);
++        const base = try pfd_fp8_scratch.ensure(o.s.d, 8 * (slice_x8 + slice_xsc));
++        var fp8: AttnFp8Out = .{ .suh = suh_ptrs, .row0 = 0 };
++        for (0..8) |i| {
++            const off = i * (slice_x8 + slice_xsc);
++            fp8.x8[i] = base + off;
++            fp8.xsc[i] = base + off + slice_x8;
++        }
++        var a: cuda.Args = .{};
++        for ([_]u64{ q, cv, csc }) |v| a.add(v);
++        a.add(cvs);
++        a.add(css);
++        a.add(tok);
++        a.add(t_stride);
++        a.add(cnt);
++        a.add(sv);
++        a.add(ssc);
++        a.add(svs);
++        a.add(sss);
++        for ([_]u64{ lo, pos_ptr, sink, cs }) |v| a.add(v);
++        a.add(cs_stride);
++        a.add(out);
++        a.add(pt);
++        a.add(psh);
++        a.add(ring);
++        a.add(comp);
++        a.add(hg_out);
++        a.add(or_rows);
++        a.add(fp8);
++        try o.go(f, .{ R, 1, 1 }, 512, 88704, null, &a);
++        pfd_fp8_scratch.attn_fused_valid = true;
++        pfd_fp8_scratch.attn_fused_m = R;
++        pfd_fp8_scratch.attn_fused_k = K;
++        pfd_fp8_scratch.attn_fused_count = 8;
++        pfd_fp8_scratch.attn_fused_base = base;
++    }
++
+     const pfd_fp8_scratch = struct {
+         var buf: ?cuda.DeviceBuffer = null;
+         var cap: usize = 0;
++        var attn_fused_valid: bool = false;
++        var attn_fused_m: usize = 0;
++        var attn_fused_k: usize = 0;
++        var attn_fused_count: usize = 0;
++        var attn_fused_base: u64 = 0;
+ 
+         fn ensure(d: *const cuda.Driver, need: usize) !u64 {
+             if (buf) |*b| {
+@@ -568,6 +631,7 @@
+                 b.free();
+                 buf = null;
+                 cap = 0;
++                attn_fused_valid = false;
+             }
+             const alloc_bytes = @max(need, 16 * 1024 * 1024);
+             const b = try cuda.DeviceBuffer.alloc(d, alloc_bytes);
+@@ -633,6 +697,12 @@
+         const slice_x8 = (M * K + 255) & ~@as(usize, 255);
+         const slice_xsc = (M * @sizeOf(f32) + 255) & ~@as(usize, 255);
+         const base = try pfd_fp8_scratch.ensure(o.s.d, count * (slice_x8 + slice_xsc));
++        const skip_rq = pfd_fp8_scratch.attn_fused_valid and
++            pfd_fp8_scratch.attn_fused_base == base and
++            pfd_fp8_scratch.attn_fused_m == M and
++            pfd_fp8_scratch.attn_fused_k == K and
++            pfd_fp8_scratch.attn_fused_count == count;
++        pfd_fp8_scratch.attn_fused_valid = false;
+         var rq2 = rq;
+         var ba2 = ba;
+         for (0..count) |i| {
+@@ -642,9 +712,11 @@
+             ba2.x8[i] = base + off;
+             ba2.xsc[i] = base + off + slice_x8;
+         }
+-        var qargs: cuda.Args = .{};
+-        qargs.add(rq2);
+-        try o.go(rqfn, .{ M, count, 1 }, 256, @intCast(K * 2), null, &qargs);
++        if (!skip_rq) {
++            var qargs: cuda.Args = .{};
++            qargs.add(rq2);
++            try o.go(rqfn, .{ M, count, 1 }, 256, @intCast(K * 2), null, &qargs);
++        }
+         const bm: usize = if (use_bm256) 256 else 128;
+         const tpg: usize = ((M + bm - 1) / bm) * (N >> 7);
+         ba2.tiles_per_g = @intCast(tpg);
+@@ -668,6 +740,7 @@
+                 const x8_bytes = (M * K + 255) & ~@as(usize, 255);
+                 const xsc_bytes = M * @sizeOf(f32);
+                 const base = try pfd_fp8_scratch.ensure(o.s.d, x8_bytes + xsc_bytes);
++                pfd_fp8_scratch.attn_fused_valid = false;
+                 const x8_ptr = base;
+                 const xsc_ptr = base + x8_bytes;
+                 var qargs: cuda.Args = .{};
+@@ -711,6 +784,7 @@
+                 const x8_bytes = (M * K + 255) & ~@as(usize, 255);
+                 const xsc_bytes = M * @sizeOf(f32);
+                 const base = try pfd_fp8_scratch.ensure(o.s.d, x8_bytes + xsc_bytes);
++                pfd_fp8_scratch.attn_fused_valid = false;
+                 const x8_ptr = base;
+                 const xsc_ptr = base + x8_bytes;
+                 var qargs: cuda.Args = .{};
+@@ -725,8 +799,15 @@
+                 var fargs: cuda.Args = .{};
+                 fargs.add(a8);
+                 fargs.add(xsc_ptr);
+-                const smem_b: u32 = if (k2 == 10) 43008 else 45056;
+-                try o.go(ffn, .{ ((M + 127) / 128) * (N >> 7), 1, 1 }, 256, smem_b, null, &fargs);
++                const w3m = pfd_fp8_scratch.w3Mode();
++                if (k2 == 10 and w3m == 2 and M >= 256 and o.f.pfd_fp8_bm256[@intFromBool(lanes)] != null) {
++                    try o.go(o.f.pfd_fp8_bm256[@intFromBool(lanes)].?, .{ ((M + 255) / 256) * (N >> 7), 1, 1 }, 512, 80896, null, &fargs);
++                } else {
++                    const use_w3 = (k2 == 10 and w3m == 1 and o.f.pfd_fp8_w3[@intFromBool(lanes)] != null);
++                    const smem_b: u32 = if (use_w3) 48128 else if (k2 == 10) 43008 else 45056;
++                    const kf = if (use_w3) o.f.pfd_fp8_w3[@intFromBool(lanes)].? else ffn;
++                    try o.go(kf, .{ ((M + 127) / 128) * (N >> 7), 1, 1 }, 256, smem_b, null, &fargs);
++                }
+                 return;
+             };
+         }
+@@ -812,6 +893,21 @@
+         try o.go(o.f.swiglu, .{ @min((n + 255) / 256, 64), rows, 1 }, 256, 0, null, &args);
+     }
+ 
++    /// R5: BF16 twin of swiglu for TF_DSV41_PF_SH_BF16.
++    pub fn swigluBf16(o: Ops, g: u64, ldg: usize, u: u64, ldu: usize, act: u64, lda: usize, rows: usize, n: usize, limit: f32) !void {
++        const f = o.f.swiglu_bf16 orelse return error.Unsupported;
++        var args: cuda.Args = .{};
++        args.add(g);
++        args.add(@as(i64, @intCast(ldg)));
++        args.add(u);
++        args.add(@as(i64, @intCast(ldu)));
++        args.add(act);
++        args.add(@as(i64, @intCast(lda)));
++        args.add(@as(c_int, @intCast(n)));
++        args.add(limit);
++        try o.go(f, .{ @min((n + 255) / 256, 64), rows, 1 }, 256, 0, null, &args);
++    }
++
+     /// out += b over n fp32 elements (prefill_moe.forward: the routed partial plus the shared expert's).
+     pub fn addInto(o: Ops, out: u64, b: u64, n: usize) !void {
+         var args: cuda.Args = .{};
+--- a/zig/src/families/deepseek_v41/kernels_replay_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+@@ -358,6 +358,14 @@
+     const q = try c.tensor(0);
+     const R = try dim(q, 0);
+     const pt = try c.ptrOrNull(18);
++    if (try c.opt(24)) |suh_arg| {
++        const suhs = switch (suh_arg) { .list => |l| l, else => return error.WrongArgument };
++        if (suhs.len != 8) return error.WrongArgument;
++        var sp: [8]u64 = undefined;
++        for (0..8) |i| sp[i] = switch (suhs[i]) { .tensor => |t| t.ptr, else => return error.WrongArgument };
++        try o.attnPfBmq64Fp8(q.ptr, try c.ptr(1), try c.ptr(2), try c.int(3), try c.int(4), try c.ptr(5), try c.int(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.int(10), try c.int(11), try c.ptr(12), try c.ptr(13), try c.ptr(14), try c.ptr(15), try c.int(16), try c.ptr(17), pt, @intCast(try c.int(19)), @intCast(try c.int(20)), @intFromBool(try c.boolean(21, false)), @intCast(try c.int(22)), @intCast(try c.int(23)), R, sp);
++        return true;
++    }
+     try o.attnPfBmq64(q.ptr, try c.ptr(1), try c.ptr(2), try c.int(3), try c.int(4), try c.ptr(5), try c.int(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.int(10), try c.int(11), try c.ptr(12), try c.ptr(13), try c.ptr(14), try c.ptr(15), try c.int(16), try c.ptr(17), pt, @intCast(try c.int(19)), @intCast(try c.int(20)), @intFromBool(try c.boolean(21, false)), @intCast(try c.int(22)), @intCast(try c.int(23)), R);
+     return true;
+ }
+--- a/zig/src/families/deepseek_v41/kernels_replay_experts.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_experts.zig
+@@ -231,10 +231,13 @@
+     if (is(func, "combine_add")) {
+         const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "y", "wts", "sy", "out", "rows", "D", "slots" } };
+         const y = try c.tensor(0);
+-        if (y.dtype == .bf16) {
+-            try o.combineAddBf16(y.ptr, try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.usz(4), try c.usz(5), try c.usz(6));
++        const sy = try c.tensor(2);
++        if (y.dtype == .bf16 and sy.dtype == .bf16) {
++            try o.combineAddBf16Sy(y.ptr, try c.ptr(1), sy.ptr, try c.ptr(3), try c.usz(4), try c.usz(5), try c.usz(6));
++        } else if (y.dtype == .bf16) {
++            try o.combineAddBf16(y.ptr, try c.ptr(1), sy.ptr, try c.ptr(3), try c.usz(4), try c.usz(5), try c.usz(6));
+         } else {
+-            try o.combineAdd(y.ptr, try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.usz(4), try c.usz(5), try c.usz(6));
++            try o.combineAdd(y.ptr, try c.ptr(1), sy.ptr, try c.ptr(3), try c.usz(4), try c.usz(5), try c.usz(6));
+         }
+         return true;
+     }
+--- a/zig/src/families/deepseek_v41/forward_prefill_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+@@ -261,10 +261,13 @@
+         return r.kernels.experts(r.stream).gmPlan(masked, P, Et, bm, t[0], t[1], t[2], t[3], t[4]);
+     }
+     if (eql(u8, step, "swiglu")) {
+-        // the shared expert's silu(min(g, limit)) * clamp(u, +-limit), fp32
++        // the shared expert's silu(min(g, limit)) * clamp(u, +-limit), fp32 or bf16 (R5 TF_DSV41_PF_SH_BF16)
+         const g = x[0].arg.t;
+         const u = x[1].arg.t;
+         const act = x[2].arg.t;
++        if (g.dt == .bf16 and u.dt == .bf16 and act.dt == .bf16) {
++            return k.swigluBf16(try r.tensorAddr(g), ld(g), try r.tensorAddr(u), ld(u), try r.tensorAddr(act), ld(act), dim(g, 0), dim(g, 1), @floatCast(x[3].arg.f));
++        }
+         return k.swiglu(try r.tensorAddr(g), ld(g), try r.tensorAddr(u), ld(u), try r.tensorAddr(act), ld(act), dim(g, 0), dim(g, 1), @floatCast(x[3].arg.f));
+     }
+     if (eql(u8, step, "moe_sum")) {
+--- a/zig/src/families/deepseek_v41/block_prefill_attn.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+@@ -226,6 +226,39 @@
+     const core_q = if (pf_heads.padded(H)) try pf_heads.query(e, q, hd) else q;
+     const hg = @divExact(H, groups);
+     const o = try e.buf("L.o", .{}, .bf16, &.{ groups, n, hg * hd });
++    const ol: i64 = e.cfg.o_lora;
++    const gk = hg * hd;
++    const k = s.pieces();
++    const envBool = struct {
++        fn get(name: [*:0]const u8) bool {
++            const v = @import("std").c.getenv(name) orelse return false;
++            return @import("std").mem.eql(u8, @import("std").mem.span(v), "1");
++        }
++    }.get;
++    const want_attn_fuse = envBool("TF_DSV41_PF_ATTN_FUSE_FP8") and
++        envBool("TF_DSV41_PF_ATTN_CUDA") and
++        envBool("TF_DSV41_PF_ATTN_V4") and
++        envBool("TF_DSV41_PF_WOA_BATCH") and
++        s.multi == null and k == 1 and !pf_heads.padded(H) and groups == 8 and
++        e.o.pfd != null and e.o.format != .release_fp8 and
++        n >= 128 and gk == 4096 and @rem(ol, 128) == 0;
++    var fuse_suh_buf: [8]Arg = undefined;
++    var fuse_ok = want_attn_fuse;
++    if (fuse_ok) {
++        var gck: i64 = 0;
++        while (gck < 8) : (gck += 1) {
++            const wg = try e.fmt("L{d}.attn.wo_a.{d}", .{ L, gck });
++            if (e.w.plain(wg) or (try e.w.k2(wg)) != 10) {
++                fuse_ok = false;
++                break;
++            }
++            fuse_suh_buf[@intCast(gck)] = try e.weight("{s}.suh", .{wg}, .f16, &.{gk});
++        }
++    }
++    if (fuse_ok) e.pf_attn_fuse_suh = try e.a.dupe(Arg, &fuse_suh_buf);
++    defer if (fuse_ok) {
++        e.pf_attn_fuse_suh = null;
++    };
+     if (s.multi) |segs| {
+         for (segs, 0..) |sp, j| {
+             try s.enter(sp, j);
+@@ -234,10 +267,7 @@
+         try s.leave(n);
+     } else try s.core(L, core_q, kv, cproj, own_kv, indexer, o, n);
+     // _out_pf: each wo_a group's GEMM over its contiguous slice into its columns of z, then wo_b (bf16 partial)
+-    const ol: i64 = e.cfg.o_lora;
+-    const gk = hg * hd;
+     const z: Out = .{ .role = .{ .buf = "L.z" }, .dt = .bf16, .stride = groups * ol };
+-    const k = s.pieces();
+     if (k == 1) {
+         const dense = @import("cuda").qlinear.block.dense;
+         const woa0 = try e.fmt("L{d}.attn.wo_a.0", .{L});
+@@ -374,16 +404,30 @@
+     const use_pf_attn_cuda = (@import("sys").environment.read(bool, "TF_DSV41_PF_ATTN_CUDA", false) catch false) and
+         H == 64 and kt == 32 and W == 128 and hd == 512 and s.ring > 0 and (s.ring & (s.ring - 1)) == 0;
+     if (use_pf_attn_cuda) {
+-        try e.ext("tf_dsv41_attn_pf_v1.run", &.{
+-            q_view,                  cv,                      cs,
+-            .{ .i = cv.t.stride[0] }, .{ .i = cs.t.stride[0] }, tok,
+-            .{ .i = t_stride },      cnt,                     rows[0],
+-            rows[1],                 .{ .i = 576 },           .{ .i = 8 },
+-            lo,                      try pos(e),              sink,
+-            try e.ropeTable(),       .{ .i = 64 },            out_view,
+-            fpg.pt,                  .{ .i = fpg.psh },       .{ .i = s.ring },
+-            .{ .b = ratio > 0 },     .{ .i = hg },            .{ .i = total },
+-        });
++        if (e.pf_attn_fuse_suh) |suhl| {
++            try e.ext("tf_dsv41_attn_pf_v1.run", &.{
++                q_view,                  cv,                      cs,
++                .{ .i = cv.t.stride[0] }, .{ .i = cs.t.stride[0] }, tok,
++                .{ .i = t_stride },      cnt,                     rows[0],
++                rows[1],                 .{ .i = 576 },           .{ .i = 8 },
++                lo,                      try pos(e),              sink,
++                try e.ropeTable(),       .{ .i = 64 },            out_view,
++                fpg.pt,                  .{ .i = fpg.psh },       .{ .i = s.ring },
++                .{ .b = ratio > 0 },     .{ .i = hg },            .{ .i = total },
++                .{ .list = suhl },
++            });
++        } else {
++            try e.ext("tf_dsv41_attn_pf_v1.run", &.{
++                q_view,                  cv,                      cs,
++                .{ .i = cv.t.stride[0] }, .{ .i = cs.t.stride[0] }, tok,
++                .{ .i = t_stride },      cnt,                     rows[0],
++                rows[1],                 .{ .i = 576 },           .{ .i = 8 },
++                lo,                      try pos(e),              sink,
++                try e.ropeTable(),       .{ .i = 64 },            out_view,
++                fpg.pt,                  .{ .i = fpg.psh },       .{ .i = s.ring },
++                .{ .b = ratio > 0 },     .{ .i = hg },            .{ .i = total },
++            });
++        }
+     } else {
+         try e.triton("_fused", .{ n, @divExact(H, bmq), 1 }, &.{
+             .{ .name = "Q", .arg = q_view },
+--- a/zig/src/families/deepseek_v41/block_prefill_moe.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+@@ -209,11 +209,16 @@
+     const routed = try prepareRouted(e, y, w6, n, D, topk);
+     const k: i64 = if (e.cfg.shared_experts > 0 and n == seg_rows and part.t.role == .buf and std.mem.eql(u8, part.t.role.buf, "L.moe16")) s.pieces() else 1;
+     if (k > 1) {
++        const sh_bf16 = blk: {
++            const v = std.c.getenv("TF_DSV41_PF_SH_BF16") orelse break :blk false;
++            break :blk std.mem.eql(u8, std.mem.span(v), "1");
++        } and use_y_bf16;
++        const sh_dt: calls.Dt = if (sh_bf16) .bf16 else .f32;
+         const sh = try e.fmt("{s}.shared.0", .{pre});
+-        const g = try e.buf("L.sh.g", .{}, .f32, &.{ n, I });
+-        const u = try e.buf("L.sh.u", .{}, .f32, &.{ n, I });
+-        const act = try e.buf("L.sh.act", .{}, .f32, &.{ n, I });
+-        const sy = try e.buf("L.sh.y", .{}, .f32, &.{ n, D });
++        const g = try e.buf("L.sh.g", .{}, sh_dt, &.{ n, I });
++        const u = try e.buf("L.sh.u", .{}, sh_dt, &.{ n, I });
++        const act = try e.buf("L.sh.act", .{}, sh_dt, &.{ n, I });
++        const sy = try e.buf("L.sh.y", .{}, sh_dt, &.{ n, D });
+         const gath = try s.recv("moe");
+         var p: i64 = 0;
+         while (p < k) : (p += 1) {
+@@ -221,10 +226,10 @@
+             const m = r[1] - r[0];
+             e.n = m;
+             const xr = try rowsOf(e, x, .bf16, r[0], m, D);
+-            const gr = try rowsOf(e, g, .f32, r[0], m, I);
+-            const ur = try rowsOf(e, u, .f32, r[0], m, I);
+-            const ar = try rowsOf(e, act, .f32, r[0], m, I);
+-            const yr = try rowsOf(e, sy, .f32, r[0], m, D);
++            const gr = try rowsOf(e, g, sh_dt, r[0], m, I);
++            const ur = try rowsOf(e, u, sh_dt, r[0], m, I);
++            const ar = try rowsOf(e, act, sh_dt, r[0], m, I);
++            const yr = try rowsOf(e, sy, sh_dt, r[0], m, D);
+             try s.proj(try e.fmt("{s}.w1", .{sh}), .stored, xr, D, I, gr);
+             try s.proj(try e.fmt("{s}.w3", .{sh}), .stored, xr, D, I, ur);
+             try e.glue("swiglu", &.{ gr, ur, ar, .{ .f = lim } });
+@@ -251,11 +256,16 @@
+         return;
+     }
+     if (e.cfg.shared_experts > 0) {
++        const sh_bf16 = blk: {
++            const v = std.c.getenv("TF_DSV41_PF_SH_BF16") orelse break :blk false;
++            break :blk std.mem.eql(u8, std.mem.span(v), "1");
++        } and use_y_bf16;
++        const sh_dt: calls.Dt = if (sh_bf16) .bf16 else .f32;
+         const sh = try e.fmt("{s}.shared.0", .{pre});
+-        const g = try e.buf("L.sh.g", .{}, .f32, &.{ n, I });
+-        const u = try e.buf("L.sh.u", .{}, .f32, &.{ n, I });
+-        const act = try e.buf("L.sh.act", .{}, .f32, &.{ n, I });
+-        const sy = try e.buf("L.sh.y", .{}, .f32, &.{ n, D });
++        const g = try e.buf("L.sh.g", .{}, sh_dt, &.{ n, I });
++        const u = try e.buf("L.sh.u", .{}, sh_dt, &.{ n, I });
++        const act = try e.buf("L.sh.act", .{}, sh_dt, &.{ n, I });
++        const sy = try e.buf("L.sh.y", .{}, sh_dt, &.{ n, D });
+         try s.proj(try e.fmt("{s}.w1", .{sh}), .stored, x, D, I, g);
+         try s.proj(try e.fmt("{s}.w3", .{sh}), .stored, x, D, I, u);
+         try e.glue("swiglu", &.{ g, u, act, .{ .f = lim } });

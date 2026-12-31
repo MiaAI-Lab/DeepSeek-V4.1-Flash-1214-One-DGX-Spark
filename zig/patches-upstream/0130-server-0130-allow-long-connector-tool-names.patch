@@ -1,0 +1,66 @@
+Subject: [PATCH] server: 0130 allow long MCP/connector tool names up to 256 chars in deepseek_request
+
+Relaxes deepseek_request.zig tool name validation from 1-64 [A-Za-z0-9_-] to
+1-256 [A-Za-z0-9_.:/-] so Paperclip/MCP agent frameworks with long prefixed
+connector tool names work while keeping DSML/JSON delimiters forbidden (Issue #10).
+
+diff --git a/zig/src/server/deepseek_request.zig b/zig/src/server/deepseek_request.zig
+index 5f6ee4a0..2b36ea45 100644
+--- a/zig/src/server/deepseek_request.zig
++++ b/zig/src/server/deepseek_request.zig
+@@ -8,8 +8,8 @@ fn string(v: ?json.Value) bool {
+ }
+ 
+ fn name(v: ?json.Value) bool {
+-    if (!string(v) or v.?.string.len == 0 or v.?.string.len > 64) return false;
+-    for (v.?.string) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return false;
++    if (!string(v) or v.?.string.len == 0 or v.?.string.len > 256) return false;
++    for (v.?.string) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-' and c != '.' and c != ':' and c != '/') return false;
+     return true;
+ }
+ 
+@@ -41,7 +41,7 @@ fn tools(cx: *errors.Cx, value: ?json.Value) errors.Refused!void {
+         const kind = tool.get("type");
+         const f = tool.get("function");
+         if (!string(kind) or !std.mem.eql(u8, kind.?.string, "function") or f == null or f.? != .object or !name(f.?.get("name")))
+-            return cx.refuse("tools must contain function objects with a 1-64 character alphanumeric, underscore or hyphen name");
++            return cx.refuse("tools must contain function objects with a 1-256 character name using letters, digits, _, -, ., :, or /");
+     }
+ }
+ 
+@@ -49,3 +49,23 @@ pub fn active(cx: *errors.Cx, value: ?json.Value, choice: ?json.Value) errors.Re
+     try tools(cx, value);
+     return @import("tool_specs.zig").active(cx, value, choice);
+ }
++
++test "deepseek_request: accepts long MCP/connector tool names with dots, colons, and slashes" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var cx: errors.Cx = .{ .a = a };
++    const long_name = "connector.mcp:paperclip_agent/workspace.very_long_tool_name_exceeding_sixty_four_characters_total_1234567890";
++    try std.testing.expect(long_name.len > 64 and long_name.len <= 256);
++    const raw = try std.fmt.allocPrint(a, "[{{\"type\":\"function\",\"function\":{{\"name\":\"{s}\",\"parameters\":{{}}}}}}]", .{long_name});
++    const parsed = (try json.parse(a, raw)).ok;
++    const got = try active(&cx, parsed, null);
++    try std.testing.expectEqual(@as(usize, 1), got.len);
++
++    // Still refuses quotes, angle brackets, whitespace, empty, or >256 chars.
++    for ([_][]const u8{ "", "bad name", "bad<name>", "bad\"name" }) |bad| {
++        try std.testing.expect(!name(.{ .string = bad }));
++    }
++    var too_long: [257]u8 = @splat('a');
++    try std.testing.expect(!name(.{ .string = &too_long }));
++}
+diff --git a/zig/src/server/root.zig b/zig/src/server/root.zig
+index ff3a64a9..8eaa8b26 100644
+--- a/zig/src/server/root.zig
++++ b/zig/src/server/root.zig
+@@ -225,6 +225,7 @@ test {
+     _ = @import("tool_id_key.zig");
+     _ = @import("engine_refusal_test.zig");
+     _ = @import("stream_dsml_test.zig");
++    _ = @import("deepseek_request.zig");
+     _ = @import("tool_nonfinite_text_test.zig");
+     _ = @import("tool_schema_names_test.zig");
+     _ = @import("tool_cut_test.zig");

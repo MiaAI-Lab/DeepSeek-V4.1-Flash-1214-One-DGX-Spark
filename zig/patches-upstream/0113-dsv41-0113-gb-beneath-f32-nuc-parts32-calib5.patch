@@ -1,0 +1,193 @@
+--- a/zig/kernels/cuda/deepseek_v41/sampling.cu
++++ b/zig/kernels/cuda/deepseek_v41/sampling.cu
+@@ -243,6 +243,30 @@
+ constexpr unsigned long long EMC_ACC_SALT   = 0x517CC1B727220A95ull;
+ constexpr unsigned long long EMC_RES_SALT   = 0x94D049BB133111EBull;
+ 
++// Provably conservative FP32-only fast-skip for sm_121 (1:64 FP64 rate).
++// Returns true ONLY when exact FP64 (x - log(-log(u))) < bound is strictly guaranteed.
++__device__ __forceinline__ bool gb_beneath_f32(float bound_f, float vf, float inv_ttf, double tt, unsigned long long base, unsigned long long id) {
++    if (!(tt >= 1e-2 && fabsf(vf) <= 1e4f && fabsf(bound_f) <= 1e3f)) return false;
++    const float xf = vf * inv_ttf;
++    if (!(fabsf(xf) <= 1e3f)) return false;
++    const float d_lo = bound_f - xf - 0.01f;
++    if (!(d_lo >= 0.0f)) return false;
++    if (d_lo >= 38.0f) return true;
++    const unsigned long long h = gb_mix(base ^ id);
++    // Strict upper bound on gb_uniform(base, id) = (h>>11)*2^-53 + 2^-54 <= (h>>40 + 2)*2^-24
++    const float u_hi = (float)(unsigned int)(h >> 40) * 0x1p-24f + 0x1p-23f;
++    if (d_lo >= 16.0f) return u_hi < 0.999999f;
++    if (d_lo >= 10.0f) return u_hi < 0.99995f;
++    if (d_lo >= 6.0f)  return u_hi < 0.997f;
++    if (d_lo >= 4.0f)  return u_hi < 0.98f;
++    if (d_lo >= 3.0f)  return u_hi < 0.95f;
++    if (d_lo >= 2.0f)  return u_hi < 0.86f;
++    if (d_lo >= 1.5f)  return u_hi < 0.78f;
++    if (d_lo >= 1.0f)  return u_hi < 0.69f;
++    if (d_lo >= 0.5f)  return u_hi < 0.54f;
++    return u_hi < 0.36f;
++}
++
+ __device__ __forceinline__ double emc_lookup_q(const int* __restrict__ qids, const double* __restrict__ qprobs,
+                                                int qkeep, int id) {
+     int lo = 0, hi = qkeep;
+@@ -373,6 +397,7 @@
+     const int warp = tid >> 5;
+     const GumbelRowParam pr = params[r];
+     const double tt = pr.temp > 1e-6 ? pr.temp : 1e-6;
++    const float inv_ttf = (float)(1.0 / tt);
+     const bool use_minp = (pr.min_p > 0.0 && global_max != nullptr);
+     const double floor_val = use_minp ? ((double)global_max[r] / tt + log(pr.min_p))
+                                       : -__longlong_as_double(0x7FF0000000000000LL);
+@@ -387,22 +412,22 @@
+     bool best_has = false;
+ 
+     // Fast register-only path for chunk <= 8*NT (default chunk=2048, NT=256 => exactly 8 elements/thread):
+-    // Evaluate the max-logit element first to seed a tight warp-wide lower bound, skipping >98% of fp64 logs.
++    // Evaluate the max-logit element first to seed a tight warp-wide lower bound, skipping >99% of fp64 logs via FP32 guard.
+     if (chunk <= 8 * NT) {
+         float v0 = 0.f, v1 = 0.f, v2 = 0.f, v3 = 0.f, v4 = 0.f, v5 = 0.f, v6 = 0.f, v7 = 0.f;
+         unsigned int mask = 0u;
+         int best_local = -1;
+-        double max_x = -__longlong_as_double(0x7FF0000000000000LL);
++        float max_xf = -__int_as_float(0x7F800000);
+         auto load_slot = [&](int slot, float& dst) {
+             const int c = c0 + tid + slot * NT;
+             if (c < c1) {
+                 const float vf = row[c];
+-                const double x = (double)vf / tt;
+-                if (!use_minp || x >= floor_val) {
++                if (!use_minp || (double)vf / tt >= floor_val) {
++                    const float xf = vf * inv_ttf;
+                     dst = vf;
+                     mask |= (1u << slot);
+-                    if (best_local < 0 || x > max_x) {
+-                        max_x = x;
++                    if (best_local < 0 || xf > max_xf) {
++                        max_xf = xf;
+                         best_local = slot;
+                     }
+                 }
+@@ -428,11 +453,14 @@
+             if (osc > thresh) thresh = osc;
+         }
+         const bool has_thresh = (thresh > -__longlong_as_double(0x7FF0000000000000LL));
++        const float thresh_f = has_thresh ? (float)thresh : -__int_as_float(0x7F800000);
+         auto eval_slot = [&](int slot, float vf) {
+             if (!(mask & (1u << slot)) || slot == best_local) return;
+             const int c = c0 + tid + slot * NT;
+-            const double x = (double)vf / tt;
+             const unsigned int id = (unsigned int)(id0 + c);
++            const float bound_f = (best_has && best_sc > thresh) ? (float)best_sc : thresh_f;
++            if (has_thresh && gb_beneath_f32(bound_f, vf, inv_ttf, tt, base, (unsigned long long)id)) return;
++            const double x = (double)vf / tt;
+             const double u = gb_uniform(base, (unsigned long long)id);
+             const double bound = (best_has && best_sc > thresh) ? best_sc : thresh;
+             if (has_thresh && gb_beneath(bound - x, u, x, bound)) return;
+@@ -884,7 +912,7 @@
+ dsv41_sampling_nuc_top_merge(const float* __restrict__ lg, long long ld, int C, int k, int id0, int parts,
+                              const unsigned long long* __restrict__ part_keys, float* __restrict__ out,
+                              int row_stride) {
+-    __shared__ unsigned long long key_sh[1024];
++    __shared__ unsigned long long key_sh[2048];
+     const int tid = threadIdx.x;
+     const int r = blockIdx.x;
+     const float* row = lg + (long long)r * ld;
+@@ -2654,6 +2682,7 @@
+     const int warp = tid >> 5;
+     const FullSlotParam pr = sparams[s];
+     const double tt = pr.temp > 1e-6 ? pr.temp : 1e-6;
++    const float inv_ttf = (float)(1.0 / tt);
+     const unsigned long long draw_pos = (unsigned long long)(row_pos[(long long)s * width + step_i] + 1LL);
+     const unsigned long long base = gb_key_base(pr.seed, draw_pos);
+ 
+@@ -2681,7 +2710,7 @@
+         unsigned int mask = 0u;
+         int topA = -1;
+         float topA_val = 0.f;
+-        double maxA = neg_inf;
++        float maxA = -__int_as_float(0x7F800000);
+ #define DSV41_GB_LOAD_SLOT(SL, VAR)                                     \
+         if ((SL) < nslots) {                                            \
+             const int c = c0 + tid + (SL) * 256;                        \
+@@ -2689,9 +2718,9 @@
+                 const float vf = row[c];                                \
+                 (VAR) = vf;                                             \
+                 mask |= (1u << (SL));                                   \
+-                const double x = (double)vf / tt;                       \
+-                if (topA < 0 || x > maxA) {                             \
+-                    maxA = x;                                           \
++                const float xf = vf * inv_ttf;                          \
++                if (topA < 0 || xf > maxA) {                            \
++                    maxA = xf;                                          \
+                     topA = (SL);                                        \
+                     topA_val = vf;                                      \
+                 }                                                       \
+@@ -2736,15 +2765,17 @@
+         if ((mask & (1u << (SL))) && (SL) != topA) {                                                                   \
+             const int c = c0 + tid + (SL) * 256;                                                                       \
+             const float vf = (VAR);                                                                                    \
+-            const double x = (double)vf / tt;                                                                          \
+             const unsigned int id = (unsigned int)(id0 + c);                                                           \
+-            const double u = gb_uniform(base, (unsigned long long)id);                                                 \
+             const bool have_b = has_thresh2 || b1_h;                                                                   \
+             const double bound2 = (has_thresh2 && b1_h) ? (b1_sc > thresh2 ? b1_sc : thresh2) : (b1_h ? b1_sc : thresh2); \
+-            if (!(have_b && gb_beneath(bound2 - x, u, x, bound2))) {                                                   \
+-                const double sc = x - log(-log(u));                                                                    \
+-                const unsigned long long k = gb_logit_key(vf, id);                                                     \
+-                gb_top2_insert(b0_sc, b0_k, b0_h, b1_sc, b1_k, b1_h, sc, k, true);                                     \
++            if (!(have_b && gb_beneath_f32((float)bound2, vf, inv_ttf, tt, base, (unsigned long long)id))) {           \
++                const double x = (double)vf / tt;                                                                      \
++                const double u = gb_uniform(base, (unsigned long long)id);                                             \
++                if (!(have_b && gb_beneath(bound2 - x, u, x, bound2))) {                                               \
++                    const double sc = x - log(-log(u));                                                                \
++                    const unsigned long long k = gb_logit_key(vf, id);                                                 \
++                    gb_top2_insert(b0_sc, b0_k, b0_h, b1_sc, b1_k, b1_h, sc, k, true);                                 \
++                }                                                                                                      \
+             }                                                                                                          \
+         }
+         DSV41_GB_EVAL_SLOT(0, v0);
+--- a/zig/src/families/deepseek_v41/sampling_kernels.zig
++++ b/zig/src/families/deepseek_v41/sampling_kernels.zig
+@@ -414,11 +414,17 @@
+         try cuda.launch.launch(gp.nucleus_choose, .{ .grid = .{ .x = @intCast(n), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &args);
+     }
+ 
++    /// Partition count for `nucleusLocalPacked` (`32` SMs for `W=1` `V=129280` `k<=64` vs `8` before).
++    pub fn nucParts(k: usize, C: usize, compact: bool) usize {
++        if (!compact and k <= 64 and C >= 65536) return 32;
++        return 8;
++    }
++
+     /// Fast batched parallel top-k + FP32-SFU stats packed into `out` [n, nucRowStride(k, compact)] for 1 single RoCE allGather.
+     pub fn nucleusLocalPacked(f: *const Functions, s: cuda.Stream, lg: u64, ld: usize, n: usize, C: usize, k: usize, id0: u32, params: u64, part_keys: u64, psum: u64, out: u64, compact: bool) !void {
+         const nf = f.nuc_fast orelse return error.NoNucFast;
+         if (n < 1 or C < 1 or k < 1 or k > 128) return error.Shape;
+-        const parts: usize = 8;
++        const parts: usize = nucParts(k, C, compact);
+         const row_stride: usize = nucRowStride(k, compact);
+         const chunks = std.math.divCeil(usize, C, chunk) catch unreachable;
+         if (compact) {
+--- a/zig/src/families/deepseek_v41/sampling_gpu.zig
++++ b/zig/src/families/deepseek_v41/sampling_gpu.zig
+@@ -423,7 +423,8 @@
+             const packed_ = try vt.scratch(dev.ptr, 0, 4 * n * row_f32);
+             const gathered = try vt.scratch(dev.ptr, 1, 4 * W * n * row_f32);
+             gathered_dev = gathered;
+-            const part_keys = try vt.scratch(dev.ptr, 2, (if (nuc_compact) @as(usize, 4) else @as(usize, 8)) * n * 8 * k);
++            const nuc_parts = @import("dsv41_kernels").sampling.Functions.nucParts(k, V, nuc_compact);
++            const part_keys = try vt.scratch(dev.ptr, 2, (if (nuc_compact) @as(usize, 4) else @as(usize, 8)) * n * nuc_parts * k);
+             const psum = try vt.scratch(dev.ptr, 3, 8 * n * chunks);
+             const id0: u32 = x.p.lo orelse @intCast(f.comm.rank() * V);
+             try x.gpu.fns.nucleusLocalPacked(stream, span, V, n, V, k, id0, x.params_dev.?.ptr, part_keys, psum, packed_, nuc_compact);
+--- a/zig/src/families/deepseek_v41/calib_gpu.zig
++++ b/zig/src/families/deepseek_v41/calib_gpu.zig
+@@ -305,7 +305,7 @@
+     if (stride == 0) return false;
+ 
+     const max_passes: usize = 5;
+-    const min_passes: usize = 3;
++    const min_passes: usize = 5;
+     const mine = try gpa.alloc(i64, max_passes * stride);
+     defer gpa.free(mine);
+ 

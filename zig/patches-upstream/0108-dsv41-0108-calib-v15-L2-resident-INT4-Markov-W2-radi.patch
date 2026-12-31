@@ -1,0 +1,605 @@
+From 403e539f7b8ad9109bd8b34542ebefb5a71d17e4 Mon Sep 17 00:00:00 2001
+From: local <local@bench>
+Date: Fri, 25 Dec 2026 21:54:02 +0200
+Subject: [PATCH 108/110] dsv41: 0108 calib v15, L2-resident INT4 Markov W2,
+ radix top-64 ds_nuc64_fin
+
+---
+ zig/kernels/cuda/deepseek_v41/glue.cu         | 139 ++++++++++++++
+ zig/kernels/cuda/deepseek_v41/sampling.cu     | 178 +++++++++++++-----
+ zig/src/families/deepseek_v41/dspark_dev.zig  |  43 ++++-
+ .../deepseek_v41/kernels_glue_ops.zig         |  41 ++++
+ zig/src/families/deepseek_v41/kernels_ops.zig |   6 +
+ .../families/deepseek_v41/serve_engine.zig    |   5 +-
+ zig/src/platform/environment_dsv41_rules.zig  |   7 +-
+ 7 files changed, 369 insertions(+), 50 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/glue.cu b/zig/kernels/cuda/deepseek_v41/glue.cu
+index 17f1699e..1beebb8a 100644
+--- a/zig/kernels/cuda/deepseek_v41/glue.cu
++++ b/zig/kernels/cuda/deepseek_v41/glue.cu
+@@ -577,6 +577,145 @@ dsv41_ds_markov_scores_full_fp8(const float* __restrict__ lg, long long ld, int
+     }
+ }
+ 
++// One-time rank-local packer: BF16 W2[id0..id0+V, R_mk] -> offset-binary INT4 q[V, R_mk/2] + BF16 group-32 scales[V, R_mk/32].
++// Stores u = q + 8 in [1..15] (signed q in [-7..7]) so full table fits in GB10's 24 MiB L2 (18.62 MB vs 33.1 MB FP8).
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_ds_markov_pack_q4(const unsigned short* __restrict__ w2,
++                        int id0, int V, int vocab, int R_mk,
++                        unsigned char* __restrict__ out_q,
++                        unsigned short* __restrict__ out_s) {
++    const int n_kblk = R_mk >> 5;
++    const int warp = threadIdx.x >> 5;
++    const int lane = threadIdx.x & 31;
++    const int col = blockIdx.x * 8 + warp;
++    if (n_kblk <= 0 || col >= V) return;
++    const int cid = id0 + col;
++    const bool cid_ok = (cid >= 0 && cid < vocab);
++    const int sub = lane & 7;
++    const int word_id = lane >> 3;
++
++    for (int kb = 0; kb < n_kblk; ++kb) {
++        const int k = kb * 32 + lane;
++        const float val = cid_ok ? __uint_as_float((unsigned int)w2[(long long)cid * R_mk + k] << 16) : 0.0f;
++        float amax = fabsf(val);
++        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
++        const float sc_raw = fmaxf(amax, 1e-12f) * (1.0f / 7.0f);
++        const unsigned short sc_bf16 = __bfloat16_as_ushort(__float2bfloat16_rn(sc_raw));
++        const float sc_f = __uint_as_float((unsigned int)sc_bf16 << 16);
++        const float inv = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
++        int qi = (int)rintf(val * inv);
++        if (qi < -7) qi = -7;
++        if (qi > 7) qi = 7;
++        unsigned int w = ((unsigned int)(qi + 8) & 0xFu) << (sub * 4);
++        w |= __shfl_xor_sync(0xFFFFFFFFu, w, 4);
++        w |= __shfl_xor_sync(0xFFFFFFFFu, w, 2);
++        w |= __shfl_xor_sync(0xFFFFFFFFu, w, 1);
++        const unsigned int w0 = __shfl_sync(0xFFFFFFFFu, w, 0);
++        const unsigned int w1 = __shfl_sync(0xFFFFFFFFu, w, 8);
++        const unsigned int w2p = __shfl_sync(0xFFFFFFFFu, w, 16);
++        const unsigned int w3 = __shfl_sync(0xFFFFFFFFu, w, 24);
++        if (lane == 0) {
++            uint4 pk;
++            pk.x = w0; pk.y = w1; pk.z = w2p; pk.w = w3;
++            *reinterpret_cast<uint4*>(out_q + ((long long)col * n_kblk + kb) * 16) = pk;
++            out_s[(long long)col * n_kblk + kb] = sc_bf16;
++        }
++        (void)word_id;
++    }
++}
++
++__device__ __forceinline__ float ds_mk_ld_f32_evict_first(const float* p) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++    unsigned long long pol;
++    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol));
++    float v;
++    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.f32 %0, [%1], %2;\n" : "=f"(v) : "l"(p), "l"(pol));
++    return v;
++#else
++    return __ldg(p);
++#endif
++}
++
++// L2-resident INT4+BF16-group32 full-vocab Markov scoring (32 rows/CTA, 8 threads/row, coalesced uint4 loads).
++// w2_q: [V, 128] uint8 (8 groups x 16 B); w2_s: [V, 8] BF16 scales.
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_ds_markov_scores_full_q4(const float* __restrict__ lg, long long ld, int V, int id0,
++                               int n_slots, int width, int logit_width, int step_i, int vocab,
++                               const long long* __restrict__ row_ids,
++                               const int* __restrict__ prev_toks,
++                               const unsigned short* __restrict__ w1,
++                               const unsigned char* __restrict__ w2_q,
++                               const unsigned short* __restrict__ w2_s,
++                               int R_mk, float alpha, float beta,
++                               float* __restrict__ out_scores) {
++    __shared__ float s_w1[4][256];
++    __shared__ int s_valid[4];
++
++    const int tid = threadIdx.x;
++    const int slots_use = n_slots < 4 ? n_slots : 4;
++    const int tk = tid >> 5;
++    const int tj = tid & 31;
++
++    for (int s = 0; s < slots_use; ++s) {
++        const long long prev = (step_i == 0)
++            ? row_ids[(long long)s * width]
++            : (long long)prev_toks[(long long)s * width + (step_i - 1)];
++        const bool ok = (prev >= 0 && prev < (long long)vocab);
++        if (tid == 0) s_valid[s] = ok ? 1 : 0;
++        if (ok && R_mk == 256) {
++            const unsigned short* w1row = w1 + prev * 256;
++            s_w1[s][tj * 8 + tk] = __uint_as_float((unsigned int)w1row[tid] << 16);
++        }
++    }
++    __syncthreads();
++
++    const int row_local = tid >> 3;
++    const int k = tid & 7;
++    const int col = blockIdx.x * 32 + row_local;
++    if (col >= V) return;
++    const int cid = id0 + col;
++    const bool cid_ok = (cid >= 0 && cid < vocab);
++
++    if (R_mk == 256 && cid_ok) {
++        const uint4 v4 = __ldg(reinterpret_cast<const uint4*>(w2_q + (long long)col * 128 + k * 16));
++        const unsigned short sc_b = __ldg(w2_s + (long long)col * 8 + k);
++        const float sc = __uint_as_float((unsigned int)sc_b << 16);
++        const unsigned int ws[4] = {v4.x, v4.y, v4.z, v4.w};
++        for (int s = 0; s < slots_use; ++s) {
++            const float base = (k == 0) ? ds_mk_ld_f32_evict_first(lg + ((long long)s * logit_width + step_i) * ld + col) : 0.f;
++            if (!s_valid[s]) {
++                if (k == 0) out_scores[(long long)s * V + col] = base;
++                continue;
++            }
++            float acc = 0.f;
++#pragma unroll
++            for (int iw = 0; iw < 4; ++iw) {
++                const unsigned int w = ws[iw];
++#pragma unroll
++                for (int q = 0; q < 8; ++q) {
++                    const unsigned int nib = (w >> (q * 4)) & 0xFu;
++                    const float qf = __uint_as_float(0x4B000000u | nib) - 8388616.0f;
++                    acc = fmaf(s_w1[s][(iw * 8 + q) * 8 + k], qf, acc);
++                }
++            }
++            acc *= sc;
++            const unsigned int sub_mask = 0xFFu << (tid & 24);
++            acc += __shfl_xor_sync(sub_mask, acc, 4);
++            acc += __shfl_xor_sync(sub_mask, acc, 2);
++            acc += __shfl_xor_sync(sub_mask, acc, 1);
++            if (k == 0) {
++                out_scores[(long long)s * V + col] = (alpha == 1.0f && beta == 1.0f) ? (base + acc) : (alpha * base + beta * acc);
++            }
++        }
++    } else {
++        for (int s = 0; s < slots_use; ++s) {
++            if (k == 0) {
++                out_scores[(long long)s * V + col] = ds_mk_ld_f32_evict_first(lg + ((long long)s * logit_width + step_i) * ld + col);
++            }
++        }
++    }
++}
++
+ // Out-of-place bit-exact row compaction [S, W] -> [S, J] after final DSpark attention (0052b).
+ // Grid: (4, S * J, 1), block: 256 -> vectorized uint4 16-byte copies across 4 CTAs/row.
+ extern "C" __global__ void __launch_bounds__(256)
+diff --git a/zig/kernels/cuda/deepseek_v41/sampling.cu b/zig/kernels/cuda/deepseek_v41/sampling.cu
+index f0e095b7..9c960231 100644
+--- a/zig/kernels/cuda/deepseek_v41/sampling.cu
++++ b/zig/kernels/cuda/deepseek_v41/sampling.cu
+@@ -3195,52 +3195,27 @@ dsv41_ds_nuc64_fin(const dsv41_sampling_gpu::DsNucRecord* __restrict__ part, int
+                    const dsv41_sampling_gpu::FullSlotParam* __restrict__ sparams,
+                    dsv41_sampling_gpu::DsNucRecord* __restrict__ out) {
+     using namespace dsv41_sampling_gpu;
+-    __shared__ unsigned long long s_keys[4096];
++    __shared__ unsigned int s_hist[256];
++    __shared__ unsigned long long s_top[DS_NUC_K];
++    __shared__ int s_sel_b, s_sel_above, s_gt;
+     const int s = blockIdx.x;
+     if (s >= S) return;
+     const int tid = threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
+     const int total = chunks * DS_NUC_K;
+-    int m = 1;
+-    while (m < total) m <<= 1;
+-    if (m > 4096) m = 4096;
+-
+     const DsNucRecord* base_part = part + (long long)s * chunks;
+-    for (int i = tid; i < m; i += 512) {
+-        if (i < total) {
+-            const int ch = i / DS_NUC_K;
+-            const int ki = i - ch * DS_NUC_K;
+-            s_keys[i] = base_part[ch].keys[ki];
+-        } else {
+-            s_keys[i] = 0ull;
+-        }
+-    }
+-    __syncthreads();
+-
+-    for (int size = 2; size <= m; size <<= 1) {
+-        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+-            for (int i = tid; i < m; i += 512) {
+-                const int j = i ^ stride;
+-                if (j > i) {
+-                    const bool desc = (i & size) == 0;
+-                    const unsigned long long a = s_keys[i], b = s_keys[j];
+-                    if (desc ? a < b : a > b) { s_keys[i] = b; s_keys[j] = a; }
+-                }
+-            }
+-            __syncthreads();
+-        }
+-    }
+ 
+-    if (tid < DS_NUC_K) out[s].keys[tid] = s_keys[tid];
+-
+-    // Warp 0 reduces FP64 (max_m, sum_exp) and exact unrestricted GumbelTop2 across all chunks.
+-    if (tid < 32) {
+-        const double neg_inf = -__longlong_as_double(0x7FF0000000000000LL);
++    // Warp 1 reduces FP64 (max_m, sum_exp) and exact unrestricted GumbelTop2 in parallel with top-64 selection.
++    double rmax = -__longlong_as_double(0x7FF0000000000000LL);
++    double rsum = 0.0;
++    double r0_sc = rmax, r1_sc = rmax;
++    unsigned long long r0_k = 0ull, r1_k = 0ull;
++    bool r0_h = false, r1_h = false;
++    if (warp == 1) {
++        const double neg_inf = rmax;
+         const double tt = sparams[s].temp > 1e-6 ? sparams[s].temp : 1e-6;
+-        double rmax = neg_inf;
+-        double r0_sc = neg_inf, r1_sc = neg_inf;
+-        unsigned long long r0_k = 0ull, r1_k = 0ull;
+-        bool r0_h = false, r1_h = false;
+-        for (int j = tid; j < chunks; j += 32) {
++        for (int j = lane; j < chunks; j += 32) {
+             const double cm = base_part[j].max_m;
+             if (cm > rmax) rmax = cm;
+             const GumbelTop2 g = base_part[j].top2;
+@@ -3259,15 +3234,14 @@ dsv41_ds_nuc64_fin(const dsv41_sampling_gpu::DsNucRecord* __restrict__ part, int
+             gb_top2_insert(r0_sc, r0_k, r0_h, r1_sc, r1_k, r1_h, o0_sc, o0_k, o0_h);
+             gb_top2_insert(r0_sc, r0_k, r0_h, r1_sc, r1_k, r1_h, o1_sc, o1_k, o1_h);
+         }
+-        double rsum = 0.0;
+         if (isfinite(rmax)) {
+-            for (int j = tid; j < chunks; j += 32) {
++            for (int j = lane; j < chunks; j += 32) {
+                 const double cm = base_part[j].max_m;
+                 if (isfinite(cm)) rsum += base_part[j].sum_exp * exp((cm - rmax) / tt);
+             }
+         }
+         for (int o = 16; o > 0; o >>= 1) rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, o);
+-        if (tid == 0) {
++        if (lane == 0) {
+             out[s].max_m = rmax;
+             out[s].sum_exp = rsum;
+             out[s].top2.p[0].score = r0_h ? r0_sc : neg_inf;
+@@ -3276,6 +3250,126 @@ dsv41_ds_nuc64_fin(const dsv41_sampling_gpu::DsNucRecord* __restrict__ part, int
+             out[s].top2.p[1].key   = r1_h ? r1_k : 0ull;
+         }
+     }
++
++    if (total <= DS_NUC_K) {
++        if (tid < DS_NUC_K) {
++            s_top[tid] = (tid < total) ? base_part[tid / DS_NUC_K].keys[tid % DS_NUC_K] : 0ull;
++        }
++        __syncthreads();
++    } else {
++        // Exact 8-pass byte radix select for the 64th-largest key (zero shared key array, 16 barriers vs 78).
++        unsigned long long my_k[8];
++        const bool reg_mode = (total <= 4096);
++        if (reg_mode) {
++#pragma unroll
++            for (int j = 0; j < 8; ++j) {
++                const int i = tid + j * 512;
++                my_k[j] = (i < total) ? base_part[i >> 6].keys[i & 63] : 0ull;
++            }
++        }
++        if (tid < 256) s_hist[tid] = 0u;
++        __syncthreads();
++
++        unsigned long long prefix = 0ull, mask = 0ull;
++        int rem = DS_NUC_K;
++        for (int shift = 56; shift >= 0; shift -= 8) {
++            if (reg_mode) {
++#pragma unroll
++                for (int j = 0; j < 8; ++j) {
++                    const int i = tid + j * 512;
++                    if (i < total) {
++                        const unsigned long long u = my_k[j];
++                        if ((u & mask) == prefix) atomicAdd(&s_hist[(unsigned int)((u >> shift) & 0xFFull)], 1u);
++                    }
++                }
++            } else {
++                for (int i = tid; i < total; i += 512) {
++                    const unsigned long long u = base_part[i >> 6].keys[i & 63];
++                    if ((u & mask) == prefix) atomicAdd(&s_hist[(unsigned int)((u >> shift) & 0xFFull)], 1u);
++                }
++            }
++            __syncthreads();
++
++            if (warp == 0) {
++                int running = 0, found = 0, sel_b = 0, sel_above = 0;
++#pragma unroll
++                for (int ch = 7; ch >= 0; --ch) {
++                    const int bin = ch * 32 + (31 - lane);
++                    const int cnt = (int)s_hist[bin];
++                    int scan = cnt;
++#pragma unroll
++                    for (int off = 1; off < 32; off <<= 1) {
++                        const int n = __shfl_up_sync(0xFFFFFFFFu, scan, off);
++                        if (lane >= off) scan += n;
++                    }
++                    const int tot = __shfl_sync(0xFFFFFFFFu, scan, 31);
++                    if (!found && running + tot >= rem) {
++                        const unsigned int hit = __ballot_sync(0xFFFFFFFFu, running + scan >= rem);
++                        const int hit_lane = __ffs(hit) - 1;
++                        sel_b = ch * 32 + (31 - hit_lane);
++                        const int hit_scan = __shfl_sync(0xFFFFFFFFu, scan, hit_lane);
++                        const int hit_cnt = __shfl_sync(0xFFFFFFFFu, cnt, hit_lane);
++                        sel_above = running + (hit_scan - hit_cnt);
++                        found = 1;
++                    }
++                    running += tot;
++                }
++                if (lane == 0) {
++                    s_sel_b = sel_b;
++                    s_sel_above = sel_above;
++                    s_gt = 0;
++                }
++            }
++            __syncthreads();
++            prefix |= ((unsigned long long)(unsigned int)s_sel_b) << shift;
++            mask |= 0xFFull << shift;
++            rem -= s_sel_above;
++            if (shift > 0 && tid < 256) s_hist[tid] = 0u;
++            __syncthreads();
++        }
++
++        if (reg_mode) {
++#pragma unroll
++            for (int j = 0; j < 8; ++j) {
++                const int i = tid + j * 512;
++                if (i < total && my_k[j] > prefix) {
++                    const int at = atomicAdd(&s_gt, 1);
++                    if (at < DS_NUC_K) s_top[at] = my_k[j];
++                }
++            }
++        } else {
++            for (int i = tid; i < total; i += 512) {
++                const unsigned long long u = base_part[i >> 6].keys[i & 63];
++                if (u > prefix) {
++                    const int at = atomicAdd(&s_gt, 1);
++                    if (at < DS_NUC_K) s_top[at] = u;
++                }
++            }
++        }
++        __syncthreads();
++        const int ngt = s_gt;
++        if (tid >= ngt && tid < DS_NUC_K) s_top[tid] = prefix;
++        __syncthreads();
++    }
++
++    // Sort only 64 keys descending inside warp 0 (no CTA barriers).
++    if (warp == 0) {
++#pragma unroll
++        for (int size = 2; size <= DS_NUC_K; size <<= 1) {
++#pragma unroll
++            for (int stride = size >> 1; stride > 0; stride >>= 1) {
++                const int idx0 = lane;
++                const int i = ((idx0 / stride) * 2 * stride) + (idx0 % stride);
++                const int j = i ^ stride;
++                const bool desc = (i & size) == 0;
++                const unsigned long long a = s_top[i], b = s_top[j];
++                if (desc ? a < b : a > b) { s_top[i] = b; s_top[j] = a; }
++                __syncwarp();
++            }
++        }
++        out[s].keys[lane] = s_top[lane];
++        out[s].keys[lane + 32] = s_top[lane + 32];
++    }
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(128)
+diff --git a/zig/src/families/deepseek_v41/dspark_dev.zig b/zig/src/families/deepseek_v41/dspark_dev.zig
+index f897ab5c..5eae9349 100644
+--- a/zig/src/families/deepseek_v41/dspark_dev.zig
++++ b/zig/src/families/deepseek_v41/dspark_dev.zig
+@@ -78,6 +78,7 @@ pub const Dev = struct {
+     full_nuc_gath: ?cuda.DeviceBuffer = null,
+     full_compact_on: bool = false,
+     mk_fp8_on: bool = false,
++    mk_q4_on: bool = false,
+     mk_w2_fp8: ?cuda.DeviceBuffer = null,
+     mk_w2_scales: ?cuda.DeviceBuffer = null,
+     full_tree_off: bool = true,
+@@ -256,16 +257,47 @@ pub const Dev = struct {
+         }
+     }
+ 
+-    /// Symmetric across-rank initialization of rank-local FP8 E4M3+UE8M0 Markov W2 table (0070).
++    /// Symmetric across-rank initialization of rank-local INT4+BF16-group32 (preferred, L2-resident) or FP8 E4M3+UE8M0 Markov W2 table.
+     pub fn initMarkovFp8(x: *Dev, r: *run.Runner, vocab_shard: usize, vocab: usize, mk_rank: usize) !void {
+-        const want = @import("sys").environment.read(bool, "TF_DSV41_MARKOV_FP8", false) catch false;
++        const want_q4 = @import("sys").environment.read(bool, "TF_DSV41_MARKOV_FP4", true) catch true;
++        const want_fp8 = @import("sys").environment.read(bool, "TF_DSV41_MARKOV_FP8", false) catch false;
+         const kf = r.kernels.others(r.stream).f;
+         const mw2 = r.weights.get("dspark.markov.w2");
++        const ag = x.agreement.agree();
++        if (want_q4 and x.mk_full > 0 and vocab_shard > 0 and mk_rank == 256 and
++            kf.ds_markov_pack_q4 != null and kf.ds_markov_scores_full_q4 != null and mw2 != null)
++        {
++            const q_bytes = vocab_shard * (mk_rank / 2);
++            const s_bytes = vocab_shard * (mk_rank / 32) * 2;
++            var q_buf: ?cuda.DeviceBuffer = cuda.DeviceBuffer.alloc(x.d, q_bytes) catch null;
++            errdefer if (q_buf) |*b| b.free();
++            var s_buf: ?cuda.DeviceBuffer = if (q_buf != null) (cuda.DeviceBuffer.alloc(x.d, s_bytes) catch null) else null;
++            errdefer if (s_buf) |*b| b.free();
++            const local_ok = (q_buf != null and s_buf != null);
++            if (try ag.all(ag.ctx, local_ok)) {
++                const ops = r.kernels.others(r.stream);
++                try ops.dsMarkovPackQ4(mw2.?.ptr, x.vocab_lo, vocab_shard, @intCast(vocab), @intCast(mk_rank), q_buf.?.ptr, s_buf.?.ptr);
++                try r.stream.synchronize();
++                x.mk_w2_fp8 = q_buf;
++                x.mk_w2_scales = s_buf;
++                q_buf = null;
++                s_buf = null;
++                x.mk_q4_on = true;
++                if (x.comm.rank() == 0) {
++                    std.log.scoped(.dsv41).info("draft full: L2-resident INT4 Markov W2 enabled (vocab_shard={d}, q={d} B, scales={d} B, total={d} B)", .{ vocab_shard, q_bytes, s_bytes, q_bytes + s_bytes });
++                }
++                return;
++            }
++            if (s_buf) |*b| b.free();
++            if (q_buf) |*b| b.free();
++        } else {
++            _ = try ag.all(ag.ctx, false);
++        }
+         var q_buf: ?cuda.DeviceBuffer = null;
+         errdefer if (q_buf) |*b| b.free();
+         var s_buf: ?cuda.DeviceBuffer = null;
+         errdefer if (s_buf) |*b| b.free();
+-        var local_ok = (want and x.mk_full > 0 and vocab_shard > 0 and mk_rank == 256 and
++        var local_ok = (want_fp8 and x.mk_full > 0 and vocab_shard > 0 and mk_rank == 256 and
+             kf.ds_markov_pack_fp8 != null and kf.ds_markov_scores_full_fp8 != null and mw2 != null);
+         const q_bytes = vocab_shard * mk_rank;
+         const s_bytes = ((vocab_shard + 31) / 32) * (mk_rank / 32);
+@@ -282,7 +314,6 @@ pub const Dev = struct {
+                 local_ok = false;
+             }
+         }
+-        const ag = x.agreement.agree();
+         const all_ok = try ag.all(ag.ctx, local_ok);
+         if (!all_ok) {
+             if (s_buf) |*b| b.free();
+@@ -433,7 +464,9 @@ pub const Dev = struct {
+         for (0..emit_j) |step_i| {
+             const a_step = if (step_i == 0) prop.alpha else prop.alpha_tail;
+             const b_step = if (step_i == 0) prop.beta else prop.beta_tail;
+-            if (x.mk_fp8_on and x.mk_w2_fp8 != null and x.mk_w2_scales != null) {
++            if (x.mk_q4_on and x.mk_w2_fp8 != null and x.mk_w2_scales != null) {
++                try ops.dsMarkovScoresFullQ4(lg_ptr, V, V, x.vocab_lo, S, width, logit_width, step_i, @intCast(cfg_vocab), s64, tok_ptr, mw1, x.mk_w2_fp8.?.ptr, x.mk_w2_scales.?.ptr, @intCast(cfg_mk_rank), a_step, b_step, anc.ptr);
++            } else if (x.mk_fp8_on and x.mk_w2_fp8 != null and x.mk_w2_scales != null) {
+                 try ops.dsMarkovScoresFullFp8(lg_ptr, V, V, x.vocab_lo, S, width, logit_width, step_i, @intCast(cfg_vocab), s64, tok_ptr, mw1, x.mk_w2_fp8.?.ptr, x.mk_w2_scales.?.ptr, @intCast(cfg_mk_rank), a_step, b_step, anc.ptr);
+             } else {
+                 try ops.dsMarkovScoresFull(lg_ptr, V, V, x.vocab_lo, S, width, logit_width, step_i, @intCast(cfg_vocab), s64, tok_ptr, mw1, mw2, @intCast(cfg_mk_rank), a_step, b_step, anc.ptr);
+diff --git a/zig/src/families/deepseek_v41/kernels_glue_ops.zig b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+index 3a564a46..895f83b0 100644
+--- a/zig/src/families/deepseek_v41/kernels_glue_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+@@ -189,6 +189,47 @@ pub fn dsMarkovScoresFullFp8(o: Ops, lg: u64, ld: usize, V: usize, id0: u32, n_s
+     try o.go(f, .{ (V + 7) / 8, 1, 1 }, 256, 0, null, &a);
+ }
+ 
++/// One-time rank-local packer: BF16 W2 -> offset-binary INT4 q[V, R_mk/2] + BF16 group-32 scales[V, R_mk/32].
++pub fn dsMarkovPackQ4(o: Ops, w2: u64, id0: u32, V: usize, vocab: u32, markov_rank: u32, out_q: u64, out_s: u64) !void {
++    const f = o.f.ds_markov_pack_q4 orelse return error.NoMarkovFp4;
++    if (V == 0 or markov_rank == 0 or (markov_rank & 31) != 0) return error.Shape;
++    var a: cuda.Args = .{};
++    a.add(w2);
++    a.add(@as(c_int, @intCast(id0)));
++    a.add(@as(c_int, @intCast(V)));
++    a.add(@as(c_int, @intCast(vocab)));
++    a.add(@as(c_int, @intCast(markov_rank)));
++    a.add(out_q);
++    a.add(out_s);
++    try o.go(f, .{ (V + 7) / 8, 1, 1 }, 256, 0, null, &a);
++}
++
++/// L2-resident INT4+BF16-group32 full-vocab Markov scoring (32 rows/CTA, 8 threads/row).
++pub fn dsMarkovScoresFullQ4(o: Ops, lg: u64, ld: usize, V: usize, id0: u32, n_slots: usize, width: usize, logit_width: usize, step_i: usize, vocab: u32, row_ids: u64, prev_toks: u64, w1: u64, w2_q: u64, w2_s: u64, markov_rank: u32, alpha: f32, beta: f32, out_scores: u64) !void {
++    const f = o.f.ds_markov_scores_full_q4 orelse return error.NoMarkovFp4;
++    if (n_slots == 0 or n_slots > 4 or V == 0 or logit_width == 0) return error.Shape;
++    var a: cuda.Args = .{};
++    a.add(lg);
++    a.add(@as(i64, @intCast(ld)));
++    a.add(@as(c_int, @intCast(V)));
++    a.add(@as(c_int, @intCast(id0)));
++    a.add(@as(c_int, @intCast(n_slots)));
++    a.add(@as(c_int, @intCast(width)));
++    a.add(@as(c_int, @intCast(logit_width)));
++    a.add(@as(c_int, @intCast(step_i)));
++    a.add(@as(c_int, @intCast(vocab)));
++    a.add(row_ids);
++    a.add(prev_toks);
++    a.add(w1);
++    a.add(w2_q);
++    a.add(w2_s);
++    a.add(@as(c_int, @intCast(markov_rank)));
++    a.add(alpha);
++    a.add(beta);
++    a.add(out_scores);
++    try o.go(f, .{ (V + 31) / 32, 1, 1 }, 256, 0, null, &a);
++}
++
+ /// Vision row fill on rank 0 (0074).
+ pub fn visionFill(o: Ops, ids: u64, n: usize, vbase: i64, src_rows: u64, n_src: usize, D: usize, dst_rows: u64) !void {
+     const f = o.f.vision_fill orelse return error.NoVisionKernel;
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index b1effca7..52463c93 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -69,6 +69,8 @@ pub const Functions = struct {
+     ds_markov_scores_full: ?cuda.Function = null,
+     ds_markov_pack_fp8: ?cuda.Function = null,
+     ds_markov_scores_full_fp8: ?cuda.Function = null,
++    ds_markov_pack_q4: ?cuda.Function = null,
++    ds_markov_scores_full_q4: ?cuda.Function = null,
+     vision_fill: ?cuda.Function = null,
+     image_keep: ?cuda.Function = null,
+     image_split: ?cuda.Function = null,
+@@ -179,6 +181,8 @@ pub const Functions = struct {
+         f.ds_markov_scores_full = m_glue.function("dsv41_ds_markov_scores_full") catch null;
+         f.ds_markov_pack_fp8 = m_glue.function("dsv41_ds_markov_pack_fp8") catch null;
+         f.ds_markov_scores_full_fp8 = m_glue.function("dsv41_ds_markov_scores_full_fp8") catch null;
++        f.ds_markov_pack_q4 = m_glue.function("dsv41_ds_markov_pack_q4") catch null;
++        f.ds_markov_scores_full_q4 = m_glue.function("dsv41_ds_markov_scores_full_q4") catch null;
+         f.vision_fill = m_glue.function("dsv41_vision_fill") catch null;
+         f.image_keep = m_glue.function("dsv41_image_keep") catch null;
+         f.image_split = m_glue.function("dsv41_image_split") catch null;
+@@ -729,6 +733,8 @@ pub const Ops = struct {
+     pub const dsMarkovScoresFull = glue_ops.dsMarkovScoresFull;
+     pub const dsMarkovPackFp8 = glue_ops.dsMarkovPackFp8;
+     pub const dsMarkovScoresFullFp8 = glue_ops.dsMarkovScoresFullFp8;
++    pub const dsMarkovPackQ4 = glue_ops.dsMarkovPackQ4;
++    pub const dsMarkovScoresFullQ4 = glue_ops.dsMarkovScoresFullQ4;
+     pub const visionFill = glue_ops.visionFill;
+     pub const imageKeep = glue_ops.imageKeep;
+     pub const imageSplit = glue_ops.imageSplit;
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 8a398349..f6018c94 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -255,7 +255,7 @@ pub const Served = struct {
+ 
+     fn calibConfigId(dir: []const u8) u64 {
+         var h = std.crypto.hash.sha2.Sha256.init(.{});
+-        h.update("dsv41-calib-v14-p0083\x00");
++        h.update("dsv41-calib-v15-r2\x00");
+         h.update(dir);
+         h.update("\x00buckets=");
+         for (@import("rowtab.zig").buckets) |b| {
+@@ -291,6 +291,9 @@ pub const Served = struct {
+             "TF_DSV41_DRAFT_ALPHA_TAIL",
+             "TF_DSV41_DRAFT_BETA_TAIL",
+             "TF_DSV41_MARKOV_FP8",
++            "TF_DSV41_MARKOV_FP4",
++            "TF_DSV41_DENSE_GB10_TARGET",
++            "TF_DSV41_GM_FP8_DN",
+             "TF_DSV41_KV_SPLIT",
+             "TF_DSV41_KV_SPLIT_COMPACT",
+             "TF_DSV41_KV_SPLIT_DEDUP",
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 8ebaed9b..abbef1bb 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -9,7 +9,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_LOOKUP_PLAN", .scope = .dsv41, .kind = .toggle, .trim = " \t", .forms = "0, 1, true, false, on, off, yes or no (any case)" },
+     .{ .name = "TF_DSV41_COPY_DRAFTER", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_GM_V3", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+-    .{ .name = "TF_DSV41_X3LD_EPI_PD", .scope = .dsv41, .kind = .u32, .min = 1, .max = 2, .forms = "1 or 2" },
++    .{ .name = "TF_DSV41_X3LD_EPI_PD", .scope = .dsv41, .kind = .u32, .only = &.{ 1, 2, 4, 5 }, .forms = "1, 2, 4 or 5" },
+     .{ .name = "TF_DSV41_X3LD_EPI_SPLIT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ATTN_SPLIT_ROWS", .scope = .dsv41, .kind = .u32, .min = 1, .max = 16, .forms = "a whole row count from 1 to 16" },
+     .{ .name = "TF_DSV41_ATTN_SPLIT_SWA_ROWS", .scope = .dsv41, .kind = .u32, .min = 1, .max = 16, .forms = "a whole row count from 1 to 16" },
+@@ -156,6 +156,9 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_MARKOV_TOPK", .scope = .metal, .kind = .u32, .max = 256, .forms = "0 (full-vocab GPU chain only) or 1 to 256 top-K candidates for filtered GPU Markov sampling (default 64)" },
+     .{ .name = "TF_DSV41_MARKOV_FULL", .scope = .dsv41, .kind = .u32, .max = 2, .forms = "0 (off), 1 (FULL3), or 2 (FULL3+FULL5 graphed two-rank full-vocab Markov-Gumbel chain; default 2)" },
+     .{ .name = "TF_DSV41_MARKOV_FP8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 enables rank-local FP8 E4M3+UE8M0 Markov W2 in FULL3/FULL5; default 0)" },
++    .{ .name = "TF_DSV41_MARKOV_FP4", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 enables L2-resident rank-local INT4+BF16-group32 Markov W2 in FULL3/FULL5; default 1)" },
++    .{ .name = "TF_DSV41_DENSE_GB10_TARGET", .scope = .dsv41, .kind = .u32, .min = 16, .max = 128, .forms = "16..128 target CTAs for dense_gb10 split-K heuristic (default 28)" },
++    .{ .name = "TF_DSV41_GM_FP8_DN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 enables unsplit FP8 E4M3 routed MoE down with fused gu_mix epilogue quant; default 0)" },
+     .{ .name = "TF_DSV41_COPY_FIRST", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 skips DSpark draft pass when a priced copy hit is ready; requires TF_DSV41_LOOKUP_PLAN=1 or TF_DSV41_COPY_DRAFTER=1; default 0)" },
+     .{ .name = "TF_DSV41_PREDICTION", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 enables OpenAI `prediction` field copy-drafting; requires TF_DSV41_COPY_DRAFTER=1 or TF_DSV41_LOOKUP_PLAN=1; default 0)" },
+     .{ .name = "TF_DSV41_PREDICTION_MAX", .scope = .dsv41, .kind = .u32, .max = 262144, .forms = "0..262144 max tokenized prediction tokens per request (default 65536)" },
+@@ -173,7 +176,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_GM_V3_FIXED", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (0077 direct fixed-width x3gm3 GU1 K2=5/6 specialization without 7-width switch; default 1)" },
+     .{ .name = "TF_DSV41_L20_ID_CAND", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (0078 L20 identity candidates for ctx <= 16,384 + exact bounded topk_b mode 4; default 1)" },
+     .{ .name = "TF_DSV41_X3LD_GRIDZ", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (0079 tighten x3ld_epi launch grid_z from 7R to min(nexp, E, (slots-1)*R+1); default 1)" },
+-    .{ .name = "TF_DSV41_RG_NARROW4", .scope = .dsv41, .kind = .u32, .max = 31, .forms = "0..31 bitmask (0081 NW=4 narrow router: bit0=RT8, bit1=RT9, bit2=RT10, bit3=RT12, bit4=DSpark; default 15)" },
++    .{ .name = "TF_DSV41_RG_NARROW4", .scope = .dsv41, .kind = .u32, .max = 63, .forms = "0..63 bitmask (0081/0109 NW=4 narrow router: bit0=RT8, bit1=RT9, bit2=RT10, bit3=RT12, bit4=DSpark, bit5=RT16; default 15)" },
+     .{ .name = "TF_DSV41_DSPARK_BLOCK", .scope = .metal, .kind = .u32, .forms = "a whole DSpark block of 1 to 15 drafts, 0 for the checkpoint's (default 7)" },
+     .{ .name = "TF_DSV41_FRONT_STAGE", .scope = .dsv41, .kind = .flag, .trim = " \t\r\n", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_FRONT_ONCE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+-- 
+2.53.0
+

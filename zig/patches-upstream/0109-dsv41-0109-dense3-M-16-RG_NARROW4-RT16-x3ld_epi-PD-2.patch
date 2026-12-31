@@ -1,0 +1,369 @@
+From 8aa8de453bcceff1af4d5bcaba079b021d3d1890 Mon Sep 17 00:00:00 2001
+From: local <local@bench>
+Date: Fri, 25 Dec 2026 21:54:02 +0200
+Subject: [PATCH 109/110] dsv41: 0109 dense3 M<=16, RG_NARROW4 RT16, x3ld_epi
+ PD=2 default + 4/5 s10 opt-in, attic retry
+
+---
+ zig/kernels/cuda/exl3_block/dense3.cu        |  6 ++--
+ zig/kernels/cuda/exl3_block/x3ld.cu          | 18 +++++++++---
+ zig/kernels/cuda/exl3_block/x3ld_epi.cu      | 21 +++++++++++++-
+ zig/src/cuda/carveout_lend.zig               | 17 +++++++++---
+ zig/src/cuda/exl3_block_dense.zig            |  8 +++---
+ zig/src/cuda/exl3_block_exl3.zig             | 29 +++++++++++++++++++-
+ zig/src/families/deepseek_v41/block.zig      | 12 +++++++-
+ zig/src/families/deepseek_v41/block_moe.zig  | 21 ++++++++------
+ zig/src/families/deepseek_v41/block_wide.zig |  3 +-
+ 9 files changed, 108 insertions(+), 27 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_block/dense3.cu b/zig/kernels/cuda/exl3_block/dense3.cu
+index a5ea0bc9..66d118c0 100644
+--- a/zig/kernels/cuda/exl3_block/dense3.cu
++++ b/zig/kernels/cuda/exl3_block/dense3.cu
+@@ -98,9 +98,9 @@ __device__ __forceinline__ void load_a(const half* x0, const half* x1, int kt, i
+ template <int K2, int CB, int WK, int MINB>
+ __global__ void __launch_bounds__(WK * 32, MINB) lanes_linear_kernel(const LinTable tab, int y_dtype, int M) {
+     constexpr int G = group_steps(K2), GW = gwords<K2>();
+-    extern __shared__ __align__(16) float red[];              // WK * RH * 128 floats (RH = M for M=9..12, else min(M, 8))
++    extern __shared__ __align__(16) float red[];              // WK * RH * 128 floats (RH = M for M=9..16, else min(M, 8))
+     __shared__ int last;
+-    const int RH = (M >= 9 && M <= 12) ? M : min(M, 8);
++    const int RH = (M >= 9 && M <= 16) ? M : min(M, 8);
+ 
+     LinSeg s = tab.s[0];
+ #pragma unroll
+@@ -168,7 +168,7 @@ __global__ void __launch_bounds__(WK * 32, MINB) lanes_linear_kernel(const LinTa
+ 
+         if (m0 + 16 >= M) pdl_trigger();                     // the last pass's weights are read
+ 
+-        // -- x3seg's statements from here on (single-pass for M <= 12, two-pass for M > 12; exact warp/split-K order) --
++        // -- x3seg's statements from here on (single-pass for M <= 16, two-pass for M > 16; exact warp/split-K order) --
+         if (R <= RH) {
+             __syncthreads();
+             if (on) {
+diff --git a/zig/kernels/cuda/exl3_block/x3ld.cu b/zig/kernels/cuda/exl3_block/x3ld.cu
+index 22ddc3ce..339fbe14 100644
+--- a/zig/kernels/cuda/exl3_block/x3ld.cu
++++ b/zig/kernels/cuda/exl3_block/x3ld.cu
+@@ -20,20 +20,29 @@ using tf_exl3x::mma16816;
+ 
+ constexpr int W = 4;   // warps a CTA: upstream's default_config, which fixes the K ranges
+ 
+-__device__ __forceinline__ uint4 ldg_v4(const uint32_t* p) {
++__device__ __forceinline__ uint4 ldg_v4(const uint32_t* p, uint64_t pol) {
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+-    uint64_t pol;
+-    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol));
+     uint4 r;
+     asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;\n"
+                  : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                  : "l"(p), "l"(pol));
+     return r;
+ #else
++    (void)pol;
+     return tf_common::ld_nc(reinterpret_cast<const uint4*>(p));
+ #endif
+ }
+ 
++__device__ __forceinline__ uint64_t evict_first_pol() {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++    uint64_t pol;
++    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol));
++    return pol;
++#else
++    return 0ull;
++#endif
++}
++
+ // load_pair's value (ok ? *(const uint32_t*)x : 0), the load pinned where it stands
+ __device__ __forceinline__ uint32_t ldg_pair(const half* x, bool ok) {
+     uint32_t v = 0u;
+@@ -61,13 +70,14 @@ __device__ __forceinline__ void ld_tiles(const uint32_t* __restrict__ T, int NTI
+     const size_t kstride = (size_t)NTILES * S::TW;
+     const uint32_t* tp = T + ((size_t)kt0 * NTILES + nt0) * S::TW;
+ 
++    const uint64_t pol = evict_first_pol();
+     uint4 ring[PD][S::NV];
+     auto issue_w = [&](int d, int s) {
+         const uint32_t* src = tp + (size_t)s * kstride;
+ #pragma unroll
+         for (int v = 0; v < S::NV; ++v) {
+             const int off = 128 * v + 4 * lane;
+-            if (off < S::WORDS) ring[d][v] = ldg_v4(src + off);
++            if (off < S::WORDS) ring[d][v] = ldg_v4(src + off, pol);
+         }
+     };
+ #pragma unroll
+diff --git a/zig/kernels/cuda/exl3_block/x3ld_epi.cu b/zig/kernels/cuda/exl3_block/x3ld_epi.cu
+index b16ab1bb..5419fad7 100644
+--- a/zig/kernels/cuda/exl3_block/x3ld_epi.cu
++++ b/zig/kernels/cuda/exl3_block/x3ld_epi.cu
+@@ -82,7 +82,8 @@ __device__ __forceinline__ void gateup_block(const float* __restrict__ Z, int e,
+ }
+ 
+ // MODE 0: gate/up + gateup_epilogue; 1: down + down_combine (OutT the combine's output).
+-template <int CB, int NT, int PD, int LO, int HI, int MODE, typename OutT>
++// SHARED_PD > 0 adds an explicit case 10 (the shared expert in 1.55 bpw checkpoints) at prefetch depth SHARED_PD.
++template <int CB, int NT, int PD, int LO, int HI, int MODE, typename OutT, int SHARED_PD = 0>
+ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half* __restrict__ X1,
+                                          const int64_t* __restrict__ TP0, const int64_t* __restrict__ TP1,
+                                          const int* __restrict__ K2_0, const int* __restrict__ K2_1,
+@@ -138,6 +139,8 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+     case K2_:                                                                                                    \
+         if constexpr (K2_ >= LO && K2_ <= HI)                                                                    \
+             ld_tiles<CB, K2_, NT, PD, 0>(T, NTILES, kt0, per_warp, nt0, X, K, rows_sh, stage, lane, acc);       \
++        else if constexpr (K2_ == 10 && SHARED_PD > 0)                                                           \
++            ld_tiles<CB, 10, NT, SHARED_PD, 0>(T, NTILES, kt0, per_warp, nt0, X, K, rows_sh, stage, lane, acc); \
+         else                                                                                                     \
+             __trap();                                                                                            \
+         break;
+@@ -311,3 +314,19 @@ DSV41_X3LD_EPI_INST(2, 8, 8)
+ DSV41_X3LD_EPI_INST(2, 2, 10)
+ DSV41_X3LD_EPI_INST(2, 2, 12)
+ DSV41_X3LD_EPI_INST(4, 2, 5)
++extern "C" __global__ void __launch_bounds__(128, 3) dsv41_x3ld_epi_gu_5_2_5(DSV41_X3LD_EPI_ARGS) {
++    dsv41_x3ld_epi::epi_body<2, 8, 5, 2, 5, 0, float>(DSV41_X3LD_EPI_PASS);
++}
++// 0109: 1.55 bpw checkpoints mix routed K2=2..5 with shared expert K2=10; handle K2=10 at PD=2 without hurting routed PD=4/5!
++extern "C" __global__ void __launch_bounds__(128, 3) dsv41_x3ld_epi_gu_4_2_5_s10(DSV41_X3LD_EPI_ARGS) {
++    dsv41_x3ld_epi::epi_body<2, 8, 4, 2, 5, 0, float, 2>(DSV41_X3LD_EPI_PASS);
++}
++extern "C" __global__ void __launch_bounds__(128, 3) dsv41_x3ld_epi_dn_4_2_5_s10(DSV41_X3LD_EPI_ARGS) {
++    dsv41_x3ld_epi::epi_body<2, 8, 4, 2, 5, 1, float, 2>(DSV41_X3LD_EPI_PASS);
++}
++extern "C" __global__ void __launch_bounds__(128, 3) dsv41_x3ld_epi_dnb_4_2_5_s10(DSV41_X3LD_EPI_ARGS) {
++    dsv41_x3ld_epi::epi_body<2, 8, 4, 2, 5, 1, __nv_bfloat16, 2>(DSV41_X3LD_EPI_PASS);
++}
++extern "C" __global__ void __launch_bounds__(128, 3) dsv41_x3ld_epi_gu_5_2_5_s10(DSV41_X3LD_EPI_ARGS) {
++    dsv41_x3ld_epi::epi_body<2, 8, 5, 2, 5, 0, float, 2>(DSV41_X3LD_EPI_PASS);
++}
+diff --git a/zig/src/cuda/carveout_lend.zig b/zig/src/cuda/carveout_lend.zig
+index 13e52750..e4e34ac7 100644
+--- a/zig/src/cuda/carveout_lend.zig
++++ b/zig/src/cuda/carveout_lend.zig
+@@ -88,10 +88,19 @@ pub fn slab(path: []const u8, key: []const u8, want: usize, said: *Reason) Error
+     // An ask above maxInt - (gran - 1) has no rounded-up form: refused here, never wrapped, before the daemon.
+     if (want > std.math.maxInt(usize) - (gran - 1)) return error.SliceTooLarge;
+     const ask = std.mem.alignForward(usize, want, gran);
+-    const sock = try connect(path);
+-    errdefer _ = linux.close(sock);
++    var sock = try connect(path);
++    errdefer if (sock >= 0) {
++        _ = linux.close(sock);
++    };
+     try send(sock, key, ask);
+-    const reply = try receive(sock, said);
++    const reply = receive(sock, said) catch |err| retry: {
++        if (err != error.DaemonSilent) return err;
++        _ = linux.close(sock);
++        sock = -1;
++        sock = connect(path) catch return error.NoDaemon;
++        try send(sock, key, ask);
++        break :retry try receive(sock, said);
++    };
+     errdefer _ = linux.close(reply.fd);
+     if (reply.size < want or reply.size == 0) return error.SliceTooSmall; // less than planned is a refusal
+     // The reply's size is the authority. A seekable descriptor's own length is checked too, its offset put back.
+@@ -123,7 +132,7 @@ fn connect(path: []const u8) Error!linux.fd_t {
+ }
+ 
+ /// Seconds the daemon has to answer; a variable so a host test need not wait this long.
+-pub var wait_s: isize = 10;
++pub var wait_s: isize = 30;
+ 
+ /// One request datagram: the key, the op and the ask, as JSON.
+ pub fn send(sock: linux.fd_t, key: []const u8, want: usize) Error!void {
+diff --git a/zig/src/cuda/exl3_block_dense.zig b/zig/src/cuda/exl3_block_dense.zig
+index 5f1c0d94..ee863cfa 100644
+--- a/zig/src/cuda/exl3_block_dense.zig
++++ b/zig/src/cuda/exl3_block_dense.zig
+@@ -285,8 +285,8 @@ pub const Functions = struct {
+         inline for (dense3_k2s, 0..) |k2, i| {
+             inline for (lanes_cfgs, 0..) |c, j| {
+                 f.lanes[i][j] = try dense3.function(lanesSymbol(k2, c[0], c[1]));
+-                // 0065: single-pass epilogue for M=9..12 needs up to 48 KiB dynamic SMEM (+ 16 B static) at WK=8.
+-                if (c[0] == 8) try f.lanes[i][j].allowDynamicShared(48 * 1024);
++                // 0065/0109: single-pass epilogue for M=9..16 needs up to 64 KiB dynamic SMEM (+ 16 B static) at WK=8.
++                if (c[0] == 8) try f.lanes[i][j].allowDynamicShared(64 * 1024);
+             }
+             f.lanes_unpack[i] = try dense3.function(lanesUnpackSymbol(k2));
+         }
+@@ -313,9 +313,9 @@ fn redSmem(wk: usize, m: usize) usize {
+     return wk * @min(m, 8) * 128 * 4;
+ }
+ 
+-/// 0065: dense3 lanes_linear_kernel single-pass epilogue for M=9..12 (up to 48 KiB at WK=8, opted in during resolve).
++/// 0065/0109: dense3 lanes_linear_kernel single-pass epilogue for M=9..16 (up to 64 KiB at WK=8, opted in during resolve).
+ fn lanesRedSmem(wk: usize, m: usize) usize {
+-    const rh: usize = if (m >= 9 and m <= 12) m else @min(m, 8);
++    const rh: usize = if (m >= 9 and m <= 16) m else @min(m, 8);
+     return wk * rh * 128 * 4;
+ }
+ 
+diff --git a/zig/src/cuda/exl3_block_exl3.zig b/zig/src/cuda/exl3_block_exl3.zig
+index 015b51e5..c15a459f 100644
+--- a/zig/src/cuda/exl3_block_exl3.zig
++++ b/zig/src/cuda/exl3_block_exl3.zig
+@@ -154,8 +154,13 @@ pub const Functions = struct {
+     gm3_gu1_fixed: [gm3_gu1_fixed_k2s.len]Gm, // 0077: [0]=K2 5, [1]=K2 6 for v3_variants[1]
+     gm3_rot_q8: cuda.Function, // 0090: fused rot_in + k16-permuted E4M3 quantization
+     gm3_fp8_gu: [5]Gm, // 0090/0106: K2=2,3,4,5,6 FP8 mma.m16n8k32.e4m3 gate/up (3 CTAs/SM)
++    gm3_fp8_gu_mix: Gm, // 0110: unsplit mixed K2=2..6 FP8 gate/up (optional fused xd_q8 quant)
++    gm3_fp8_dn_mix: Gm, // 0110: unsplit mixed K2=2..6 FP8 down (MATS=1, MTL=1, block-128 scale)
+     epi: [3][epi_pds.len][ranges.len]cuda.Function, // [EpiKind][pd - 1][range]
+     epi4_2_5: [3]?cuda.Function = .{ null, null, null }, // 0107: PD=4 specialized for 1.55 bpw (LO=2, HI=5)
++    epi4_2_5_s10: [3]?cuda.Function = .{ null, null, null }, // 0109: routed K2=2..5 (PD=4) + shared K2=10 (PD=2)
++    epi5_2_5: ?cuda.Function = null, // 0109: PD=5 gu (nkt=20, 0 spills, 3 CTAs/SM)
++    epi5_2_5_s10: ?cuda.Function = null, // 0109: PD=5 gu routed K2=2..5 + shared K2=10 (PD=2)
+ 
+     pub fn resolveBase(experts: cuda.Module) !Functions {
+         var f: Functions = undefined;
+@@ -192,6 +197,13 @@ pub const Functions = struct {
+             x3ld_epi.function("dsv41_x3ld_epi_dn_4_2_5") catch null,
+             x3ld_epi.function("dsv41_x3ld_epi_dnb_4_2_5") catch null,
+         };
++        f.epi4_2_5_s10 = .{
++            x3ld_epi.function("dsv41_x3ld_epi_gu_4_2_5_s10") catch null,
++            x3ld_epi.function("dsv41_x3ld_epi_dn_4_2_5_s10") catch null,
++            x3ld_epi.function("dsv41_x3ld_epi_dnb_4_2_5_s10") catch null,
++        };
++        f.epi5_2_5 = x3ld_epi.function("dsv41_x3ld_epi_gu_5_2_5") catch null;
++        f.epi5_2_5_s10 = x3ld_epi.function("dsv41_x3ld_epi_gu_5_2_5_s10") catch null;
+         f.group_rot = try router_glue.function("router_group_rot");
+         inline for (gm_k2s, 0..) |k2, ki| {
+             inline for (.{ 1, 2 }) |xm| inline for (0..gu_tiles.len) |c| {
+@@ -214,6 +226,8 @@ pub const Functions = struct {
+         f.gm3_fp8_gu[2] = try gmResolve(x3gm3, "tf_x3gm_fp8_gu_k4", .{ .threads = 256, .smem = 24576 }, optin);
+         f.gm3_fp8_gu[3] = try gmResolve(x3gm3, "tf_x3gm_fp8_gu_k5", .{ .threads = 256, .smem = 26624 }, optin);
+         f.gm3_fp8_gu[4] = try gmResolve(x3gm3, "tf_x3gm_fp8_gu_k6", .{ .threads = 256, .smem = 28672 }, optin);
++        f.gm3_fp8_gu_mix = try gmResolve(x3gm3, "tf_x3gm_fp8_gu_mix", .{ .threads = 256, .smem = 28672 }, optin);
++        f.gm3_fp8_dn_mix = try gmResolve(x3gm3, "tf_x3gm_fp8_dn_mix", .{ .threads = 256, .smem = 14336 }, optin);
+         f.gm_plan = try x3gm_plan.function("_ZN15dsv41_x3gm_plan11plan_kernelEPKiiiiPiS2_S2_S2_S2_");
+         f.gm_rot = .{ .{ try x3gm.function(gm_sym.rot_bf16_1), try x3gm.function(gm_sym.rot_bf16_2) }, .{ try x3gm.function(gm_sym.rot_f16_1), try x3gm.function(gm_sym.rot_f16_2) } };
+         return f;
+@@ -367,8 +381,19 @@ pub const Ops = struct {
+     /// TF_DSV41_X3LD_EPI: x3ld (nt 8) with the gateup_epilogue (`gu`) or down_combine (`dn` / `dnb`) in its tail.
+     pub fn x3ldEpi(o: Ops, g: Grouped, kind: EpiKind, pd: u32, epi: Epi) !void {
+         if (epi.ticket == 0 or epi.pick == 0) return error.Shape;
++        const use_pd5_s10 = (pd == 5 and kind == .gu and g.mats == 2 and g.lo >= 2 and g.hi == 10 and g.SK > 0 and g.K % (16 * g.SK * 4) == 0 and (g.K / (16 * g.SK * 4)) % 5 == 0 and g.N % 128 == 0 and g.slots > 0 and g.slots <= 32 and g.P % g.slots == 0);
++        const use_pd4_s10 = (pd == 4 and g.lo >= 2 and g.hi == 10 and g.SK > 0 and g.K % (16 * g.SK * 4) == 0 and (g.K / (16 * g.SK * 4)) % 4 == 0 and g.N % 128 == 0 and g.slots > 0 and g.slots <= 32 and g.P % g.slots == 0);
++        const use_pd5 = (pd == 5 and kind == .gu and g.mats == 2 and g.lo >= 2 and g.hi <= 5 and g.SK > 0 and g.K % (16 * g.SK * 4) == 0 and (g.K / (16 * g.SK * 4)) % 5 == 0 and g.N % 128 == 0 and g.slots > 0 and g.slots <= 32 and g.P % g.slots == 0);
+         const use_pd4 = (pd == 4 and g.lo >= 2 and g.hi <= 5 and g.SK > 0 and g.K % (16 * g.SK * 4) == 0 and (g.K / (16 * g.SK * 4)) % 4 == 0 and g.N % 128 == 0 and g.slots > 0 and g.slots <= 32 and g.P % g.slots == 0);
+-        const fun: cuda.Function = if (use_pd4) blk: {
++        const fun: cuda.Function = if (use_pd5_s10)
++            o.f.epi5_2_5_s10 orelse return error.Unsupported
++        else if (use_pd4_s10) blk: {
++            if (kind == .gu and g.mats != 2) return error.Shape;
++            if ((kind == .dn or kind == .dnb) and (g.mats != 1 or g.SK != 1)) return error.Shape;
++            break :blk o.f.epi4_2_5_s10[@backingInt(kind)] orelse return error.Unsupported;
++        } else if (use_pd5)
++            o.f.epi5_2_5 orelse return error.Unsupported
++        else if (use_pd4) blk: {
+             if (kind == .gu and g.mats != 2) return error.Shape;
+             if ((kind == .dn or kind == .dnb) and (g.mats != 1 or g.SK != 1)) return error.Shape;
+             break :blk o.f.epi4_2_5[@backingInt(kind)] orelse return error.Unsupported;
+@@ -505,6 +530,8 @@ pub const Ops = struct {
+     pub const gm3Gateup = gmk.gm3Gateup;
+     pub const gm3GateupFixed = gmk.gm3GateupFixed;
+     pub const gm3Fp8Gateup = gmk.gm3Fp8Gateup;
++    pub const gm3Fp8GateupMix = gmk.gm3Fp8GateupMix;
++    pub const gm3Fp8DownMix = gmk.gm3Fp8DownMix;
+     pub const gm3Down = gmk.gm3Down;
+     pub const gmPlan = gmk.gmPlan;
+     pub const gmDequant = gmk.gmDequant;
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index dfa5de57..94e13b60 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -437,6 +437,7 @@ pub const Emitter = struct {
+     }
+ 
+     var dense_gb10_cached: ?bool = null;
++    var dense_gb10_target_cached: ?usize = null;
+     var dense_gb10_mtp_cached: ?bool = null;
+     var dense_pdl_cached: ?bool = null;
+ 
+@@ -447,6 +448,14 @@ pub const Emitter = struct {
+         return v;
+     }
+ 
++    fn denseGb10Target() usize {
++        if (dense_gb10_target_cached) |v| return v;
++        const v = @import("sys").environment.read(u32, "TF_DSV41_DENSE_GB10_TARGET", 28) catch 28;
++        const clamped: usize = @intCast(@max(16, @min(128, v)));
++        dense_gb10_target_cached = clamped;
++        return clamped;
++    }
++
+     fn denseGb10MtpEnabled() bool {
+         if (dense_gb10_mtp_cached) |v| return v;
+         const v = @import("sys").environment.read(bool, "TF_DSV41_DENSE_GB10_MTP", true) catch true;
+@@ -504,8 +513,9 @@ pub const Emitter = struct {
+             var pl = dense.plan(p.k, p.n);
+             if (all_gb10 and total_nb >= 10) {
+                 const kt = p.k / 16;
++                const target_ctas = denseGb10Target();
+                 var sk: usize = 1;
+-                while (total_nb * sk < 28 and sk < 8) sk *= 2;
++                while (total_nb * sk < target_ctas and sk < 8) sk *= 2;
+                 if (kt % (sk * 8) == 0) {
+                     const pw = kt / (sk * 8);
+                     if (pw >= 8 and pw % 2 == 0) pl = .{ sk, 8 };
+diff --git a/zig/src/families/deepseek_v41/block_moe.zig b/zig/src/families/deepseek_v41/block_moe.zig
+index f07862e3..9a3418ac 100644
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -292,16 +292,21 @@ pub fn moe(e: *E, L: u32) !void {
+     const limit: Arg = .{ .f = E.dec(e.cfg.swiglu_limit) };
+     if (e.o.x3ld_epi) {
+         // TF_DSV41_X3LD_EPI: the same x3ld work with the epilogues in its tail behind a last-arrival ticket; same bits.
+-        // 0107: default PD=4 for 1.55 bpw (K2 in 2..5) and PD=2 otherwise (was hardcoded PD=1!).
+-        const epi_pd_req: i64 = @import("sys").environment.read(i64, "TF_DSV41_X3LD_EPI_PD", 4) catch 4;
+-        const gu_pd4 = (epi_pd_req >= 4 and r[0][0] >= 2 and r[0][1] <= 5 and @rem(@divExact(D, 16), 4 * 4 * 4) == 0);
+-        const gu_pd: i64 = if (gu_pd4) 4 else if (epi_pd_req >= 2 and @rem(@divExact(D, 16), 4 * 4 * 2) == 0) 2 else 1;
+-        const gu_lo: i64 = if (gu_pd4) 2 else gu[0];
+-        const gu_hi: i64 = if (gu_pd4) 5 else gu[1];
+-        const dn_pd4 = (epi_pd_req >= 4 and r[1][0] >= 2 and r[1][1] <= 5 and @rem(@divExact(I, 16), 1 * 4 * 4) == 0);
++        // 0107/0109: default PD=2 (2_2_10) optimal on GB10; PD=4/5 (4_2_5_s10 / 5_2_5_s10) opt-in via TF_DSV41_X3LD_EPI_PD.
++        const epi_pd_req: i64 = @import("sys").environment.read(i64, "TF_DSV41_X3LD_EPI_PD", 2) catch 2;
++        const gu_155 = (r[0][0] >= 2 and (r[0][1] <= 5 or r[0][1] == 10));
++        const gu_hi_cap: i64 = if (r[0][1] == 10) 10 else 5;
++        const gu_pd5 = (epi_pd_req >= 5 and gu_155 and @rem(@divExact(D, 16), 4 * 4 * 5) == 0);
++        const gu_pd4 = (!gu_pd5 and epi_pd_req >= 4 and gu_155 and @rem(@divExact(D, 16), 4 * 4 * 4) == 0);
++        const gu_pd: i64 = if (gu_pd5) 5 else if (gu_pd4) 4 else if (epi_pd_req >= 2 and @rem(@divExact(D, 16), 4 * 4 * 2) == 0) 2 else 1;
++        const gu_lo: i64 = if (gu_pd5 or gu_pd4) 2 else gu[0];
++        const gu_hi: i64 = if (gu_pd5 or gu_pd4) gu_hi_cap else gu[1];
++        const dn_155 = (r[1][0] >= 2 and (r[1][1] <= 5 or r[1][1] == 10));
++        const dn_hi_cap: i64 = if (r[1][1] == 10) 10 else 5;
++        const dn_pd4 = (epi_pd_req >= 4 and dn_155 and @rem(@divExact(I, 16), 1 * 4 * 4) == 0);
+         const dn_pd: i64 = if (dn_pd4) 4 else if (epi_pd_req >= 2 and @rem(@divExact(I, 16), 1 * 4 * 2) == 0) 2 else 1;
+         const dn_lo: i64 = if (dn_pd4) 2 else dn[0];
+-        const dn_hi: i64 = if (dn_pd4) 5 else dn[1];
++        const dn_hi: i64 = if (dn_pd4) dn_hi_cap else dn[1];
+         const mt = std.math.divCeil(i64, n, 16) catch unreachable;
+         const ticket = try e.buf("{s}.epi", .{sc}, .i32, &.{@max(P * mt * @divExact(I, 128), n * @divExact(D, 128))});
+         try e.ext("tf_dsv41_x3ld_epi_v1.gateup", &.{
+diff --git a/zig/src/families/deepseek_v41/block_wide.zig b/zig/src/families/deepseek_v41/block_wide.zig
+index 4f1d1f86..0d0ff817 100644
+--- a/zig/src/families/deepseek_v41/block_wide.zig
++++ b/zig/src/families/deepseek_v41/block_wide.zig
+@@ -170,7 +170,7 @@ pub fn routerCfg(n: i64) [3]i64 {
+     return .{ @intCast(t), 2, 0 };
+ }
+ 
+-/// 0081: backbone/DSpark routerCfg with optional NW=4 bitmask (bit0=RT8, bit1=RT9, bit2=RT10, bit3=RT12, bit4=DSpark).
++/// 0081/0109: backbone/DSpark routerCfg with optional NW=4 bitmask (bit0=RT8, bit1=RT9, bit2=RT10, bit3=RT12, bit4=DSpark, bit5=RT16).
+ pub fn routerCfgFor(n: i64, backbone: bool) [3]i64 {
+     var rc = routerCfg(n);
+     if (rc[2] != 0) return rc;
+@@ -181,6 +181,7 @@ pub fn routerCfgFor(n: i64, backbone: bool) [3]i64 {
+         9 => 2,
+         10 => 4,
+         12 => 8,
++        16 => 32,
+         else => 0,
+     };
+     if ((mask & bit) != 0) rc[1] = 4;
+-- 
+2.53.0
+

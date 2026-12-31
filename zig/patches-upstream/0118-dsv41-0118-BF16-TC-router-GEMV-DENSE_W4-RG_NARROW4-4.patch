@@ -1,0 +1,358 @@
+From 5691fac3a7f0056cb6a16f913bdee4a51f047517 Mon Sep 17 00:00:00 2001
+From: TensorFold R6 <r6@local>
+Date: Sat, 26 Dec 2026 11:40:00 +0200
+Subject: [PATCH 118/120] dsv41: 0118 BF16 TC router GEMV, DENSE_W4,
+ RG_NARROW4=47, nuc chunks
+
+---
+ zig/kernels/cuda/deepseek_v41/router_gemv.cu  | 202 ++++++++++++++++++
+ zig/src/families/deepseek_v41/block.zig       |  18 +-
+ zig/src/families/deepseek_v41/block_wide.zig  |   2 +-
+ zig/src/families/deepseek_v41/dspark_dev.zig  |   2 +-
+ zig/src/families/deepseek_v41/kernels_ops.zig |  13 ++
+ .../deepseek_v41/sampling_kernels.zig         |   2 +-
+ .../families/deepseek_v41/serve_engine.zig    |   5 +
+ 7 files changed, 240 insertions(+), 4 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/router_gemv.cu b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
+index 47573679..d72e66f0 100644
+--- a/zig/kernels/cuda/deepseek_v41/router_gemv.cu
++++ b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
+@@ -550,3 +550,205 @@ extern "C" __global__ void __launch_bounds__(128) dsv41_rg_select_only(
+     dsv41_rg::select_row(lg + (size_t)r * E, bias, E, K, slots, scale, eps, kit,
+                          pick + (size_t)r * slots, wts + (size_t)r * slots, psh, lane, dsv41_rg::Prune{});
+ }
++
++// R6: BF16 Tensor Core mma.m16n8k16 (FP32 accum) router + parallel sqrt(softplus) + fast group_rows.
++// For E=384, D=5120, R<=16, K<=8, select=1, group=1: grid=(48,1,1), block=512 (NW=16, 1 exact wave on GB10).
++// Microbench on RTX Spark N1X: R=1..16 27.5..31.4us (vs 37.7..158.5us narrow), pick/wts/grp diff=0.
++namespace dsv41_rg {
++__device__ __forceinline__ void mma_bf16_16816_rg(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
++    asm volatile(
++        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
++        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
++        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
++        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
++}
++
++__device__ __forceinline__ void select_row_pre384(const float* s_arr, const float* __restrict__ bias, int E, int K,
++                                                  int slots, float scale, float eps, int kit, int* pick, float* wts,
++                                                  int* psh, int lane, const Prune& P) {
++    constexpr int EPL_ = 12;  // 384 / 32 exact
++    float s[EPL_], ch[EPL_];
++#pragma unroll
++    for (int i = 0; i < EPL_; ++i) {
++        const int e = lane + 32 * i;
++        s[i] = __ldcg(s_arr + e);
++        ch[i] = __fadd_rn(s[i], bias[e]);
++    }
++    float sp[KMAX];
++    int ip[KMAX];
++    float total = 0.0f;
++#pragma unroll
++    for (int t = 0; t < KMAX; ++t) {
++        if (t >= K) break;
++        float bv = -INFINITY;
++        int bi = 0x7fffffff;
++#pragma unroll
++        for (int i = 0; i < EPL_; ++i)
++            if (ch[i] > bv) { bv = ch[i]; bi = lane + 32 * i; }
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) {
++            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
++            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
++            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
++        }
++        float mine = 0.0f;
++#pragma unroll
++        for (int i = 0; i < EPL_; ++i)
++            if (lane + 32 * i == bi) { mine = s[i]; ch[i] = -INFINITY; }
++        sp[t] = __shfl_sync(0xffffffffu, mine, bi & 31);
++        ip[t] = bi;
++        total = __fadd_rn(total, sp[t]);
++    }
++    if (lane == 0) {
++        float wv[KMAX];
++#pragma unroll
++        for (int t = 0; t < KMAX; ++t) {
++            if (t >= K) break;
++            wv[t] = __fmul_rn(scale, __fdiv_rn(sp[t], __fadd_rn(total, eps)));
++        }
++        if (P.on) prune_row(P, K, wv, ip);
++#pragma unroll
++        for (int t = 0; t < KMAX; ++t) {
++            if (t >= K) break;
++            pick[t] = ip[t];
++            wts[t] = kit ? __half2float(__float2half_rn(wv[t])) : wv[t];
++            psh[t] = ip[t];
++        }
++        if (slots > K) { pick[K] = E; wts[K] = 1.0f; psh[K] = E; }
++    }
++}
++
++template <int NW>
++__device__ __forceinline__ void group_rows_fast(const Args& a, const int* psh, int* sh, int tid) {
++    constexpr int T = NW * 32;
++    int* gc = sh;
++    int* gpl = gc + GE_MAX;
++    int* cpl = gpl + GE_MAX;
++    int* wtot = cpl + PICKS_MAX;
++    const int n = a.R * a.slots, GE = a.GE, lane = tid & 31, warp = tid >> 5;
++    for (int e = tid; e < GE; e += T) gc[e] = 0;
++    __syncthreads();
++    for (int i = tid; i < n; i += T) {
++        const int e = psh[i];
++        if (e >= 0 && e < GE) atomicAdd(gc + e, 1);
++    }
++    __syncthreads();
++    const int sh_e = GE - 1;
++    const int sh_used = (GE > 0 && gc[sh_e] > 0) ? 1 : 0;
++    const int used = (tid < GE && tid != sh_e && gc[tid] > 0) ? 1 : 0;
++    int inc = used;
++#pragma unroll
++    for (int o = 1; o < 32; o <<= 1) {
++        const int v = __shfl_up_sync(0xffffffffu, inc, o);
++        if (lane >= o) inc += v;
++    }
++    if (lane == 31) wtot[warp] = inc;
++    __syncthreads();
++    int base = 0, total = 0;
++#pragma unroll
++    for (int w = 0; w < NW; ++w) {
++        base += (w < warp) ? wtot[w] : 0;
++        total += wtot[w];
++    }
++    const int ntotal = total + sh_used;
++    if (tid < GE && tid != sh_e && gc[tid] > 0) {
++        const int place = sh_used + base + inc - 1;
++        a.gid[place] = tid;
++        gpl[tid] = place;
++        cpl[place] = gc[tid];
++    }
++    if (tid == 0) {
++        if (sh_used) { a.gid[0] = sh_e; gpl[sh_e] = 0; cpl[0] = gc[sh_e]; }
++        a.gcnt[0] = ntotal;
++    }
++    __syncthreads();
++    if (tid < n) {
++        const int e = psh[tid];
++        if (e >= 0 && e < GE) {
++            int rank = 0;
++            for (int q = 0; q < tid; ++q) rank += (psh[q] == e);
++            if (rank < a.maxm) a.gmem[(size_t)gpl[e] * a.maxm + rank] = (tid / a.slots) * 32 + tid % a.slots;
++        }
++    }
++    for (int q = tid; q < ntotal * a.maxm; q += T)
++        if (q % a.maxm >= cpl[q / a.maxm]) a.gmem[q] = -1;
++}
++}  // namespace dsv41_rg
++
++extern "C" __global__ void __launch_bounds__(512) dsv41_rg_tc_fast(const dsv41_rg::Args a) {
++    using namespace dsv41_rg;
++    constexpr int NW = 16, PD = 2;
++    uint64_t pol;
++    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol));
++    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++    const int g = lane >> 2, t = lane & 3;
++    constexpr int ITERS = (D / 32) / NW;  // 10
++    const int e0 = blockIdx.x * 8;
++    const uint4* wp = reinterpret_cast<const uint4*>(a.w + (size_t)(e0 + g) * D) + warp * ITERS * 4 + t;
++    const int r0 = g < a.R ? g : a.R - 1;
++    const int r1 = (g + 8) < a.R ? (g + 8) : a.R - 1;
++    const uint4* xp0 = reinterpret_cast<const uint4*>(a.x + (size_t)r0 * a.xs) + warp * ITERS * 4 + t;
++    const uint4* xp1 = reinterpret_cast<const uint4*>(a.x + (size_t)r1 * a.xs) + warp * ITERS * 4 + t;
++    auto ld_w = [&](int it) {
++        uint4 u;
++        asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
++                     : "=r"(u.x), "=r"(u.y), "=r"(u.z), "=r"(u.w) : "l"(wp + it * 4), "l"(pol));
++        return u;
++    };
++    auto xpose = [&](uint4 u, uint32_t& o0, uint32_t& o1, uint32_t& o2, uint32_t& o3) {
++        const bool p1 = (t & 1) != 0, p2 = (t & 2) != 0;
++        const uint32_t r0v = __shfl_xor_sync(0xffffffffu, p1 ? u.x : u.y, 1);
++        const uint32_t r1v = __shfl_xor_sync(0xffffffffu, p1 ? u.z : u.w, 1);
++        const uint32_t ax = p1 ? r0v : u.x, ay = p1 ? u.y : r0v, az = p1 ? r1v : u.z, aw = p1 ? u.w : r1v;
++        const uint32_t rx2 = __shfl_xor_sync(0xffffffffu, p2 ? ax : az, 2);
++        const uint32_t ry2 = __shfl_xor_sync(0xffffffffu, p2 ? ay : aw, 2);
++        o0 = p2 ? rx2 : ax; o1 = p2 ? ry2 : ay; o2 = p2 ? az : rx2; o3 = p2 ? aw : ry2;
++    };
++    float d[4] = {0.f, 0.f, 0.f, 0.f};
++    uint4 wr[PD], xr0[PD], xr1[PD];
++#pragma unroll
++    for (int p = 0; p < PD; ++p) { wr[p] = ld_w(p); xr0[p] = __ldg(xp0 + p * 4); xr1[p] = __ldg(xp1 + p * 4); }
++#pragma unroll
++    for (int it = 0; it < ITERS; ++it) {
++        const uint4 w = wr[it % PD], a0 = xr0[it % PD], a1 = xr1[it % PD];
++        if (it + PD < ITERS) { wr[it % PD] = ld_w(it + PD); xr0[it % PD] = __ldg(xp0 + (it + PD) * 4); xr1[it % PD] = __ldg(xp1 + (it + PD) * 4); }
++        uint32_t bt[4], at0[4], at1[4];
++        xpose(w, bt[0], bt[1], bt[2], bt[3]);
++        xpose(a0, at0[0], at0[1], at0[2], at0[3]);
++        xpose(a1, at1[0], at1[1], at1[2], at1[3]);
++        uint32_t bf0[2] = {bt[0], bt[1]}, bf1[2] = {bt[2], bt[3]};
++        uint32_t af0[4] = {at0[0], at1[0], at0[1], at1[1]};
++        uint32_t af1[4] = {at0[2], at1[2], at0[3], at1[3]};
++        mma_bf16_16816_rg(d, af0, bf0);
++        mma_bf16_16816_rg(d, af1, bf1);
++    }
++    __shared__ float red[NW][16][8];
++    if (g < a.R) { red[warp][g][2 * t] = d[0]; red[warp][g][2 * t + 1] = d[1]; }
++    if (g + 8 < a.R) { red[warp][g + 8][2 * t] = d[2]; red[warp][g + 8][2 * t + 1] = d[3]; }
++    __syncthreads();
++    if (tid < a.R * 8) {
++        const int r = tid >> 3, c = tid & 7;
++        float s = red[0][r][c];
++#pragma unroll
++        for (int w = 1; w < NW; ++w) s += red[w][r][c];
++        a.lg[(size_t)r * a.E + e0 + c] = __fsqrt_rn(softplus(s));
++    }
++    __shared__ int last_sh;
++    __shared__ int tail_sh[GROUP_INTS];
++    __threadfence();
++    __syncthreads();
++    if (tid == 0) last_sh = atomicAdd(a.cnt, 1) == 47;
++    __syncthreads();
++    if (!last_sh) return;
++    __threadfence();
++    if (warp < a.R) {
++        const int prot = (a.anchor_stride > 0 && (warp % a.anchor_stride == 0)) ? 1 : 0;
++        const Prune P = prot ? Prune{} : a.prune;
++        select_row_pre384(a.lg + (size_t)warp * a.E, a.bias, a.E, a.K, a.slots, a.scale, a.eps, a.kit,
++                          a.pick + (size_t)warp * a.slots, a.wts + (size_t)warp * a.slots,
++                          tail_sh + warp * a.slots, lane, P);
++    }
++    __syncthreads();
++    group_rows_fast<NW>(a, tail_sh, tail_sh + TAIL_INTS, tid);
++    if (tid == 0) a.cnt[0] = 0;
++}
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 18de5830..75c736d5 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -457,6 +457,17 @@ pub const Emitter = struct {
+     var dense_gb10_target_cached: ?usize = null;
+     var dense_gb10_mtp_cached: ?bool = null;
+     var dense_pdl_cached: ?bool = null;
++    var dense_w4_cached: ?u32 = null;
++
++    fn denseW4Mask() u32 {
++        if (dense_w4_cached) |v| return v;
++        const v: u32 = if (std.c.getenv("TF_DSV41_DENSE_W4")) |raw|
++            std.fmt.parseInt(u32, std.mem.span(raw), 10) catch 0
++        else
++            0;
++        dense_w4_cached = v;
++        return v;
++    }
+ 
+     fn denseGb10Enabled() bool {
+         if (dense_gb10_cached) |v| return v;
+@@ -533,7 +544,12 @@ pub const Emitter = struct {
+                 const target_ctas = denseGb10Target();
+                 var sk: usize = 1;
+                 while (total_nb * sk < target_ctas and sk < 8) sk *= 2;
+-                if (kt % (sk * 8) == 0) {
++                const w4m = denseW4Mask();
++                const w4_bit: u32 = if (std.mem.eql(u8, tag, "q")) 1 else if (std.mem.eql(u8, tag, "o")) 2 else if (std.mem.eql(u8, tag, "wo_b")) 4 else if (std.mem.eql(u8, tag, "x")) 8 else 0;
++                const want_w4 = (w4m & w4_bit) != 0 and k2 == 10;
++                if (want_w4 and kt % (sk * 4) == 0 and (kt / (sk * 4)) >= 2 and (kt / (sk * 4)) % 2 == 0) {
++                    pl = .{ sk, 4 };
++                } else if (kt % (sk * 8) == 0) {
+                     const pw = kt / (sk * 8);
+                     if (pw >= 8 and pw % 2 == 0) pl = .{ sk, 8 };
+                 }
+diff --git a/zig/src/families/deepseek_v41/block_wide.zig b/zig/src/families/deepseek_v41/block_wide.zig
+index 70fdd1a9..b31fa5fb 100644
+--- a/zig/src/families/deepseek_v41/block_wide.zig
++++ b/zig/src/families/deepseek_v41/block_wide.zig
+@@ -155,7 +155,7 @@ var rg_narrow4_cached: ?u32 = null;
+ 
+ fn rgNarrow4Mask() u32 {
+     if (rg_narrow4_cached) |v| return v;
+-    const v = @import("sys").environment.read(u32, "TF_DSV41_RG_NARROW4", 15) catch 15;
++    const v = @import("sys").environment.read(u32, "TF_DSV41_RG_NARROW4", 47) catch 47;
+     rg_narrow4_cached = v;
+     return v;
+ }
+diff --git a/zig/src/families/deepseek_v41/dspark_dev.zig b/zig/src/families/deepseek_v41/dspark_dev.zig
+index a34bfbc4..0927d77b 100644
+--- a/zig/src/families/deepseek_v41/dspark_dev.zig
++++ b/zig/src/families/deepseek_v41/dspark_dev.zig
+@@ -786,7 +786,7 @@ pub const Dev = struct {
+                 try ops.dsMarkovScoresFull(lg_ptr, V, V, x.vocab_lo, S, width, logit_width, step_i, @intCast(cfg_vocab), s64, tok_ptr, mw1, mw2, @intCast(cfg_mk_rank), a_step, b_step, anc.ptr);
+             }
+             if (use_nuc) {
+-                try fns.dsNuc64Local(r.stream, anc.ptr, V, 2048, x.vocab_lo, S, width, step_i, s64 + 8 * @as(u64, pos_off), x.full_params.?.ptr, x.full_nuc_part.?.ptr, x.full_nuc_local.?.ptr);
++                try fns.dsNuc64Local(r.stream, anc.ptr, V, chunk_sz, x.vocab_lo, S, width, step_i, s64 + 8 * @as(u64, pos_off), x.full_params.?.ptr, x.full_nuc_part.?.ptr, x.full_nuc_local.?.ptr);
+                 // Each DsNucRecord = 560 B = 70 f64 words (560-2240 B/rank total <= 4096 B fast RoCE mailbox).
+                 const nuc_src = if (x.world == 1) x.full_nuc_local.?.ptr else blk: {
+                     try x.comm.allGather(x.full_nuc_local.?.ptr, x.full_nuc_gath.?.ptr, dk.sampling.Functions.ds_nuc_record_f64 * S, .f64, r.stream.handle);
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index c346c644..c9484816 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -42,6 +42,7 @@ pub const Functions = struct {
+     narrow: [rg.rts.len][rg.narrow.len]cuda.Function,
+     narrow_extra: [rg.narrow_extra_rts.len][2]cuda.Function, // [rt_idx][0=NW 2, 1=NW 4]
+     rg_select_only: ?cuda.Function = null,
++    rg_tc: ?cuda.Function = null,
+     pfd: [pfd.k2s.len][2][pfd.cfgs.len]?cuda.Function, // [k2][lanes][cfg]; K2 16 has no lanes kernels
+     pfd_dequant: [pfd.k2s.len][2]?cuda.Function,
+     /// Native sm_121 FP8 Tensor Core (QMMA.16832) pfdense for K2=10,12 mul1; null in older fatbins
+@@ -147,6 +148,7 @@ pub const Functions = struct {
+             f.narrow_extra[i][1] = try m_rg.function(rg.narrowSymbol(rt, 4));
+         }
+         f.rg_select_only = m_rg.function("dsv41_rg_select_only") catch null;
++        f.rg_tc = m_rg.function("dsv41_rg_tc_fast") catch null;
+         inline for (pfd.k2s, 0..) |k2, ki| inline for (.{ false, true }, 0..) |lanes, li| {
+             inline for (0..pfd.cfgs.len) |c| {
+                 if (lanes and k2 == 16) {
+@@ -495,6 +497,17 @@ pub const Ops = struct {
+         var args: cuda.Args = .{};
+         args.add(a);
+         if (ew == 0) {
++            const rg_tc_on = blk: {
++                const v = std.c.getenv("TF_DSV41_RG_TC") orelse break :blk true;
++                break :blk !std.mem.eql(u8, std.mem.span(v), "0");
++            };
++            if (rg_tc_on and o.f.rg_tc != null and a.select != 0 and a.group != 0 and
++                a.E == 384 and a.R >= 1 and a.R <= 16 and a.K >= 1 and a.K <= 8 and
++                a.GE >= 1 and a.GE <= 512 and a.maxm >= 1 and
++                (a.x & 15) == 0 and (a.w & 15) == 0 and @rem(a.xs, 8) == 0)
++            {
++                return o.go(o.f.rg_tc.?, .{ 48, 1, 1 }, 512, 0, null, &args);
++            }
+             if (nw == 2 or nw == 4) if (std.mem.indexOfScalar(u32, &rg.narrow_extra_rts, rt)) |ei| {
+                 return o.go(o.f.narrow_extra[ei][if (nw == 4) 1 else 0], .{ (E + nw - 1) / nw, (R + rt - 1) / rt, 1 }, nw * 32, 0, null, &args);
+             };
+diff --git a/zig/src/families/deepseek_v41/sampling_kernels.zig b/zig/src/families/deepseek_v41/sampling_kernels.zig
+index 2e4ebcf8..aac7561d 100644
+--- a/zig/src/families/deepseek_v41/sampling_kernels.zig
++++ b/zig/src/families/deepseek_v41/sampling_kernels.zig
+@@ -52,7 +52,7 @@ pub const Functions = struct {
+     pub const ds_nuc_k: usize = 64;
+     pub const ds_nuc_record_bytes: usize = 560;
+     pub const ds_nuc_record_f64: usize = 70;
+-    pub const ds_nuc_max_chunks: usize = 64;
++    pub const ds_nuc_max_chunks: usize = 128;
+ 
+     pub const FullSlotParam = extern struct {
+         seed: u64 = 0,
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 0dbd9ef2..aeb8c699 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -353,6 +353,11 @@ pub const Served = struct {
+             "TF_DSV41_INDEX_BOUND",
+             "TF_DSV41_L20_ID_CAND",
+             "TF_DSV41_X3LD_GRIDZ",
++            "TF_DSV41_X3LD_EPI_SK",
++            "TF_DSV41_X3LD_EPI_PD",
++            "TF_DSV41_TP1_NO_EXCHANGE",
++            "TF_DSV41_RG_TC",
++            "TF_DSV41_DENSE_W4",
+             "TF_DSV41_RG_NARROW4",
+             "TF_DSV41_SAMPLED_CAL",
+             "TF_DSV41_MARGIN_CAL",
+-- 
+2.53.0
+

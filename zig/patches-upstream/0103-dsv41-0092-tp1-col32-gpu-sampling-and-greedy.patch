@@ -1,0 +1,168 @@
+diff --git a/zig/kernels/cuda/deepseek_v41/topk_keys.cu b/zig/kernels/cuda/deepseek_v41/topk_keys.cu
+index bbadb620..c4d995be 100644
+--- a/zig/kernels/cuda/deepseek_v41/topk_keys.cu
++++ b/zig/kernels/cuda/deepseek_v41/topk_keys.cu
+@@ -113,4 +113,89 @@ __global__ void __launch_bounds__(NT) topk_kernel_wide(const float* __restrict__
+     topk_rows<uint64_t>(lg, ld, C, k, vals, cols);
+ }
+ 
++__device__ __forceinline__ uint64_t ukey_col32(float x, int col) {
++    const int b = __float_as_int(x + 0.0f);
++    const int mono = b >= 0 ? b : (b ^ 0x7FFFFFFF);
++    const uint32_t v = static_cast<uint32_t>(mono) ^ 0x80000000u;
++    return (static_cast<uint64_t>(v) << 32) | (0xFFFFFFFFu - static_cast<uint32_t>(col));
++}
++
+ }  // namespace dsv41_topk_keys
++
++// Full 32-bit column keys (64-bit unique key: all fp32 bits + 32-bit col) for C > 65536 (e.g. TP=1 V=129,280).
++extern "C" __global__ void __launch_bounds__(dsv41_topk_keys::NT)
++dsv41_topk_kernel_col32(const float* __restrict__ lg, long long ld, int C, int k,
++                        float* __restrict__ vals, long long* __restrict__ cols) {
++    using namespace dsv41_topk_keys;
++    __shared__ int hist[256];
++    __shared__ uint64_t s_prefix, s_mask;
++    __shared__ int s_need, s_done, s_n;
++    __shared__ uint64_t key_sh[KMAX];
++    __shared__ int col_sh[KMAX];
++    const int tid = threadIdx.x;
++    const float* row = lg + (long long)blockIdx.x * ld;
++
++    if (tid == 0) { s_prefix = 0ull; s_mask = 0ull; s_need = k; s_done = 0; }
++    __syncthreads();
++    for (int shift = 56; shift >= 0; shift -= 8) {
++        if (tid < 256) hist[tid] = 0;
++        __syncthreads();
++        const uint64_t prefix = s_prefix, mask = s_mask;
++        for (int c = tid; c < C; c += NT) {
++            const uint64_t u = ukey_col32(row[c], c);
++            if ((u & mask) == prefix) atomicAdd(&hist[(u >> shift) & 255u], 1);
++        }
++        __syncthreads();
++        if (tid == 0) {
++            int need = s_need, d = 255;
++            for (; d > 0 && hist[d] < need; --d) need -= hist[d];
++            s_need = need;
++            s_prefix = prefix | (static_cast<uint64_t>(d) << shift);
++            s_mask = mask | (255ull << shift);
++            s_done = (hist[d] == need);
++        }
++        __syncthreads();
++        if (s_done) break;
++    }
++    const uint64_t prefix = s_prefix, mask = s_mask;
++
++    if (tid == 0) s_n = 0;
++    __syncthreads();
++    for (int c = tid; c < C; c += NT) {
++        const uint64_t u = ukey_col32(row[c], c);
++        if ((u & mask) >= prefix) {
++            const int at = atomicAdd(&s_n, 1);
++            if (at < KMAX) {
++                key_sh[at] = u;
++                col_sh[at] = c;
++            }
++        }
++    }
++    __syncthreads();
++    int n = 1;
++    while (n < k) n <<= 1;
++    for (int i = k + tid; i < n; i += NT) { key_sh[i] = 0ull; col_sh[i] = -1; }
++    __syncthreads();
++
++    for (int size = 2; size <= n; size <<= 1) {
++        for (int stride = size >> 1; stride > 0; stride >>= 1) {
++            for (int i = tid; i < n; i += NT) {
++                const int j = i ^ stride;
++                if (j > i) {
++                    const bool desc = (i & size) == 0;
++                    const uint64_t a = key_sh[i], b = key_sh[j];
++                    if (desc ? a < b : a > b) {
++                        key_sh[i] = b; key_sh[j] = a;
++                        const int t = col_sh[i]; col_sh[i] = col_sh[j]; col_sh[j] = t;
++                    }
++                }
++            }
++            __syncthreads();
++        }
++    }
++    for (int i = tid; i < k; i += NT) {
++        const int c = col_sh[i];
++        cols[(long long)blockIdx.x * k + i] = c;
++        vals[(long long)blockIdx.x * k + i] = row[c];
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/forward_sample.zig b/zig/src/families/deepseek_v41/forward_sample.zig
+index 05552628..44e1cded 100644
+--- a/zig/src/families/deepseek_v41/forward_sample.zig
++++ b/zig/src/families/deepseek_v41/forward_sample.zig
+@@ -39,7 +39,7 @@ pub fn greedy(f: *Forward, out: []u32) !void {
+     const logits = r.addressOf("w.logits") orelse return error.Unbound;
+     if (f.grammar) |g| try g.apply(g.ptr, 0, @intCast(n));
+     if (f.greedy_gpu == null) f.greedy_gpu = try @import("sys").environment.read(bool, "TF_DSV41_GREEDY_GPU", false);
+-    if (f.greedy_gpu.? and V <= 1 << 16) {
++    if (f.greedy_gpu.? and V <= 1 << 18) {
+         // the device pick: topk_keys' best column a row, [n] fp32 values + [n] int64 columns back, not logits
+         const vals_dev = try f.greedyScratch(r, n);
+         const cols_dev = vals_dev + std.mem.alignForward(u64, 4 * n, 16);
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index ad1d6c2f..b1effca7 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -47,6 +47,8 @@ pub const Functions = struct {
+     topk_keys: cuda.Function,
+     /// the release's fp32 logits: 48-bit keys (topk_keys.cu's topk_kernel_wide)
+     topk_keys_wide: cuda.Function,
++    /// 64-bit (fp32 value, 32-bit col) keys for C > 65536 (e.g. TP=1 V=129,280)
++    topk_keys_col32: ?cuda.Function = null,
+     swiglu: cuda.Function,
+     add: cuda.Function,
+     add_bf16: cuda.Function,
+@@ -160,6 +162,7 @@ pub const Functions = struct {
+         f.segments = .{ try m_l2pf.function("_ZN6tfl2pf15segments_kernelILb0EEEvPKlij"), try m_l2pf.function("_ZN6tfl2pf15segments_kernelILb1EEEvPKlij") };
+         f.topk_keys = try m_keys.function("_ZN15dsv41_topk_keys11topk_kernelEPKfxiiPfPx");
+         f.topk_keys_wide = try m_keys.function("_ZN15dsv41_topk_keys16topk_kernel_wideEPKfxiiPfPx");
++        f.topk_keys_col32 = m_keys.function("dsv41_topk_kernel_col32") catch null;
+         f.swiglu = try m_pw.function("_ZN15dsv41_pointwise13swiglu_kernelEPKfxS1_xPfxif");
+         f.add = try m_pw.function("_ZN15dsv41_pointwise10add_kernelEPfPKfx");
+         f.add_bf16 = try m_pw.function("_ZN15dsv41_pointwise15add_bf16_kernelEPKfS1_P13__nv_bfloat16x");
+@@ -348,9 +351,9 @@ pub const pfglue = struct {
+     pub const max_count = 2048;
+ };
+ 
+-/// topk_keys.cu: pick.top's bounds (C columns a row within pick.COLS, k within the shared sort).
++/// topk_keys.cu: pick.top's bounds (C columns a row within col32 / 1<<18, k within the shared sort).
+ pub const topk_keys = struct {
+-    pub const max_cols = 1 << 16;
++    pub const max_cols = 1 << 18;
+     pub const max_k = 1024;
+ };
+ 
+@@ -607,7 +610,13 @@ pub const Ops = struct {
+         args.add(@as(c_int, @intCast(k)));
+         args.add(vals);
+         args.add(cols);
+-        try o.go(if (wide) o.f.topk_keys_wide else o.f.topk_keys, .{ rows, 1, 1 }, 1024, 0, null, &args);
++        const fn_k = if (C > (1 << 16))
++            (o.f.topk_keys_col32 orelse return error.Unsupported)
++        else if (wide)
++            o.f.topk_keys_wide
++        else
++            o.f.topk_keys;
++        try o.go(fn_k, .{ rows, 1, 1 }, 1024, 0, null, &args);
+     }
+ 
+     /// The shared expert's pointwise part: act = silu(min(g, limit)) * clamp(u, +-limit) (fp32, strides in elements).
+diff --git a/zig/src/families/deepseek_v41/sampling_pipe.zig b/zig/src/families/deepseek_v41/sampling_pipe.zig
+index 61257c01..038e1326 100644
+--- a/zig/src/families/deepseek_v41/sampling_pipe.zig
++++ b/zig/src/families/deepseek_v41/sampling_pipe.zig
+@@ -8,7 +8,7 @@ pub const Sampling = smp.Sampling;
+ 
+ /// The device top-k's bounds: a larger k, or a wider slice, gathers whole rows instead (the same tokens).
+ pub const max_k: usize = 1024;
+-pub const max_cols: usize = 1 << 16;
++pub const max_cols: usize = 1 << 18;
+ 
+ /// The device side of the steps: `lg` is this rank's fp32 logits [n, C] (row stride C), addresses device addresses.
+ pub const Device = struct {

@@ -1,0 +1,400 @@
+--- a/zig/kernels/cuda/deepseek_v41/sampling.cu
++++ b/zig/kernels/cuda/deepseek_v41/sampling.cu
+@@ -249,22 +249,19 @@
+     if (!(tt >= 1e-2 && fabsf(vf) <= 1e4f && fabsf(bound_f) <= 1e3f)) return false;
+     const float xf = vf * inv_ttf;
+     if (!(fabsf(xf) <= 1e3f)) return false;
+-    const float d_lo = bound_f - xf - 0.01f;
+-    if (!(d_lo >= 0.0f)) return false;
++    const float d_lo = bound_f - xf;
++    if (!(d_lo >= -3.0f)) return false;
+     if (d_lo >= 38.0f) return true;
+     const unsigned long long h = gb_mix(base ^ id);
+-    // Strict upper bound on gb_uniform(base, id) = (h>>11)*2^-53 + 2^-54 <= (h>>40 + 2)*2^-24
++    // Strict upper bound on gb_uniform(base, id) = (h>>11)*2^-53 + 2^-54 < (h>>40 + 2)*2^-24
+     const float u_hi = (float)(unsigned int)(h >> 40) * 0x1p-24f + 0x1p-23f;
+     if (d_lo >= 16.0f) return u_hi < 0.999999f;
+     if (d_lo >= 10.0f) return u_hi < 0.99995f;
+-    if (d_lo >= 6.0f)  return u_hi < 0.997f;
+-    if (d_lo >= 4.0f)  return u_hi < 0.98f;
+-    if (d_lo >= 3.0f)  return u_hi < 0.95f;
+-    if (d_lo >= 2.0f)  return u_hi < 0.86f;
+-    if (d_lo >= 1.5f)  return u_hi < 0.78f;
+-    if (d_lo >= 1.0f)  return u_hi < 0.69f;
+-    if (d_lo >= 0.5f)  return u_hi < 0.54f;
+-    return u_hi < 0.36f;
++    if (!(u_hi > 1e-7f && u_hi < 0.9995f)) return false;
++    const float g_hi = -logf(-logf(u_hi));
++    if (!(g_hi >= -50.0f && g_hi <= 50.0f)) return false;
++    const float marg = 4e-3f + 1e-4f * (fabsf(bound_f) + fabsf(xf));
++    return (xf + g_hi + marg) < bound_f;
+ }
+ 
+ __device__ __forceinline__ double emc_lookup_q(const int* __restrict__ qids, const double* __restrict__ qprobs,
+@@ -435,7 +432,15 @@
+         };
+         load_slot(0, v0); load_slot(1, v1); load_slot(2, v2); load_slot(3, v3);
+         load_slot(4, v4); load_slot(5, v5); load_slot(6, v6); load_slot(7, v7);
+-        if (best_local >= 0) {
++        // Seed only the 1 warp-max FP32 lane (32x fewer unconditional FP64 log(-log(u)) calls on sm_121).
++        float wmax_xf = max_xf;
++        for (int o = 16; o > 0; o >>= 1) {
++            const float ox = __shfl_xor_sync(0xFFFFFFFFu, wmax_xf, o);
++            if (ox > wmax_xf) wmax_xf = ox;
++        }
++        const unsigned int wmax_mask = __ballot_sync(0xFFFFFFFFu, best_local >= 0 && max_xf == wmax_xf);
++        const int seed_lane = wmax_mask ? (__ffs(wmax_mask) - 1) : -1;
++        if (lane == seed_lane && best_local >= 0) {
+             const float vf = (best_local == 0) ? v0 : (best_local == 1) ? v1 : (best_local == 2) ? v2 : (best_local == 3) ? v3 :
+                              (best_local == 4) ? v4 : (best_local == 5) ? v5 : (best_local == 6) ? v6 : v7;
+             const int c = c0 + tid + best_local * NT;
+@@ -447,15 +452,16 @@
+             best_key = k;
+             best_has = true;
+         }
+-        double thresh = best_sc;
+-        for (int o = 16; o > 0; o >>= 1) {
+-            const double osc = __shfl_xor_sync(0xFFFFFFFFu, thresh, o);
+-            if (osc > thresh) thresh = osc;
++        double thresh = -__longlong_as_double(0x7FF0000000000000LL);
++        bool has_thresh = false;
++        if (seed_lane >= 0) {
++            thresh = __shfl_sync(0xFFFFFFFFu, best_sc, seed_lane);
++            has_thresh = (__shfl_sync(0xFFFFFFFFu, best_has ? 1 : 0, seed_lane) != 0);
+         }
+-        const bool has_thresh = (thresh > -__longlong_as_double(0x7FF0000000000000LL));
+         const float thresh_f = has_thresh ? (float)thresh : -__int_as_float(0x7F800000);
++        const int seeded_slot = (lane == seed_lane) ? best_local : -1;
+         auto eval_slot = [&](int slot, float vf) {
+-            if (!(mask & (1u << slot)) || slot == best_local) return;
++            if (!(mask & (1u << slot)) || slot == seeded_slot) return;
+             const int c = c0 + tid + slot * NT;
+             const unsigned int id = (unsigned int)(id0 + c);
+             const float bound_f = (best_has && best_sc > thresh) ? (float)best_sc : thresh_f;
+@@ -2735,7 +2741,24 @@
+         DSV41_GB_LOAD_SLOT(6, v6);
+         DSV41_GB_LOAD_SLOT(7, v7);
+ #undef DSV41_GB_LOAD_SLOT
+-        if (topA >= 0) {
++        // Seed only the top-2 FP32 lanes in the warp (16x fewer unconditional FP64 log(-log(u)) calls).
++        float wmax1 = maxA;
++        for (int o = 16; o > 0; o >>= 1) {
++            const float ox = __shfl_xor_sync(0xFFFFFFFFu, wmax1, o);
++            if (ox > wmax1) wmax1 = ox;
++        }
++        const unsigned int m1 = __ballot_sync(0xFFFFFFFFu, topA >= 0 && maxA == wmax1);
++        const int s1_lane = m1 ? (__ffs(m1) - 1) : -1;
++        const float maxA2 = (lane == s1_lane) ? -__int_as_float(0x7F800000) : maxA;
++        float wmax2 = maxA2;
++        for (int o = 16; o > 0; o >>= 1) {
++            const float ox = __shfl_xor_sync(0xFFFFFFFFu, wmax2, o);
++            if (ox > wmax2) wmax2 = ox;
++        }
++        const unsigned int m2 = __ballot_sync(0xFFFFFFFFu, lane != s1_lane && topA >= 0 && maxA2 == wmax2);
++        const int s2_lane = m2 ? (__ffs(m2) - 1) : -1;
++        const bool is_seed = ((lane == s1_lane) || (lane == s2_lane)) && topA >= 0;
++        if (is_seed) {
+             const int c = c0 + tid + topA * 256;
+             const float vf = topA_val;
+             const double x = (double)vf / tt;
+@@ -2744,25 +2767,18 @@
+             const unsigned long long k = gb_logit_key(vf, id);
+             gb_top2_insert(b0_sc, b0_k, b0_h, b1_sc, b1_k, b1_h, sc, k, true);
+         }
+-        // Warp-wide Top-2 over the 32 distinct-ID seeded candidates -> guaranteed <= true chunk 2nd-best.
+-        double w0_sc = b0_sc, w1_sc = b1_sc;
+-        unsigned long long w0_k = b0_k, w1_k = b1_k;
+-        bool w0_h = b0_h, w1_h = b1_h;
+-        for (int o = 16; o > 0; o >>= 1) {
+-            const double o0_sc = __shfl_xor_sync(0xFFFFFFFFu, w0_sc, o);
+-            const unsigned long long o0_k = __shfl_xor_sync(0xFFFFFFFFu, w0_k, o);
+-            const bool o0_h = (__shfl_xor_sync(0xFFFFFFFFu, (int)w0_h, o) != 0);
+-            const double o1_sc = __shfl_xor_sync(0xFFFFFFFFu, w1_sc, o);
+-            const unsigned long long o1_k = __shfl_xor_sync(0xFFFFFFFFu, w1_k, o);
+-            const bool o1_h = (__shfl_xor_sync(0xFFFFFFFFu, (int)w1_h, o) != 0);
+-            gb_top2_insert(w0_sc, w0_k, w0_h, w1_sc, w1_k, w1_h, o0_sc, o0_k, o0_h);
+-            gb_top2_insert(w0_sc, w0_k, w0_h, w1_sc, w1_k, w1_h, o1_sc, o1_k, o1_h);
++        bool has_thresh2 = false;
++        double thresh2 = neg_inf;
++        if (s1_lane >= 0 && s2_lane >= 0) {
++            const double sc1 = __shfl_sync(0xFFFFFFFFu, b0_sc, s1_lane);
++            const double sc2 = __shfl_sync(0xFFFFFFFFu, b0_sc, s2_lane);
++            thresh2 = (sc1 < sc2) ? sc1 : sc2;
++            has_thresh2 = true;
+         }
+-        const bool has_thresh2 = w1_h;
+-        const double thresh2 = w1_sc;
++        const int seeded_topA = is_seed ? topA : -1;
+ 
+ #define DSV41_GB_EVAL_SLOT(SL, VAR)                                                                                    \
+-        if ((mask & (1u << (SL))) && (SL) != topA) {                                                                   \
++        if ((mask & (1u << (SL))) && (SL) != seeded_topA) {                                                            \
+             const int c = c0 + tid + (SL) * 256;                                                                       \
+             const float vf = (VAR);                                                                                    \
+             const unsigned int id = (unsigned int)(id0 + c);                                                           \
+@@ -3045,10 +3061,12 @@
+ 
+     double t_sum = 0.0;
+     if (isfinite(cmax)) {
++        const float cmax_f = (float)cmax;
++        const float inv_ttf_s = (float)(1.0 / tt);
+ #pragma unroll
+         for (int sl = 0; sl < 8; ++sl) {
+             if (mask & (1u << sl)) {
+-                t_sum += exp(((double)vals[sl] - cmax) / tt);
++                t_sum += (double)expf((vals[sl] - cmax_f) * inv_ttf_s);
+             }
+         }
+     }
+@@ -3077,7 +3095,25 @@
+             }
+         }
+     } else {
+-        if (topA >= 0) {
++        const float inv_ttf_n = (float)(1.0 / tt);
++        float maxAf = (topA >= 0) ? (topA_val * inv_ttf_n) : -__int_as_float(0x7F800000);
++        float wmax1 = maxAf;
++        for (int o = 16; o > 0; o >>= 1) {
++            const float ox = __shfl_xor_sync(0xFFFFFFFFu, wmax1, o);
++            if (ox > wmax1) wmax1 = ox;
++        }
++        const unsigned int m1 = __ballot_sync(0xFFFFFFFFu, topA >= 0 && maxAf == wmax1);
++        const int s1_lane = m1 ? (__ffs(m1) - 1) : -1;
++        const float maxAf2 = (lane == s1_lane) ? -__int_as_float(0x7F800000) : maxAf;
++        float wmax2 = maxAf2;
++        for (int o = 16; o > 0; o >>= 1) {
++            const float ox = __shfl_xor_sync(0xFFFFFFFFu, wmax2, o);
++            if (ox > wmax2) wmax2 = ox;
++        }
++        const unsigned int m2 = __ballot_sync(0xFFFFFFFFu, lane != s1_lane && topA >= 0 && maxAf2 == wmax2);
++        const int s2_lane = m2 ? (__ffs(m2) - 1) : -1;
++        const bool is_seed = ((lane == s1_lane) || (lane == s2_lane)) && topA >= 0;
++        if (is_seed) {
+             const int c = c0 + tid + topA * 256;
+             const double x = (double)topA_val / tt;
+             const unsigned int id = (unsigned int)(id0 + c);
+@@ -3085,32 +3121,27 @@
+             const unsigned long long k = gb_logit_key(topA_val, id);
+             gb_top2_insert(b0_sc, b0_k, b0_h, b1_sc, b1_k, b1_h, sc, k, true);
+         }
+-        double w0_sc = b0_sc, w1_sc = b1_sc;
+-        unsigned long long w0_k = b0_k, w1_k = b1_k;
+-        bool w0_h = b0_h, w1_h = b1_h;
+-        for (int o = 16; o > 0; o >>= 1) {
+-            const double o0_sc = __shfl_xor_sync(0xFFFFFFFFu, w0_sc, o);
+-            const unsigned long long o0_k = __shfl_xor_sync(0xFFFFFFFFu, w0_k, o);
+-            const bool o0_h = (__shfl_xor_sync(0xFFFFFFFFu, (int)w0_h, o) != 0);
+-            const double o1_sc = __shfl_xor_sync(0xFFFFFFFFu, w1_sc, o);
+-            const unsigned long long o1_k = __shfl_xor_sync(0xFFFFFFFFu, w1_k, o);
+-            const bool o1_h = (__shfl_xor_sync(0xFFFFFFFFu, (int)w1_h, o) != 0);
+-            gb_top2_insert(w0_sc, w0_k, w0_h, w1_sc, w1_k, w1_h, o0_sc, o0_k, o0_h);
+-            gb_top2_insert(w0_sc, w0_k, w0_h, w1_sc, w1_k, w1_h, o1_sc, o1_k, o1_h);
++        bool has_thresh2 = false;
++        double thresh2 = neg_inf;
++        if (s1_lane >= 0 && s2_lane >= 0) {
++            const double sc1 = __shfl_sync(0xFFFFFFFFu, b0_sc, s1_lane);
++            const double sc2 = __shfl_sync(0xFFFFFFFFu, b0_sc, s2_lane);
++            thresh2 = (sc1 < sc2) ? sc1 : sc2;
++            has_thresh2 = true;
+         }
+-        const bool has_thresh2 = w1_h;
+-        const double thresh2 = w1_sc;
++        const int seeded_topA = is_seed ? topA : -1;
+ 
+ #pragma unroll
+         for (int sl = 0; sl < 8; ++sl) {
+-            if (!(mask & (1u << sl)) || sl == topA) continue;
++            if (!(mask & (1u << sl)) || sl == seeded_topA) continue;
+             const int c = c0 + tid + sl * 256;
+             const float vf = vals[sl];
+-            const double x = (double)vf / tt;
+             const unsigned int id = (unsigned int)(id0 + c);
+-            const double u = gb_uniform(base, (unsigned long long)id);
+             const bool have_b = has_thresh2 || b1_h;
+             const double bound2 = (has_thresh2 && b1_h) ? (b1_sc > thresh2 ? b1_sc : thresh2) : (b1_h ? b1_sc : thresh2);
++            if (have_b && gb_beneath_f32((float)bound2, vf, inv_ttf_n, tt, base, (unsigned long long)id)) continue;
++            const double x = (double)vf / tt;
++            const double u = gb_uniform(base, (unsigned long long)id);
+             if (have_b && gb_beneath(bound2 - x, u, x, bound2)) continue;
+             const double sc = x - log(-log(u));
+             const unsigned long long k = gb_logit_key(vf, id);
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -224,6 +224,23 @@
+     /// DSpark selective MoE pruning context (set by dspark_emit.zig around moe.moe): final layer flag & per-slot width
+     ds_moe_final: bool = false,
+     ds_row_stride: i64 = 0,
++    /// R5 TP=1 exchange skip context: final DSpark block uses L.ds.compact.part; prefill uses L.moe16
++    ds_compact_part: bool = false,
++    pf_moe16: bool = false,
++    pf_attn_fuse_suh: ?[]const Arg = null,
++
++    pub fn tp1NoEx(e: *const Emitter) bool {
++        if (e.o.world != 1 or !e.o.r1 or e.o.format == .release_fp8) return false;
++        const v = std.c.getenv("TF_DSV41_TP1_NO_EXCHANGE") orelse return true;
++        return !std.mem.eql(u8, std.mem.span(v), "0");
++    }
++
++    pub fn localRecv(e: *Emitter, is_attn: bool, n: i64, D: i64) !Arg {
++        const name: []const u8 = if (is_attn)
++            (if (e.ds_compact_part) "L.ds.compact.part" else "L.part")
++        else if (e.pf_moe16) "L.moe16" else "L.moe";
++        return e.view(.{ .buf = name }, .bf16, &.{ e.o.world, n, D }, &.{ n * D, D, 1 }, 0);
++    }
+ 
+     pub fn fmt(e: *Emitter, comptime f: []const u8, args: anytype) ![]const u8 {
+         return std.fmt.allocPrint(e.a, f, args);
+@@ -762,7 +779,7 @@
+             try e.attention(L);
+             try e.prefetchF(L);
+             const D: i64 = e.cfg.hidden;
+-            try e.glue("exchange", &.{ try e.buf("L.part", .{}, .bf16, &.{ e.n, D }), try e.buf("w.recv.attn", .{}, .bf16, &.{ e.o.world, e.n, D }) });
++            if (!e.tp1NoEx()) try e.glue("exchange", &.{ try e.buf("L.part", .{}, .bf16, &.{ e.n, D }), try e.buf("w.recv.attn", .{}, .bf16, &.{ e.o.world, e.n, D }) });
+             try moe.mhc(e, L, "hc_ffn", .boundary);
+             try moe.moe(e, L);
+             if (i + 1 < layers.len) {
+@@ -771,10 +788,9 @@
+                 try e.prefetchHead();
+             }
+             // `r1` (MOE_BF16): down_combine stores the partial as bf16, the exchange takes it as is
+-            if (e.o.r1)
+-                try e.glue("exchange", &.{ try e.buf("L.moe", .{}, .bf16, &.{ e.n, D }), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, e.n, D }) })
+-            else
+-                try e.glue("exchange_f32", &.{ try e.buf("L.moe", .{}, .f32, &.{ e.n, D }), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, e.n, D }) });
++            if (e.o.r1) {
++                if (!e.tp1NoEx()) try e.glue("exchange", &.{ try e.buf("L.moe", .{}, .bf16, &.{ e.n, D }), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, e.n, D }) });
++            } else try e.glue("exchange_f32", &.{ try e.buf("L.moe", .{}, .f32, &.{ e.n, D }), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, e.n, D }) });
+             if (e.o.trace) {
+                 const y = try e.buf("w.trace", .{}, .bf16, &.{ e.n, 4 * D });
+                 try moe.postOnly(e, y);
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -70,7 +70,7 @@
+         // deferred stream runs single fused proj_coef_kernel on xout + fn16 with disjoint w.mhc.proj_cnt.
+         try e.ext("tf_dsv41_mhc_cuda_v1.run", &.{
+             x,                                                                                                                     xout,
+-            try e.buf("w.recv.{s}", .{if (std.mem.eql(u8, which, "hc_ffn")) "attn" else "moe"}, .bf16, &.{ e.o.world, n, D }),     prev[1],
++            if (e.tp1NoEx()) try e.localRecv(std.mem.eql(u8, which, "hc_ffn"), n, D) else try e.buf("w.recv.{s}", .{if (std.mem.eql(u8, which, "hc_ffn")) "attn" else "moe"}, .bf16, &.{ e.o.world, n, D }),     prev[1],
+             prev[2],                                                                                                               prev[0],
+             b0,                                                                                                                    f0,
+             f0,                                                                                                                    try e.buf("L.mhc.part", .{}, .f32, &.{ n, 4, 40, 32 }),
+@@ -103,7 +103,7 @@
+     try e.ext("tf_dsv41_mhc_cuda_v1.run", &.{
+         x,                                                                                                                                   xout,
+         // the exchange that ran last: the attention's partials at the FFN site, the MoE's at the next attention / final
+-        if (post) try e.buf("w.recv.{s}", .{if (std.mem.eql(u8, which, "hc_ffn")) "attn" else "moe"}, .bf16, &.{ e.o.world, n, D }) else b0, if (post) prev[1] else f0,
++        if (post) (if (e.tp1NoEx()) try e.localRecv(std.mem.eql(u8, which, "hc_ffn"), n, D) else try e.buf("w.recv.{s}", .{if (std.mem.eql(u8, which, "hc_ffn")) "attn" else "moe"}, .bf16, &.{ e.o.world, n, D })) else b0, if (post) prev[1] else f0,
+         if (post) prev[2] else f0,                                                                                                           if (post or mode == .site2) prev[0] else f0,
+         hc[0],                                                                                                                               hc[1],
+         hc[2],                                                                                                                               try e.buf("L.mhc.part", .{}, .f32, &.{ n, 4, 40, 32 }),
+@@ -157,7 +157,7 @@
+     awaitCoefs(e);
+     try e.triton("_site", .{ std.math.divCeil(i64, n, 16) catch unreachable, 40, 1 }, &.{
+         .{ .name = "X", .arg = x },                       .{ .name = "x_stride", .arg = .{ .i = 4 * D } },
+-        .{ .name = "XOUT", .arg = xout },                 .{ .name = "G", .arg = try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, n, D }) },
++        .{ .name = "XOUT", .arg = xout },                 .{ .name = "G", .arg = if (e.tp1NoEx()) try e.localRecv(false, n, D) else try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, n, D }) },
+         .{ .name = "g_rank", .arg = .{ .i = n * D } },    .{ .name = "POST", .arg = prev[1] },
+         .{ .name = "COMB", .arg = prev[2] },              .{ .name = "PRE", .arg = x },
+         .{ .name = "FN", .arg = x },                      .{ .name = "PART", .arg = x },
+--- a/zig/src/families/deepseek_v41/block_wide.zig
++++ b/zig/src/families/deepseek_v41/block_wide.zig
+@@ -43,7 +43,7 @@
+     // the forward's second streams buffer: a boundary of at most 32 rows writes it; a final writes the streams
+     const spare = mode == .boundary and !in_place and n <= split_rows;
+     const xout: Arg = if (spare) try e.spare() else x;
+-    const g: ?Arg = if (post) try e.buf("w.recv.{s}", .{if (std.mem.eql(u8, which, "hc_ffn")) "attn" else "moe"}, .bf16, &.{ e.o.world, n, D }) else null;
++    const g: ?Arg = if (post) (if (e.tp1NoEx()) try e.localRecv(std.mem.eql(u8, which, "hc_ffn"), n, D) else try e.buf("w.recv.{s}", .{if (std.mem.eql(u8, which, "hc_ffn")) "attn" else "moe"}, .bf16, &.{ e.o.world, n, D })) else null;
+     const collapse: i64 = if (mode == .site1) 1 else 2;
+     const pre: ?Arg = if (collapse == 2) prev[0] else null;
+     const fnw: ?Arg = if (mix) try e.buf("s.L{d}.{s}.fn16", .{ layer.?, which }, .bf16, &.{ 6 * hm, hm * D }) else null;
+--- a/zig/src/families/deepseek_v41/block_prefill.zig
++++ b/zig/src/families/deepseek_v41/block_prefill.zig
+@@ -309,6 +309,8 @@
+         const e = s.e;
+         const n = e.n;
+         const D: i64 = e.cfg.hidden;
++        e.pf_moe16 = true;
++        defer e.pf_moe16 = false;
+         if (s.part == .decoder and s.multi != null) {
+             // several slots' decoder replays: every segment's positions, then each one's entering rows from its stash
+             try e.glue("mpositions", &.{try e.buf("w.mpos64", .{}, .i64, &.{n})});
+@@ -348,13 +350,13 @@
+             try s.attention(L);
+             if (s.short) try e.prefetchF(L);
+             // TF_DSV41_PF_OVERLAP: the partial went out a piece at a time behind its producer
+-            if (!s.sent_attn) try e.glue("exchange", &.{ try e.buf("L.part", .{}, .bf16, &.{ n, D }), try s.recv("attn") });
++            if (!s.sent_attn and !e.tp1NoEx()) try e.glue("exchange", &.{ try e.buf("L.part", .{}, .bf16, &.{ n, D }), try s.recv("attn") });
+             s.sent_attn = false;
+             if (e.marks) |m| try m.append(e.a, e.out.items.len); // its MoE part
+             try s.site(L, "hc_ffn", .boundary);
+             try s.moeBlock(L);
+             if (s.short and i + 1 < layers.len and !(e.o.l2pf_engram_late and e.cfg.isEngram(layers[i + 1]))) try e.prefetchX(layers[i + 1]);
+-            if (!s.sent_moe) try e.glue("exchange", &.{ try e.buf("L.moe16", .{}, .bf16, &.{ n, D }), try s.recv("moe") });
++            if (!s.sent_moe and !e.tp1NoEx()) try e.glue("exchange", &.{ try e.buf("L.moe16", .{}, .bf16, &.{ n, D }), try s.recv("moe") });
+             s.sent_moe = false;
+             if (e.o.trace) {
+                 const y = try e.buf("w.trace", .{}, .bf16, &.{ n, 4 * D });
+--- a/zig/src/families/deepseek_v41/block_prefill_mhc.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_mhc.zig
+@@ -36,6 +36,7 @@
+ /// The exchange a post reads: the attention's partials at the FFN site, the MoE's anywhere else (layer-scoped).
+ fn gathered(e: *E, which: []const u8) !Arg {
+     const D: i64 = e.cfg.hidden;
++    if (e.tp1NoEx()) return e.localRecv(std.mem.eql(u8, which, "hc_ffn"), e.n, D);
+     if (std.mem.eql(u8, which, "hc_ffn")) return e.buf("L.recv.attn", .{}, .bf16, &.{ e.o.world, e.n, D });
+     return e.buf("L.recv.moe", .{}, .bf16, &.{ e.o.world, e.n, D });
+ }
+--- a/zig/src/families/deepseek_v41/dspark_emit.zig
++++ b/zig/src/families/deepseek_v41/dspark_emit.zig
+@@ -177,7 +177,7 @@
+         const hm: i64 = d.cfg().hc_mult;
+         try e.triton("_site", .{ std.math.divCeil(i64, n, 16) catch unreachable, 40, 1 }, &.{
+             .{ .name = "X", .arg = x },                                                                         .{ .name = "x_stride", .arg = .{ .i = hm * D } },
+-            .{ .name = "XOUT", .arg = x },                                                                      .{ .name = "G", .arg = try e.buf("w.recv.{s}", .{recv}, .bf16, &.{ e.o.world, n, D }) },
++            .{ .name = "XOUT", .arg = x },                                                                      .{ .name = "G", .arg = if (e.tp1NoEx()) try e.localRecv(std.mem.eql(u8, recv, "attn"), n, D) else try e.buf("w.recv.{s}", .{recv}, .bf16, &.{ e.o.world, n, D }) },
+             .{ .name = "g_rank", .arg = .{ .i = n * D } },                                                      .{ .name = "POST", .arg = prev[1] },
+             .{ .name = "COMB", .arg = prev[2] },                                                                .{ .name = "PRE", .arg = prev[0] },
+             .{ .name = "FN", .arg = try e.buf("s.L{d}.{s}.fn16", .{ L, which }, .bf16, &.{ 6 * hm, hm * D }) }, .{ .name = "PART", .arg = part },
+@@ -353,7 +353,7 @@
+         moe.awaitCoefs(e); // mhc.final: await_coefs(prev)
+         try e.ext("tf_dsv41_mhc_cuda_v1.run", &.{
+             x,                                                          x,
+-            try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, n, D }), prev[1],
++            if (e.tp1NoEx()) try e.localRecv(false, n, D) else try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, n, D }), prev[1],
+             prev[2],                                                    prev[0],
+             b0,                                                         f0,
+             f0,                                                         try e.buf("L.mhc.part", .{}, .f32, &.{ n, 4, 40, 32 }),
+@@ -416,11 +416,14 @@
+                 try e.buf("L.ds.compact.part", .{}, if (e.o.r1) .bf16 else .f32, &.{ rows_now, D })
+             else
+                 try e.buf("L.part", .{}, if (e.o.r1) .bf16 else .f32, &.{ rows_now, D });
+-            if (e.o.r1)
+-                try e.glue("exchange", &.{ part_arg, try e.buf("w.recv.attn", .{}, .bf16, &.{ e.o.world, rows_now, D }) })
+-            else
+-                try e.glue("exchange_f32", &.{ part_arg, try e.buf("w.recv.attn", .{}, .bf16, &.{ e.o.world, rows_now, D }) });
+-            try d.site(L, "hc_ffn", "attn");
++            if (e.o.r1) {
++                if (!e.tp1NoEx()) try e.glue("exchange", &.{ part_arg, try e.buf("w.recv.attn", .{}, .bf16, &.{ e.o.world, rows_now, D }) });
++            } else try e.glue("exchange_f32", &.{ part_arg, try e.buf("w.recv.attn", .{}, .bf16, &.{ e.o.world, rows_now, D }) });
++            e.ds_compact_part = do_compact and e.tp1NoEx();
++            {
++                defer e.ds_compact_part = false;
++                try d.site(L, "hc_ffn", "attn");
++            }
+             e.ds_moe_final = last;
+             e.ds_row_stride = if (do_compact) d.compact_j else d.st.n;
+             defer {
+@@ -433,10 +436,9 @@
+             } else {
+                 try block_prefetch.dsPrefetchHead(e);
+             }
+-            if (e.o.r1 and e.o.format != .release_fp8)
+-                try e.glue("exchange", &.{ try e.buf("L.moe", .{}, .bf16, &.{ rows_now, D }), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, rows_now, D }) })
+-            else
+-                try e.glue("exchange_f32", &.{ try e.buf("L.moe", .{}, .f32, &.{ rows_now, D }), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, rows_now, D }) });
++            if (e.o.r1 and e.o.format != .release_fp8) {
++                if (!e.tp1NoEx()) try e.glue("exchange", &.{ try e.buf("L.moe", .{}, .bf16, &.{ rows_now, D }), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, rows_now, D }) });
++            } else try e.glue("exchange_f32", &.{ try e.buf("L.moe", .{}, .f32, &.{ rows_now, D }), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, rows_now, D }) });
+         }
+         try d.final();
+         const tail_n = e.n;

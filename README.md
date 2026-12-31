@@ -11,7 +11,7 @@
   <a href="https://x.com/MiaAI_lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Follow%20me%20on%20X-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow Mia on X" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
 </p>
 
-Serve **DeepSeek-V4.1-Flash-1214** (`EXL3 1.7.1`, `mul1` codebook) on a **single NVIDIA DGX Spark** (`1.55 bpw + DSpark + Native CUDA Vision`, TP=1, `./start.sh`) through an OpenAI & Anthropic-compatible API, using upstream [TensorFold](https://github.com/ashhart/TensorFold) (`dsv41-serve`) with GB10 optimization and memory patches (`zig/patches-upstream/0001`–`0102`) and [`spark-attic`](https://github.com/bertholomus/spark-attic) display-carveout support. *(For 2× DGX Spark `2.92 bpw` TP=2, see [DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks).)*
+Serve **DeepSeek-V4.1-Flash-1214** (`EXL3 1.7.1`, `mul1` codebook) on a **single NVIDIA DGX Spark** (`1.55 bpw + DSpark + Native CUDA Vision`, TP=1, `./start.sh`) through an OpenAI & Anthropic-compatible API, using upstream [TensorFold](https://github.com/ashhart/TensorFold) (`dsv41-serve`) with GB10 optimization, memory, vision, and stability patches (`zig/patches-upstream/0001`–`0131`) and [`spark-attic`](https://github.com/bertholomus/spark-attic) display-carveout support. *(For 2× DGX Spark `2.92 bpw` TP=2, see [DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks).)*
 
 > [!CAUTION]
 > **Single DGX Spark (`TP=1`) Users — You MUST Follow Every Host Setup Step!**
@@ -25,7 +25,7 @@ Serve **DeepSeek-V4.1-Flash-1214** (`EXL3 1.7.1`, `mul1` codebook) on a **single
 > Skipping any of these steps will cause `PoolDoesNotFit` at boot or OOM/`memguard` kills under load. *(If you cannot dedicate the Spark or still hit OOM, disable Vision with `VISION=0` or DSpark with `DRAFTS=0`.)*
 
 - **API:** OpenAI-compatible & Anthropic Messages at `http://<head>:8888/v1` (thinking on/off, tool calling, HTTP/SSE logprobs, OpenAI `prediction` copy-drafting, 1214 `tokenize_prompt` control-token boundaries, **vision up to 50 images per request / 40,000 visual tokens**, DSpark speculative decoding).
-- **Engine:** Upstream [ashhart/TensorFold](https://github.com/ashhart/TensorFold) (`83b5b7f1`, Zig 0.17.0, `sm_121`) + 102 CUDA/Zig patches (`zig/patches-upstream/0001`–`0102`), single container (`./start.sh`) with embedded native CUDA Vision — no Python sidecar required.
+- **Engine:** Upstream [ashhart/TensorFold](https://github.com/ashhart/TensorFold) (`83b5b7f1`, Zig 0.17.0, `sm_121`) + 131 CUDA/Zig patches (`zig/patches-upstream/0001`–`0131`), single container (`./start.sh`) with embedded native CUDA Vision — no Python sidecar required.
 - **1× DGX Spark (TP=1):** `1.55 bpw + DSpark + Native Streaming BF16 CUDA Vision` (`108.5 GiB`, `98.8%` of 2× Spark benchmark accuracy), **full `1M` (`1,048,576`) default context & shared 5-bit MLA KV pool** (`PARALLEL=4`, `MAX_TOKENS=131072`), **`2,043 / 2,044 MiB` `spark-attic` display carveout**, **`4.80 GiB` post-boot / `4.40 GiB` settled / `3.82 GiB` global-lowest `MemAvailable`** across full 1M stress + live Vision (`0 MiB` idle Vision, no sidecar container).
 - **Versions:** `main` / tag `v1214` serves **DeepSeek-V4.1-Flash-1214** (`mul1` EXL3); for the older **1017** checkpoint (`mcg` EXL3), use `git checkout v1017` (or branch `1017`).
 - **One command:** `./start.sh` starts cleanly; `./start.sh restart` restarts; `./stop.sh` stops cleanly.
@@ -228,6 +228,7 @@ All runs below completed with **zero crashes, zero OOMs, and zero `memguard` tri
    sudo reboot
    ```
    Verify nothing else is running (no browsers, no other containers, no desktop session — `free -h` should show `~117–118 GiB` available before starting).
+   *(To revert back to the graphical desktop later: `sudo systemctl set-default graphical.target && sudo systemctl add-wants graphical.target gdm.service && sudo systemctl start gdm`, or reboot after `set-default graphical.target`.)*
 2. **Install and start [`bertholomus/spark-attic`](https://github.com/bertholomus/spark-attic) (REQUIRED):**
    Ensure `/run/spark-attic/attic.sock` and `/etc/spark-attic/key` are active (`+2,044 MiB` display carveout, auto-detected by `ATTIC=auto`; use `ATTIC=1` to fail fast if the daemon is missing). Confirm `kho=off` is in `/proc/cmdline`.
 3. **Configure kernel watermark and defragment RAM BEFORE starting (especially after downloading weights):**
@@ -290,36 +291,35 @@ Settings load in order: environment → `scripts/local.sh` → `.env` → defaul
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| `WORKER`, `FABRIC_PEER` | *(set in `local.sh`)* | Worker SSH target and ConnectX-7 IPv4 address |
-| `DERISKED` | `0` | TP=1: `0` → [`Mia-AiLab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark), `1` → [`Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-One-DGX-Spark`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-One-DGX-Spark) (auto-downloaded by `./start.sh` when missing/incomplete unless `AUTO_DOWNLOAD=0`; isolated caches + `SERVED_NAME=...-DERISKED`, reuses packed Engram shards) |
-| `MODEL_DIR`, `WORKER_MODEL_DIR` | TP=1: `~/models/hf/DeepSeek-V4.1-Flash-1214-One-DGX-Spark` | Local EXL3 `mul1` checkpoint directory (auto-selected from `TP` and `DERISKED`; `...-DERISKED-One-DGX-Spark` when `TP=1 DERISKED=1`) |
+| `DERISKED` | `0` | `0` → [`Mia-AiLab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark), `1` → [`Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-One-DGX-Spark`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-One-DGX-Spark) (auto-downloaded by `./start.sh` when missing/incomplete unless `AUTO_DOWNLOAD=0`; isolated caches + `SERVED_NAME=...-DERISKED`, reuses packed Engram shards) |
+| `MODEL_DIR` | `~/models/hf/DeepSeek-V4.1-Flash-1214-One-DGX-Spark` | Local EXL3 `mul1` checkpoint directory (auto-selected from `DERISKED`; `...-DERISKED-One-DGX-Spark` when `DERISKED=1`) |
 | `CONTEXT` | `1048576` | Max context window per stream (**native 1M**) |
-| `POOL_TOKENS` | `1572864` | **Total shared FP8 MLA KV pool (1.5M tokens**, `1,790 B/token`, `2.62 GiB/rank`, `KV_SPLIT=0`) |
-| `PARALLEL` | `4` | Concurrent streams sharing the 1.5M KV pool |
-| `SESSIONS`, `SESSION_SLOTS` | `1`, `1` | Prefix KV caching across all `PARALLEL` live slots (`TF_DSV41_SESSION_SLOTS=1`, `256 MiB` RAM + `64 GiB` NVMe `/sessions`) |
-| `VISION`, `VISION_ON_WORKER`, `VISION_MAX_IMAGES` | `1`, `0`, `50` | GPU vision/video sidecar (`dsv41-vision`, up to 50 images/video frames, 40K visual tokens; set `VISION_ON_WORKER=1` to run on the worker over CX7 and balance head/worker RAM) |
-| `KV_SPLIT` | `0` | Replicated compressed MLA KV (`0` eliminates 8 KV exchanges/round) |
-| `DRAFTS` | `1` | DSpark speculative decoding (`DSPARK_WIDTH=5`, `DSPARK_NARROW=3`, `DS_COMPACT=1`, `MARKOV_FP8=1`) |
+| `POOL_TOKENS` | `1048576` | **Total shared 5-bit FP8 MLA KV pool (1M tokens**, `1,790 B/token`, `1.75 GiB`, `KV_SPLIT=0`) |
+| `PARALLEL` | `4` | Concurrent streams sharing the 1M KV pool |
+| `SESSIONS`, `SESSION_SLOTS` | `1`, `1` | Prefix KV caching across all `PARALLEL` live slots (`TF_DSV41_SESSION_SLOTS=1`, `32 MiB` RAM + `64 GiB` NVMe `/sessions`, including multimodal prefixes past images) |
+| `VISION`, `VISION_NATIVE`, `VISION_MAX_IMAGES` | `1`, `1`, `50` | `VISION_NATIVE=1` runs the embedded streaming BF16 CUDA Vision encoder inside `dsv41-serve` (`0 MiB` idle, `175 MiB` transient freed, NVMe embedding cache in `/cache/vision`, up to 50 images / 40K visual tokens); set `VISION_NATIVE=0` for the legacy Python `dsv41-vision` sidecar (needed for `video_url`), or `VISION=0` to disable Vision |
+| `DRAFTS` | `1` | DSpark speculative decoding (`DSPARK_WIDTH=5`, `DSPARK_NARROW=3`, `DS_COMPACT=1`, `MARKOV_FP8=1`, `MARKOV_FP4=1`) |
 | `COPY_DRAFTER`, `COPY_FIRST`, `PREDICTION` | `1`, `1`, `1` | Priced suffix copy-drafting, DSpark skip on copy hits, and OpenAI `prediction` support (`PREDICTION_MAX=65536`) |
 | `EXPERT_TOPP` | `0.85` | MoE top-p expert pruning |
 | `PF_DENSE_FP8` | `1` | Native `sm_121` FP8 Tensor Core (`QMMA.16832`) EXL3 `mul1` prefill |
 | `THINKING`, `REASONING_EFFORT` | `1`, `high` | Default reasoning mode |
+| `LOOP_GUARD`, `LOOP_GUARD_STOP` | `0`, `0` | Built-in reasoning loop detector (`LOOP_GUARD=1` forces `</think>` to break loops; `LOOP_GUARD_STOP=1` ends the request immediately with a `reasoning_loop` error) |
 | `ATTIC`, `ATTIC_MIB` | `auto`, `2044` | [`spark-attic`](https://github.com/bertholomus/spark-attic) display-carveout integration (`auto` enables when `/run/spark-attic/attic.sock` + `/etc/spark-attic/key` exist; holds KV + extra static buffers via patch `0080`) |
-| `VISION_NATIVE`, `VISION_STREAM`, `VISION_IDLE_UNLOAD_S` | TP=1: `1`, `1`, `60` | `VISION_NATIVE=1` runs the embedded streaming BF16 CUDA Vision encoder inside `dsv41-serve` (`0 MiB` idle, `175 MiB` transient freed, zero sidecar container); set `VISION_NATIVE=0` for the legacy Python `dsv41-vision` sidecar (needed for `video_url`), or `VISION=0` to disable Vision |
-| `PAGED_ROPE`, `PAGED_ROPE_MIB`, `EX_STACKS`, `ARENA`, `PREFILL_ROWS`, `STREAM_BUDGET_MIB`, `ROWS_CAP`, `GRAPHS_MAX`, `GRAPH_FLOOR_GIB`, `PROGRAMS_MAX` | TP=1: `1`, `64`, `1`, `pack`, `1024`, `64`, `24`, `6`, `2.0`, `24` | Single-Spark memory optimization defaults in `scripts/config.sh` (automatically forwarded to both AOT prep and serving; `CONTEXT=1048576`, `POOL_TOKENS=1048576`, `MAX_TOKENS=131072`, `SESSION_RAM_MIB=32`, `SESSION_STAGING_MIB=16`) |
-| `FLOOR_GIB`, `FLOOR_HARD_GIB`, `SERVE_DIP_GIB`, `MEMGUARD_GIB` | TP=2: `3.5`/`2.0`/`2.0`/`2.0`; TP=1: `3.5`/`1.5`/`1.0`/`1.5` | Memory admission floors, serve-dip reserve, and `memguard` watchdog |
+| `PAGED_ROPE`, `PAGED_ROPE_MIB`, `EX_STACKS`, `ARENA`, `PREFILL_ROWS`, `STREAM_BUDGET_MIB`, `ROWS_CAP`, `GRAPHS_MAX`, `GRAPH_FLOOR_GIB`, `DRAFT_GRAPHS_MAX`, `PROGRAMS_MAX`, `ENGRAM_CACHE` | `1`, `64`, `1`, `pack`, `2048`, `64`, `24`, `24`, `2.0`, `16`, `24`, `262144` | Single-Spark memory and performance defaults in `scripts/config.sh` (forwarded to both AOT prep and serving; `MAX_TOKENS=131072`, `SESSION_RAM_MIB=32`, `SESSION_STAGING_MIB=16`) |
+| `FLOOR_GIB`, `FLOOR_HARD_GIB`, `SERVE_DIP_GIB`, `MEMGUARD_GIB` | `3.5`, `1.5`, `1.0`, `1.5` | Memory admission floors, serve-dip reserve, and `memguard` watchdog |
 | `HOST`, `PORT`, `SERVED_NAME` | `0.0.0.0`, `8888`, `DeepSeek-V4.1-Flash-1214` | API bind address and served model name |
 
 ---
 
 ## Troubleshooting
 
-- **`prepare.sh`: `MODEL_DIR does not exist`** — the EXL3 checkpoint is not downloaded by `prepare.sh`. Fetch it with the `hf download` line in [Quick Start](#quick-start) (or point `MODEL_DIR` at where it already is), then re-run `./scripts/prepare.sh`; finished steps are skipped.
-- **Engram download: `PermissionError` under `~/.cache/huggingface/hub/.locks`** — an earlier container wrote that cache as root. Set `HF_CACHE` in `scripts/local.sh` to a directory you own (for example `HF_CACHE=$HOME/.cache/dsv41-hf`) and re-run `./scripts/prepare.sh`.
-- **`start.sh`: `PoolDoesNotFit` after the weights load** — each rank checks `MemAvailable - pool - measured boot growth - SERVE_DIP_GIB >= FLOOR_HARD_GIB` and both ranks exit (code 70) when either fails; the failing rank's `error: kv:` line shows the numbers. First stop anything else holding memory on either Spark (another model server, also one with a Docker restart policy). If it still does not fit (for example with a desktop session on the head), lower `POOL_TOKENS` (e.g. `1048576`) or set `VISION_ON_WORKER=1` in `scripts/local.sh`. You can also cap graph memory growth with `GRAPH_FLOOR_GIB=3.5` and `GRAPHS_MAX=24`. Boot growth varies by about a GiB between launches, so treat the "largest that does" hint as approximate.
-- **Single Spark (`TP=1`): OOM or `memguard` kills (`MemAvailable < 1.5 GiB`)** — first disable Vision with `VISION=0 ./start.sh restart` (reclaims `~1.0–1.5 GiB` immediately and removes all Vision spikes). If running `CONTEXT=1048576 POOL_TOKENS=1048576`, you can also fall back to `512K` (`+1.2 GiB` device RAM), verify no desktop/other containers are running, or set `DRAFTS=0` (`+~3.0 GiB`).
-- **Single Spark (`TP=1`): `CUDA error: out of memory` in `dsv41-vision` (`cuDevicePrimaryCtxRetain`) with `3–5 GiB` free** — large sequential disk reads/uploads (e.g., `hf upload` or copying `100+ GiB` weights) can fragment Linux `zone Normal` so `0` order-9 (`2 MiB`) contiguous pages remain in `/proc/buddyinfo`. Because the `108–109 GiB` CUDA allocation is pinned, run `echo 1 | sudo tee /proc/sys/vm/compact_memory` **before** `./start.sh` (or reboot after big file transfers), and keep the default `VISION_PROXY=0` so `dsv41-vision` initializes cleanly alongside boot.
-- **Single Spark (`TP=1`): `PREFILL_ROWS` AOT mismatch** — always change `PREFILL_ROWS` via `scripts/config.sh` / `scripts/local.sh` and let `./scripts/prepare-tp1.sh` rebuild the matching `assets-...-pf<N>` cubins; serving with a different `PREFILL_ROWS` than AOT preparation will fail `_kv_store` on long/vision prompts.
+- **`prepare-tp1.sh`: `MODEL_DIR does not exist`** — by default `./start.sh` auto-downloads the checkpoint via `hf download`; if you set `AUTO_DOWNLOAD=0`, download it manually or point `MODEL_DIR` at an existing directory, then re-run `./scripts/prepare-tp1.sh` (finished steps are skipped).
+- **Engram download: `PermissionError` under `~/.cache/huggingface/hub/.locks`** — an earlier container wrote that cache as root. Set `HF_CACHE` in `scripts/local.sh` to a directory you own (for example `HF_CACHE=$HOME/.cache/dsv41-hf`) and re-run `./scripts/prepare-tp1.sh`.
+- **`start.sh`: `PoolDoesNotFit` after the weights load** — the engine checks `MemAvailable - pool - measured boot growth - SERVE_DIP_GIB >= FLOOR_HARD_GIB` and exits (code 70) when it fails; the `error: kv:` line shows the numbers. First stop anything else holding memory on the Spark (desktop/GDM, another model server, or Docker containers with restart policies). If it still does not fit, lower `POOL_TOKENS` (e.g. `524288`), disable Vision (`VISION=0`), or cap graph memory growth with `GRAPH_FLOOR_GIB=3.5` and `GRAPHS_MAX=6`.
+- **OOM or `memguard` kills (`MemAvailable < 1.5 GiB`)** — first disable Vision with `VISION=0 ./start.sh restart` (reclaims `~1.0–1.5 GiB` immediately and removes all Vision spikes). If running `CONTEXT=1048576 POOL_TOKENS=1048576`, you can also fall back to `512K` (`+1.2 GiB` device RAM), verify no desktop/other containers are running, or set `DRAFTS=0` (`+~3.0 GiB`).
+- **`CUDA error: out of memory` in `dsv41-vision` (`cuDevicePrimaryCtxRetain`) with `3–5 GiB` free** — large sequential disk reads/uploads (e.g., `hf upload` or copying `100+ GiB` weights) can fragment Linux `zone Normal` so `0` order-9 (`2 MiB`) contiguous pages remain in `/proc/buddyinfo`. Because the `108–109 GiB` CUDA allocation is pinned, run `echo 1 | sudo tee /proc/sys/vm/compact_memory` **before** `./start.sh` (or reboot after big file transfers), and keep the default `VISION_NATIVE=1`.
+- **`MissingTritonVariant` for `_dtopk` on long prompts** — a short final prefill segment may use `_dtopk` even with bounded decode (`INDEX_BOUND=1`). After updating, run `./start.sh restart` with your usual settings; automatic preparation refreshes the Triton assets once and reuses existing cubins (use `PREPARE=1` for this restart if you normally set `PREPARE=0`).
+- **`PREFILL_ROWS` AOT mismatch** — always change `PREFILL_ROWS` via `scripts/config.sh` / `scripts/local.sh` and let `./scripts/prepare-tp1.sh` rebuild the matching `assets-...-pf<N>` cubins; serving with a different `PREFILL_ROWS` than AOT preparation will fail `_kv_store` on long/vision prompts.
 
 ---
 
@@ -327,13 +327,13 @@ Settings load in order: environment → `scripts/local.sh` → `.env` → defaul
 
 ```text
 start.sh, stop.sh                 start single-Spark TP=1 server and stop cleanly
-scripts/config.sh                 all settings and defaults (TP=2 and TP=1 + spark-attic)
-scripts/nodes.sh                  SSH worker helpers, CX7 dual-rail RoCE detection
-scripts/prepare.sh, prepare-tp1.sh Docker build, weight sync, Engram packing, sm_121 AOT assets
+scripts/config.sh                 all settings and defaults (TP=1 + spark-attic)
+scripts/prepare-tp1.sh            Docker build, weight sync, Engram packing, sm_121 AOT assets
 scripts/generate_assets.sh        engram-token-map.bin, rope.bin, and Triton AOT cubin builder
+scripts/prefill_dtopk.py          completes missing _dtopk AOT variants under INDEX_BOUND=1
 scripts/memguard.sh               OOM memory watchdog
 zig/Dockerfile                    reproducible Zig 0.17.0 + CUDA sm_121 build
-zig/patches-upstream/             patches 0001-0102 applied onto ashhart/TensorFold @ 83b5b7f1
+zig/patches-upstream/             patches 0001-0131 applied onto ashhart/TensorFold @ 83b5b7f1
 tools/vision/                     DeepSeek-V4.1 ViT+Aligner, video frames, and on-demand vision_proxy.py
 tools/                            bench.py, validate.py, smoke.py, exact.py, needle.py
 ```

@@ -1,0 +1,102 @@
+From 658b98b666a5986377fff895640309c20214e836 Mon Sep 17 00:00:00 2001
+From: TensorFold R6 <r6@local>
+Date: Sat, 26 Dec 2026 11:40:00 +0200
+Subject: [PATCH 120/120] dsv41: 0120 mhc_pf PW28 and deferred dspark_slots
+ side-stream wait
+
+---
+ zig/kernels/cuda/deepseek_v41/mhc_pf.cu               | 9 +++++----
+ zig/src/families/deepseek_v41/dspark_slots_device.zig | 8 +++++++-
+ zig/src/families/deepseek_v41/dspark_slots_ingest.zig | 7 ++++++-
+ 3 files changed, 18 insertions(+), 6 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/mhc_pf.cu b/zig/kernels/cuda/deepseek_v41/mhc_pf.cu
+index 9b0c429c..7fed12b5 100644
+--- a/zig/kernels/cuda/deepseek_v41/mhc_pf.cu
++++ b/zig/kernels/cuda/deepseek_v41/mhc_pf.cu
+@@ -23,7 +23,7 @@ constexpr int NT = 128;           // threads a CTA
+ constexpr int IPT = BM * G8 / NT; // phase A items a thread (2)
+ constexpr int PB = CB + 8;        // bf16 pitch of a staged row (272 B: conflict-free 16-byte reads across 8 rows)
+ constexpr int PF = CB + 4;        // fp32 pitch (fp32 fn)
+-constexpr int PW = 32;            // floats a PART entry
++constexpr int PW = 28;            // 0120: 26 used floats rounded to 16B (112 B, -12.5% part traffic vs 32)
+ constexpr int NS = 13;            // chains a thread at most
+ constexpr int MAXW = 8;           // ranks
+ static_assert(D % (NB * 8) == 0 && CB == 128 && IPT * NT == BM * G8, "the chains are 128 columns");
+@@ -368,17 +368,18 @@ dsv41_mhc_finish_kernel(const float* __restrict__ part, const float* __restrict_
+     const int r = blockIdx.x;
+     if (r >= R) return;
+     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+-    const float* pr = part + (long long)r * (4 * NB * PW);
++    const int pw = coef ? PW : 32; // coef=1 (n>=256) always comes from site_kernel (PW=28); coef=0 from siteTriton (32)
++    const float* pr = part + (long long)r * (4 * NB * pw);
+ 
+     if (warp == 0) {
+         float acc = 0.0f;
+         if (coef) {
+ #pragma unroll 4
+-            for (int j = 0; j < 4 * NB; ++j) acc = __fadd_rn(acc, pr[j * PW + lane]);
++            for (int j = 0; j < 4 * NB; ++j) acc = __fadd_rn(acc, pr[j * pw + lane]);
+         }
+         if (lane == 25) {
+             float ssc = 0.0f;
+-            for (int bb = 0; bb < NB; ++bb) ssc = __fadd_rn(ssc, pr[bb * PW + 25]);
++            for (int bb = 0; bb < NB; ++bb) ssc = __fadd_rn(ssc, pr[bb * pw + 25]);
+             s_rn = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(ssc, (float)D), eps)));
+         }
+         if (coef) s_mix[lane] = acc;
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_device.zig b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+index f06bcc3b..777b7218 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+@@ -238,8 +238,10 @@ pub fn tryLaunch(x: *SlotPass) !void {
+         try x.staged.?.record(r.stream);
+     }
+     // each slot's whole window into its rings: overlapped from the taps mark when recorded, else here in the stream
++    var ovl_pending = false;
+     if (x.side != null and b.marked) {
+-        try x.ingestRound(slots[0..k], true);
++        try @import("dspark_slots_ingest.zig").ingestRoundOpt(x, slots[0..k], true, true);
++        ovl_pending = true;
+     } else if (x.bproj != .off) {
+         try x.ingestRound(slots[0..k], false);
+         if (x.side) |*sd| sd.serial += 1;
+@@ -275,6 +277,10 @@ pub fn tryLaunch(x: *SlotPass) !void {
+         try cuda.DeviceBuffer.uploadAsync(.{ .d = r.d, .ptr = dev + moff, .len = 8 * 3 * gk }, 0, std.mem.sliceAsBytes(mem), r.stream.handle);
+         try ops.dsStageRows(dev + 8 * scr_acc, dev + moff, gk, s64, s32, n, W, ring, x.one.shape.noise, .{ lay.ids, lay.positions, lay.tokens, lay.counts, lay.lo, lay.hi });
+         if (use_full) try d.stageFullParams(fparams[0..gk]);
++        if (ovl_pending) {
++            try r.stream.wait(x.side.?.done);
++            ovl_pending = false;
++        }
+         x.stats.passes += 1;
+         x.stats.slots += gk;
+         x.cur_at = at;
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_ingest.zig b/zig/src/families/deepseek_v41/dspark_slots_ingest.zig
+index d9e885db..94fd0f6e 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_ingest.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_ingest.zig
+@@ -17,6 +17,11 @@ const proj_check_rounds = core.proj_check_rounds;
+ 
+ /// A device-started round's ingests in slot order, on the side stream with TF_DSV41_DRAFT_OVERLAP, else on main.
+ pub fn ingestRound(x: *SlotPass, slots: []const u32, side: bool) !void {
++    return ingestRoundOpt(x, slots, side, false);
++}
++
++/// Same as `ingestRound`, optionally deferring `r.stream.wait(sd.done)` to the caller so staging overlaps.
++pub fn ingestRoundOpt(x: *SlotPass, slots: []const u32, side: bool, defer_wait: bool) !void {
+     const r = x.f.runner;
+     const b = x.bat.?;
+     if (x.f.paged_rope != null) {
+@@ -50,7 +55,7 @@ pub fn ingestRound(x: *SlotPass, slots: []const u32, side: bool) !void {
+     if (side) {
+         const sd = &x.side.?;
+         try sd.done.record(st);
+-        try r.stream.wait(sd.done);
++        if (!defer_wait) try r.stream.wait(sd.done);
+         sd.rounds += 1;
+         sd.slots += slots.len;
+     }
+-- 
+2.53.0
+

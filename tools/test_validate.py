@@ -8,6 +8,7 @@ weights, Docker or Sparks needed.
 Written for the 4-Spark recipe by SvangenStudios (MiaAI-Lab/DeepSeek-V4.1-Flash-1017-4x-DGX-Sparks-TensorFold, pull
 request #5), cut down to validate.py.
 """
+import base64
 import json
 import os
 import re
@@ -16,6 +17,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 TOOLS = os.environ.get("TOOLS_DIR") or os.path.dirname(os.path.abspath(__file__))
@@ -131,6 +133,46 @@ def feature_answer(body):
     if "item 1234" in c:
         return completion("8638")
     return None
+
+
+class ValidateImageOrder(ToolTest):
+    def run_cards(self, collapse):
+        def color(url):
+            # validate.png emits one IDAT chunk with unfiltered RGB rows.
+            data = base64.b64decode(url.split(",", 1)[1])
+            first_pixel = zlib.decompress(data.split(b"IDAT", 1)[1])[1:4]
+            return {b"\xff\x00\x00": "Red", b"\x00\x00\xff": "Blue"}[first_pixel]
+
+        fallback = validate_server()
+
+        def respond(body):
+            content = body["messages"][-1]["content"]
+            if isinstance(content, list):
+                urls = [p["image_url"]["url"] for p in content if p["type"] == "image_url"]
+                if len(urls) == 2:
+                    colors = [color(url) for url in urls]
+                    return completion(" ".join([colors[-1]] * 2 if collapse else colors))
+            return fallback(body)
+
+        server = Mock(respond)
+        try:
+            return run_tool("validate.py", [server.url, "--vision-order"])
+        finally:
+            server.close()
+
+    def test_order_and_controls(self):
+        code, out = self.run_cards(False)
+        for mode in ("labeled", "unlabeled"):
+            for pair in ("blue red", "red blue", "red red", "blue blue"):
+                self.assertPassed(code, out, f"image order {mode} {pair}")
+
+    def test_identical_answers_fail_mixed_pairs(self):
+        code, out = self.run_cards(True)
+        for mode in ("labeled", "unlabeled"):
+            for pair in ("blue red", "red blue"):
+                self.assertFailedCleanly(code, out, f"image order {mode} {pair}")
+            for pair in ("red red", "blue blue"):
+                self.assertTrue(check_line(out, f"image order {mode} {pair}").startswith("PASS"), out)
 
 
 class ValidateCompare(ToolTest):

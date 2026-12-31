@@ -1,0 +1,108 @@
+diff --git a/zig/kernels/cuda/deepseek_v41/sampling.cu b/zig/kernels/cuda/deepseek_v41/sampling.cu
+index d98fdd47..f0e095b7 100644
+--- a/zig/kernels/cuda/deepseek_v41/sampling.cu
++++ b/zig/kernels/cuda/deepseek_v41/sampling.cu
+@@ -3195,14 +3195,14 @@ dsv41_ds_nuc64_fin(const dsv41_sampling_gpu::DsNucRecord* __restrict__ part, int
+                    const dsv41_sampling_gpu::FullSlotParam* __restrict__ sparams,
+                    dsv41_sampling_gpu::DsNucRecord* __restrict__ out) {
+     using namespace dsv41_sampling_gpu;
+-    __shared__ unsigned long long s_keys[2048];
++    __shared__ unsigned long long s_keys[4096];
+     const int s = blockIdx.x;
+     if (s >= S) return;
+     const int tid = threadIdx.x;
+     const int total = chunks * DS_NUC_K;
+     int m = 1;
+     while (m < total) m <<= 1;
+-    if (m > 2048) m = 2048;
++    if (m > 4096) m = 4096;
+ 
+     const DsNucRecord* base_part = part + (long long)s * chunks;
+     for (int i = tid; i < m; i += 512) {
+diff --git a/zig/src/families/deepseek_v41/dspark_dev.zig b/zig/src/families/deepseek_v41/dspark_dev.zig
+index 366d8cf9..f897ab5c 100644
+--- a/zig/src/families/deepseek_v41/dspark_dev.zig
++++ b/zig/src/families/deepseek_v41/dspark_dev.zig
+@@ -130,7 +130,7 @@ pub const Dev = struct {
+             break :blk capped;
+         };
+         const mk_full_req: u8 = blk: {
+-            if (!rescue_master or dk.sampling.Functions.emcEnabled() or W != 2) break :blk 0;
++            if (!rescue_master or dk.sampling.Functions.emcEnabled() or (W != 1 and W != 2)) break :blk 0;
+             const mf = @import("sys").environment.read(u32, "TF_DSV41_MARKOV_FULL", 2) catch 2;
+             break :blk if (mf <= 2) @intCast(mf) else 2;
+         };
+@@ -141,7 +141,8 @@ pub const Dev = struct {
+         errdefer gathered.free();
+         var cands_scr = try cuda.DeviceBuffer.alloc(d, rows_max * mk_parts * k * 8);
+         errdefer cands_scr.free();
+-        var anchor_scores: ?cuda.DeviceBuffer = if (mk_anchor == 2 or mk_full_req > 0) try cuda.DeviceBuffer.alloc(d, 4 * 65536 * 4) else null;
++        const anc_cols: usize = if (W == 1) 131072 else 65536;
++        var anchor_scores: ?cuda.DeviceBuffer = if (mk_anchor == 2 or mk_full_req > 0) try cuda.DeviceBuffer.alloc(d, 4 * anc_cols * 4) else null;
+         errdefer if (anchor_scores) |*b| b.free();
+         var tail_send: ?cuda.DeviceBuffer = if (mk_tail > 0) try cuda.DeviceBuffer.alloc(d, rows_max * 2 * mk_tail * 4) else null;
+         errdefer if (tail_send) |*b| b.free();
+@@ -202,7 +203,7 @@ pub const Dev = struct {
+     pub fn initFull(x: *Dev, has_mk_full_kernel: bool, has_compact_kernel: bool, compact_prog_ok: bool) !void {
+         var fns_loaded: ?dk.sampling.Functions = null;
+         errdefer if (fns_loaded) |*f| f.unload();
+-        var local_ok = (x.mk_full > 0 and x.world == 2 and x.full_tree_off and has_mk_full_kernel and dk.sampling.available and !dk.sampling.Functions.emcEnabled());
++        var local_ok = (x.mk_full > 0 and (x.world == 1 or x.world == 2) and x.full_tree_off and has_mk_full_kernel and dk.sampling.available and !dk.sampling.Functions.emcEnabled());
+         if (local_ok) {
+             if (dk.sampling.Functions.load(x.d)) |fns_val| {
+                 var fns = fns_val;
+@@ -229,7 +230,7 @@ pub const Dev = struct {
+         x.mk_full = if (all_wide) 2 else 1;
+         x.full_fns = fns_loaded;
+         fns_loaded = null;
+-        if (x.anchor_scores == null) x.anchor_scores = try cuda.DeviceBuffer.alloc(x.d, 4 * 65536 * 4);
++        if (x.anchor_scores == null) x.anchor_scores = try cuda.DeviceBuffer.alloc(x.d, 4 * (if (x.world == 1) @as(usize, 131072) else @as(usize, 65536)) * 4);
+         x.full_params = try cuda.DeviceBuffer.alloc(x.d, 256);
+         x.full_params_host = try cuda.HostBuffer.alloc(x.d, 256);
+         x.full_part = try cuda.DeviceBuffer.alloc(x.d, 4 * 128 * 32);
+@@ -356,7 +357,7 @@ pub const Dev = struct {
+     /// Eligibility for graphed two-rank full-vocab keyed Markov-Gumbel chain (FULL3 / FULL5).
+     pub fn fullReady(x: *const Dev, width: usize, slots: usize) bool {
+         if (x.active != .graphs or x.mk_full == 0 or !x.full_tree_off) return false;
+-        if (x.world != 2 or slots == 0 or slots > 4 or width == 0) return false;
++        if (x.world != 1 and x.world != 2 or slots == 0 or slots > 4 or width == 0) return false;
+         const max_w: usize = if (x.mk_full >= 2) 5 else 3;
+         if (width > max_w or slots * width > 16) return false;
+         if (x.anchor_scores == null or x.full_fns == null or x.full_out == null or x.full_params == null) return false;
+@@ -440,13 +441,19 @@ pub const Dev = struct {
+             if (use_nuc) {
+                 try fns.dsNuc64Local(r.stream, anc.ptr, V, 2048, x.vocab_lo, S, width, step_i, s64 + 8 * @as(u64, pos_off), x.full_params.?.ptr, x.full_nuc_part.?.ptr, x.full_nuc_local.?.ptr);
+                 // Each DsNucRecord = 560 B = 70 f64 words (560-2240 B/rank total <= 4096 B fast RoCE mailbox).
+-                try x.comm.allGather(x.full_nuc_local.?.ptr, x.full_nuc_gath.?.ptr, dk.sampling.Functions.ds_nuc_record_f64 * S, .f64, r.stream.handle);
+-                try fns.dsNuc64Merge(r.stream, x.full_nuc_gath.?.ptr, x.world, S, width, step_i, s64 + 8 * @as(u64, pos_off), x.full_params.?.ptr, x.full_nuc_gamma, tok_ptr, margin_ptr);
++                const nuc_src = if (x.world == 1) x.full_nuc_local.?.ptr else blk: {
++                    try x.comm.allGather(x.full_nuc_local.?.ptr, x.full_nuc_gath.?.ptr, dk.sampling.Functions.ds_nuc_record_f64 * S, .f64, r.stream.handle);
++                    break :blk x.full_nuc_gath.?.ptr;
++                };
++                try fns.dsNuc64Merge(r.stream, nuc_src, x.world, S, width, step_i, s64 + 8 * @as(u64, pos_off), x.full_params.?.ptr, x.full_nuc_gamma, tok_ptr, margin_ptr);
+             } else {
+                 try fns.dsGumbelTop2Local(r.stream, anc.ptr, V, chunk_sz, x.vocab_lo, S, width, step_i, s64 + 8 * @as(u64, pos_off), x.full_params.?.ptr, x.full_part.?.ptr, x.full_local.?.ptr);
+                 // Each GumbelTop2 = 32 B = 4 f64 words (32-128 B/rank total -> fast RoCE mailbox).
+-                try x.comm.allGather(x.full_local.?.ptr, x.full_gath.?.ptr, 4 * S, .f64, r.stream.handle);
+-                try fns.dsGumbelTop2Merge(r.stream, x.full_gath.?.ptr, x.world, S, width, step_i, x.full_params.?.ptr, tok_ptr, margin_ptr);
++                const top2_src = if (x.world == 1) x.full_local.?.ptr else blk: {
++                    try x.comm.allGather(x.full_local.?.ptr, x.full_gath.?.ptr, 4 * S, .f64, r.stream.handle);
++                    break :blk x.full_gath.?.ptr;
++                };
++                try fns.dsGumbelTop2Merge(r.stream, top2_src, x.world, S, width, step_i, x.full_params.?.ptr, tok_ptr, margin_ptr);
+             }
+         }
+         if (x.conf) {
+diff --git a/zig/src/families/deepseek_v41/sampling_kernels.zig b/zig/src/families/deepseek_v41/sampling_kernels.zig
+index 2cd2844c..cb50524d 100644
+--- a/zig/src/families/deepseek_v41/sampling_kernels.zig
++++ b/zig/src/families/deepseek_v41/sampling_kernels.zig
+@@ -52,7 +52,7 @@ pub const Functions = struct {
+     pub const ds_nuc_k: usize = 64;
+     pub const ds_nuc_record_bytes: usize = 560;
+     pub const ds_nuc_record_f64: usize = 70;
+-    pub const ds_nuc_max_chunks: usize = 32;
++    pub const ds_nuc_max_chunks: usize = 64;
+ 
+     pub const FullSlotParam = extern struct {
+         seed: u64 = 0,

@@ -1,0 +1,31 @@
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -296,9 +296,16 @@
+         const epi_pd_req: i64 = @import("sys").environment.read(i64, "TF_DSV41_X3LD_EPI_PD", 2) catch 2;
+         const gu_155 = (r[0][0] >= 2 and (r[0][1] <= 5 or r[0][1] == 10));
+         const gu_hi_cap: i64 = if (r[0][1] == 10) 10 else 5;
+-        const gu_pd5 = (epi_pd_req >= 5 and gu_155 and @rem(@divExact(D, 16), 4 * 4 * 5) == 0);
+-        const gu_pd4 = (!gu_pd5 and epi_pd_req >= 4 and gu_155 and @rem(@divExact(D, 16), 4 * 4 * 4) == 0);
+-        const gu_pd: i64 = if (gu_pd5) 5 else if (gu_pd4) 4 else if (epi_pd_req >= 2 and @rem(@divExact(D, 16), 4 * 4 * 2) == 0) 2 else 1;
++        const epi_sk: i64 = blk: {
++            const v = std.c.getenv("TF_DSV41_X3LD_EPI_SK") orelse break :blk 1;
++            const s = std.mem.span(v);
++            if (std.mem.eql(u8, s, "4")) break :blk 4;
++            if (std.mem.eql(u8, s, "2")) break :blk 2;
++            break :blk 1;
++        };
++        const gu_pd5 = (epi_pd_req >= 5 and gu_155 and @rem(@divExact(D, 16), epi_sk * 4 * 5) == 0);
++        const gu_pd4 = (!gu_pd5 and epi_pd_req >= 4 and gu_155 and @rem(@divExact(D, 16), epi_sk * 4 * 4) == 0);
++        const gu_pd: i64 = if (gu_pd5) 5 else if (gu_pd4) 4 else if (epi_pd_req >= 2 and @rem(@divExact(D, 16), epi_sk * 4 * 2) == 0) 2 else 1;
+         const gu_lo: i64 = if (gu_pd5 or gu_pd4) 2 else gu[0];
+         const gu_hi: i64 = if (gu_pd5 or gu_pd4) gu_hi_cap else gu[1];
+         const dn_155 = (r[1][0] >= 2 and (r[1][1] <= 5 or r[1][1] == 10));
+@@ -311,7 +318,7 @@
+         const ticket = try e.buf("{s}.epi", .{sc}, .i32, &.{@max(P * mt * @divExact(I, 128), n * @divExact(D, 128))});
+         try e.ext("tf_dsv41_x3ld_epi_v1.gateup", &.{
+             xg,          xu,          tp_g,           tp_u,             k2_g,             k2_u,        uids,        ucount,
+-            members,     z,           .{ .i = 2 },    .{ .i = D },      .{ .i = I },      .{ .i = P }, .{ .i = 4 }, .{ .i = slots },
++            members,     z,           .{ .i = 2 },    .{ .i = D },      .{ .i = I },      .{ .i = P }, .{ .i = epi_sk }, .{ .i = slots },
+             .{ .i = 2 }, .{ .i = 8 }, .{ .i = gu_pd }, .{ .i = gu_lo }, .{ .i = gu_hi },  pick,        svh_g,       svh_u,
+             suh_d,       xd,          .{ .i = Et },   limit,            .{ .i = 1 },      ticket,
+         });

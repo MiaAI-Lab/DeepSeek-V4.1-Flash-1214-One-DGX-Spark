@@ -85,6 +85,8 @@ for r in $(seq 0 $((TP - 1))); do
     -v "$ASSETS_DIR:/assets" \
     "$IMAGE" tf-dsv41-assets aot-needs /assets/sigs.json "/assets/needs-r${r}.json"
 
+  python3 scripts/prefill_dtopk.py "$ASSETS_DIR/sigs.json" "$ASSETS_DIR/needs-r${r}.json"
+
   log "Compiling missing sm_121 Triton AOT cubins for rank $r"
   docker run --rm --network none --gpus all --user "$(id -u):$(id -g)" \
     -e HOME=/tmp -e TRITON_CACHE_DIR=/tmp/triton-cache \

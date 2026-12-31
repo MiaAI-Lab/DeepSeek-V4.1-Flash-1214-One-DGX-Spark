@@ -33,6 +33,11 @@ SERVE=(tensorfold-dsv41 serve /model --host "$HOST" --port "$PORT" --name "$SERV
 [[ "$THINKING" != 0 ]] || SERVE+=(--no-thinking)
 [[ "$DRAFTS" != 0 ]] || SERVE+=(--no-drafts)
 [[ -z "$REASONING_EFFORT" ]] || SERVE+=(--reasoning-effort "$REASONING_EFFORT")
+if [[ "${LOOP_GUARD_STOP:-0}" == 1 ]]; then
+  SERVE+=(--loop-guard-stop)
+elif [[ "${LOOP_GUARD:-0}" == 1 ]]; then
+  SERVE+=(--loop-guard)
+fi
 [[ "$API_KEY" != 1 ]] || SERVE+=(--api-key-file "$API_KEY_IN_CONTAINER")
 SERVE+=("$@")
 

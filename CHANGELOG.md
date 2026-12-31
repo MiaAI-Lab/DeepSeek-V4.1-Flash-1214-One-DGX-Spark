@@ -1,5 +1,27 @@
 # Changelog
 
+## 2026-12-31 (One DGX Spark · TP=1 — Kernel Opts `0103`–`0120` + Stability, Vision & Tooling `0121`–`0131`)
+
+- **Single-Spark GB10 decode & prefill optimizations (`0103`–`0120`, `scripts/config.sh`):**
+  - `0103`–`0117`: TP=1 col32 GPU sampling & greedy fast path, full Markov-Gumbel `nuc64` compaction, LM head `dense3` lanes + fused FP32 kit, FP8 `x3gm3` `K2=2..6`, `x3ld_epi` `PD=4` & `SK=1`, L2-resident INT4 Markov `W2` (`MARKOV_FP4=1`), unsplit mixed-width FP8 `gu_mix`/`dn_mix`, proposal-only quantized draft head (`DS_HEAD_Q=3`), CUDA prefill router/attention v4/mHC finalize (`PF_ROUTER_GEMM=1`, `PF_ATTN_V4=1`, `MHC_FIN_CUDA=1`, `PF_ATTN_FUSE_FP8=1`, `PF_SH_BF16=1`), and TP=1 zero-exchange (`TP1_NO_EXCHANGE=1`).
+  - `0118`–`0120`: BF16 Tensor Core router GEMV (`RG_TC=1`), `DENSE_W4=15` + `DENSE_GB10_TARGET=48` + `RG_NARROW4=47`, `x3gm3` `NSA=3` + `mhc_pf` `PW=28` + deferred `dspark_slots` side-stream wait, `PREFILL_ROWS=2048`, `ENGRAM_CACHE=262144`, `GRAPHS_MAX=24`, `DRAFT_GRAPHS_MAX=16`. Raises `T=1.0` prose decode to **43–45 tok/s (`C=1`) / 86–87 agg tok/s (`C=4`)** and cold prefill to **2,420–2,537 tok/s** (16K–64K).
+- **Single-slot CUDA graph Xid 31 / CUDA 700 fix (`0121`, PR #12 / fixes #6, `@Yearly1825`):**
+  - Reserves `@max(hidden, engramCols)` for `f.send` before graph capture and prefill, and hashes all owned buffers + exchange pointers incrementally with Wyhash so >32 owned allocations can no longer mask a relocated `f.send` pointer.
+- **Native CUDA vision routing, stepped-prefill safety & multimodal caching (`0122`, `0123`, `0126`, PR #2 `@FelineStateMachine`, PR #9 `@crescit`, PR #4 `@elliotxin`):**
+  - `0122`: backports 2× `0081` native CUDA image routing (`Forward.images`, `Forward.image_bias`, `ffn.gate.bias_vl`, separate `prepared.zig` cache keys, `session_protocol.zig`) and adds `tools/validate.py --vision-order`.
+  - `0123`: preserves whole image spans under `TF_DSV41_PREFILL_PIECES=1` (`spanEnd`) and binds `SlotVision` before CED `finishPrompt` in both `finish()` and `tail()`.
+  - `0126`: content-addressed multimodal prefix KV caching past images (`cacheVid`, `replaceHistAt`, skipping GPU vision upload when covered by resumed KV) plus zero-RAM NVMe vision embedding cache under `/cache/vision` with `POSIX_FADV_DONTNEED` (`TF_DSV41_VISION_CACHE=0` to disable).
+- **Long-context KV pool admission deadlock fixes (`0124`, `0125`, PR #9 `@crescit`):**
+  - `0124`: settles deferred slot completion releases in `SchedHost.beginAdmit` before pricing queued admissions.
+  - `0125`: reclaims an unshared partial tail page of a RAM prefix hit at full-pool admission (`planSpillPartial`, `shouldReclaimPartial`, `restoreRamSteal`) and settles store park jobs before admission.
+- **DSML tool-call recovery & long connector tool names (`0127`–`0130`, #14 `@markxmayer`, #10 `@mlau-rgb`):**
+  - `0127`–`0129`: ports 2× patches `0100`, `0108`, `0116` (malformed parameter recovery, hiding lone DSML opener at `max_tokens`, unspaced `function_calls` params + nested DSML markup inside string arguments).
+  - `0130`: relaxes `deepseek_request.zig` tool-name validation from 1–64 `[A-Za-z0-9_-]` to 1–256 `[A-Za-z0-9_.:/-]` for Paperclip/MCP connector tool names.
+- **Long-prefill `_dtopk` AOT fix & recipe/doc polish (PR #1 `@amartinrojarvis`, #3 `@sausin`, #7 `@larryliu985`, #16 `@ecommuter`):**
+  - Adds `scripts/prefill_dtopk.py` + `scripts/test_prefill_dtopk.py` (completes missing unbounded `_dtopk` AOT cubins under `INDEX_BOUND=1`) and tracks `index_bound` in `prepared_state()`.
+  - Wires `LOOP_GUARD=1` / `LOOP_GUARD_STOP=1` (`--loop-guard` / `--loop-guard-stop`) in `scripts/config.sh` and `start.sh`.
+  - Updates `TAG_BASE` to `dsv41-mul1-tp${TP}`, cleans up leftover 2× Spark references in `README.md`, and documents `graphical.target` reversal commands.
+
 ## 2026-12-17 (One DGX Spark · TP=1)
 
 - **Single DGX Spark (`TP=1`) full 1M KV + DSpark + Native CUDA Vision recipe (`./start.sh`, `./scripts/prepare-tp1.sh`):**
