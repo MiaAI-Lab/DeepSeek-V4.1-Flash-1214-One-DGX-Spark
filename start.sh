@@ -97,12 +97,13 @@ fi
 [[ "$API_KEY" != 1 ]] || SERVE+=(--api-key-file "$API_KEY_IN_CONTAINER")
 SERVE+=("$@")
 
+RECIPE_VERSION="$(tr -d '[:space:]' < "$PWD/VERSION" 2>/dev/null || echo dev)"
 B=$'\033[1m'; M=$'\033[1;35m'; G=$'\033[1;32m'; D=$'\033[2m'; R=$'\033[0m'
 [[ -t 1 ]] || { B=; M=; G=; D=; R=; }
 source ./scripts/banner.sh
 echo
 banner
-printf '\n%s  TensorFold (ashhart/TensorFold @ %s) · %s%s\n' "$M" "${TF_REF:0:8}" "$SERVED_NAME" "$R"
+printf '\n%s  Recipe v%s · TensorFold (ashhart/TensorFold @ %s) · %s%s\n' "$M" "$RECIPE_VERSION" "${TF_REF:0:8}" "$SERVED_NAME" "$R"
 printf '%s  %s · 1 x DGX Spark (TP=1) · %s slots · %s ctx / %s pool · EXL3 mul1 · port %s%s\n\n' \
   "$D" "$MODEL_NAME" "$PARALLEL" "$CONTEXT" "$POOL_TOKENS" "$PORT" "$R"
 
@@ -273,6 +274,39 @@ gb10_warn_postload_headroom() {
   fi
 }
 
+gb10_warn_local_overrides() {
+  local local_file="${GB10_LOCAL_SH_FILE:-$PWD/scripts/local.sh}"
+  [[ -r "$local_file" ]] || return 0
+  local key flagged=()
+  while IFS= read -r key; do
+    case "$key" in
+      IMAGE) flagged+=("IMAGE=${IMAGE:-}") ;;
+      PREFILL_ROWS) [[ "${PREFILL_ROWS:-2048}" == 2048 ]] || flagged+=("PREFILL_ROWS=${PREFILL_ROWS:-}") ;;
+      ENGRAM_CACHE) [[ "${ENGRAM_CACHE:-262144}" =~ ^[0-9]+$ && ENGRAM_CACHE -ge 262144 ]] || flagged+=("ENGRAM_CACHE=${ENGRAM_CACHE:-}") ;;
+      GRAPHS_MAX) [[ "${GRAPHS_MAX:-24}" =~ ^[0-9]+$ && GRAPHS_MAX -ge 24 ]] || flagged+=("GRAPHS_MAX=${GRAPHS_MAX:-}") ;;
+      DRAFT_GRAPHS_MAX) [[ "${DRAFT_GRAPHS_MAX:-16}" =~ ^[0-9]+$ && DRAFT_GRAPHS_MAX -ge 16 ]] || flagged+=("DRAFT_GRAPHS_MAX=${DRAFT_GRAPHS_MAX:-}") ;;
+      ENGINE_MALLOC_TUNING) [[ "${ENGINE_MALLOC_TUNING:-1}" == 1 ]] || flagged+=("ENGINE_MALLOC_TUNING=${ENGINE_MALLOC_TUNING:-}") ;;
+      STREAM_LAZY) [[ "${STREAM_LAZY:-1}" == 1 ]] || flagged+=("STREAM_LAZY=${STREAM_LAZY:-}") ;;
+      COMPACT_MEMORY) [[ "${COMPACT_MEMORY:-auto}" != 0 ]] || flagged+=("COMPACT_MEMORY=0") ;;
+      DROP_CACHES) [[ "${DROP_CACHES:-auto}" != 0 ]] || flagged+=("DROP_CACHES=0") ;;
+    esac
+  done < <(awk '
+    /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+    {
+      line = $0
+      sub(/^[[:space:]]*(export[[:space:]]+)?/, "", line)
+      if (match(line, /^[A-Za-z_][A-Za-z0-9_]*=/)) {
+        k = substr(line, 1, RLENGTH - 1)
+        if (!seen[k]++) print k
+      }
+    }
+  ' "$local_file")
+  if (( ${#flagged[@]} > 0 )); then
+    warn "scripts/local.sh overrides default TP=1 speed/upgrade setting(s): ${flagged[*]} — remove stale lines after git pull to get full out-of-the-box speeds and automatic Docker rebuilds."
+  fi
+}
+
+gb10_warn_local_overrides
 if (( ! DRY )); then
   if exists_here; then stop_local; fi
   docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
@@ -457,6 +491,7 @@ IP=$(hostname -I 2>/dev/null | awk '{print $1}')
 [[ "$HOST" == 0.0.0.0 || "$HOST" == "::" ]] || IP="$HOST"
 printf '\n%s  ✔ %s is now LIVE! (TP=1) on port %s%s\n\n' "$G" "$SERVED_NAME" "$PORT" "$R"
 cat <<EOF
+    Recipe   v$RECIPE_VERSION (One DGX Spark TP=1)
     API      http://${IP:-<spark-address>}:$PORT/v1   (model: $SERVED_NAME)
     Engine   ashhart/TensorFold @ ${TF_REF:0:12} (dsv41-serve, TP=1)
     Weights  $MODEL_DIR (EXL3 mul1)

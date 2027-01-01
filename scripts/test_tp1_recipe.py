@@ -171,6 +171,17 @@ class ConfigTests(unittest.TestCase):
 
 
 class StartDryRunTests(unittest.TestCase):
+    def test_version_file_and_start_banner(self):
+        import re
+
+        ver_path = ROOT / "VERSION"
+        self.assertTrue(ver_path.is_file(), "root VERSION file must exist")
+        ver = ver_path.read_text().strip()
+        self.assertRegex(ver, r"^\d+\.\d+\.\d+$", f"VERSION must be valid semver, got {ver!r}")
+        res = run_bash("./start.sh", env={"DRY_RUN": "1"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn(f"Recipe v{ver}", res.stdout)
+
     def test_dry_run_default_and_cli_flags(self):
         res = run_bash(
             "./start.sh",
@@ -341,6 +352,83 @@ class StartDryRunTests(unittest.TestCase):
             self.assertEqual(res_skip.stdout.strip().split()[1], "0")
             self.assertEqual(compact_file.read_text().strip(), "")
             self.assertEqual(res_skip.stderr.strip(), "")
+
+    def test_local_sh_override_warnings(self):
+        extract = (
+            "warn() { printf 'WARN: %s\\n' \"$*\" >&2; }\n"
+            "eval \"$(awk '/^gb10_warn_local_overrides\\(\\) \\{/,/^\\}/' ./start.sh)\"\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            # Missing file -> silent
+            res_missing = run_bash(
+                extract + "gb10_warn_local_overrides\n",
+                env={"GB10_LOCAL_SH_FILE": str(td_path / "does-not-exist.sh")},
+            )
+            self.assertEqual(res_missing.returncode, 0)
+            self.assertEqual(res_missing.stderr.strip(), "")
+
+            # Safe overrides & commented stale lines -> silent
+            safe = td_path / "safe.sh"
+            safe.write_text(
+                "# PREFILL_ROWS=1024\n"
+                "# IMAGE=old:tag\n"
+                "VISION=0\n"
+                "DERISKED=1\n"
+                "PORT=9000\n"
+                "PREFILL_ROWS=2048\n"
+                "GRAPHS_MAX=24\n"
+            )
+            res_safe = run_bash(
+                extract + "gb10_warn_local_overrides\n",
+                env={
+                    "GB10_LOCAL_SH_FILE": str(safe),
+                    "PREFILL_ROWS": "2048",
+                    "GRAPHS_MAX": "24",
+                },
+            )
+            self.assertEqual(res_safe.returncode, 0)
+            self.assertEqual(res_safe.stderr.strip(), "")
+
+            # Stale overrides -> actionable warning naming each flagged key
+            stale = td_path / "stale.sh"
+            stale.write_text(
+                "IMAGE=tensorfold-dsv41:old-tag\n"
+                "export PREFILL_ROWS=1024\n"
+                "GRAPHS_MAX=6\n"
+                "DRAFT_GRAPHS_MAX=4\n"
+                "ENGRAM_CACHE=65536\n"
+                "ENGINE_MALLOC_TUNING=0\n"
+                "STREAM_LAZY=0\n"
+                "COMPACT_MEMORY=0\n"
+            )
+            res_stale = run_bash(
+                extract + "gb10_warn_local_overrides\n",
+                env={
+                    "GB10_LOCAL_SH_FILE": str(stale),
+                    "IMAGE": "tensorfold-dsv41:old-tag",
+                    "PREFILL_ROWS": "1024",
+                    "GRAPHS_MAX": "6",
+                    "DRAFT_GRAPHS_MAX": "4",
+                    "ENGRAM_CACHE": "65536",
+                    "ENGINE_MALLOC_TUNING": "0",
+                    "STREAM_LAZY": "0",
+                    "COMPACT_MEMORY": "0",
+                },
+            )
+            self.assertEqual(res_stale.returncode, 0)
+            for needle in [
+                "scripts/local.sh overrides",
+                "IMAGE=tensorfold-dsv41:old-tag",
+                "PREFILL_ROWS=1024",
+                "GRAPHS_MAX=6",
+                "DRAFT_GRAPHS_MAX=4",
+                "ENGRAM_CACHE=65536",
+                "ENGINE_MALLOC_TUNING=0",
+                "STREAM_LAZY=0",
+                "COMPACT_MEMORY=0",
+            ]:
+                self.assertIn(needle, res_stale.stderr)
 
 
 class SetupHostGb10Tests(unittest.TestCase):

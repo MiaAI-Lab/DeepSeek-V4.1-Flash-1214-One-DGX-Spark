@@ -1,5 +1,19 @@
 # Changelog
 
+## 2027-01-01 (v2.0.0 — Verified Solo Benchmarks, Out-of-the-Box Full-Speed Defaults, Local-Override Guardrails & Upgrade Polish)
+
+Bumped the One-DGX-Spark TP=1 recipe to **`v2.0.0`** (added root [`VERSION`](VERSION) printed in `start.sh`'s banner/summary), audited the live solo `dsv41-1017-exl3-tf` container (`tensorfold-dsv41:dsv41-mul1-tp1-1ae9b1367760`, zero `scripts/local.sh` overrides), and confirmed 100% parity with out-of-the-box lossless `./start.sh` defaults:
+
+- **Verified solo SparkDash benchmarks vs initial release (`b08c320`, patches `0001`–`0102` → `v2.0.0`, `0001`–`0168`, default lossless FP8 1M KV + `VISION=1` + `VISION_NATIVE=1`):**
+  - **Decode (Prose, `temp 1`, thinking on, `top_k 20`):** `×1` **`55.5`** (`34.0 → 55.5`, **`+63%`**, TTFT `386 ms`) · `×2` **`71.1`** (`49.0 → 71.1`, **`+45%`**, `37.9/str`, TTFT `548 ms`) · `×3` **`88.8`** (`56.7 → 88.8`, **`+57%`**, `30.4/str`, TTFT `494 ms`) · `×4` **`103.8 agg tok/s`** (`59.8 → 103.8`, **`+74%`**, `28.6/str`, TTFT `1.01 s`).
+  - **Cold Prefill (`PREFILL_ROWS=2048`):** `4k` **`2,319.7`** (`2.09 s`, `4,115 tok`) · `8k` **`2,150.9`** (`4.13 s`, `8,214 tok`) · `16k` **`2,663.2`** (`6.47 s`, `16,399 tok`) · `32k` **`2,653.1`** (`12.67 s`, `32,789 tok`) · `64k` **`2,499.3`** (`26.54 s`, `65,555 tok`) · `128k` **`2,342.5`** (`56.27 s`, `131,090 tok`) · `256k` **`2,057.2 tok/s`** (`127.75 s`, `262,164 tok`; up from `2,058–2,145 tok/s` 4K–64K / `1,750 tok/s` 256K in `b08c320`, **`+18%`** at 256K and up to **`+27%`** mid-context).
+- **Recipe versioning & stale `scripts/local.sh` override warning (`VERSION`, `start.sh`, `scripts/test_tp1_recipe.py`):**
+  - Added root `VERSION` (`2.0.0`) and printed `Recipe v2.0.0` in `start.sh`'s banner (including `DRY_RUN=1`) and live startup summary.
+  - Added `gb10_warn_local_overrides()` in `start.sh` (covered by unit tests in `scripts/test_tp1_recipe.py`) to warn on launch when `scripts/local.sh` overrides key TP=1 speed or upgrade settings (`IMAGE`, `PREFILL_ROWS != 2048`, `ENGRAM_CACHE < 262144`, `GRAPHS_MAX < 24`, `DRAFT_GRAPHS_MAX < 16`, `ENGINE_MALLOC_TUNING=0`, `STREAM_LAZY=0`, `COMPACT_MEMORY=0`, `DROP_CACHES=0`) that can prevent automatic Docker rebuilds after `git pull` or reduce throughput/headroom, while remaining silent for normal overrides like `VISION=0` or `DERISKED=1`.
+- **New & Updating user docs (`README.md`):**
+  - Updated top Performance and Head-to-Head tables with the verified `v2.0.0` solo default-config measurements.
+  - Made Fresh Install and Existing User (`git pull`) copy-paste sequences explicit (`./stop.sh` → `git pull` → `sudo ./scripts/setup-host-gb10.sh` → `./start.sh`, automatic Docker/AOT rebuild via patch-stack hash, `sudo rm -f` for root-owned `calib-zig-*.json`, verification with `--check` & `gb10_health.py`, and prominent `VISION=0 ./start.sh restart` guidance).
+
 ## 2027-01-01 (One DGX Spark · TP=1 — Out-of-the-Box Full-Speed Defaults, `COMPACT_MEMORY`, `setup-host-gb10.sh` & Upgrade Docs)
 
 Made full single-Spark `0001`–`0168` speeds effortless out of the box for both fresh installs and `git pull` upgrades, while preserving 100% lossless defaults (`KV_FP4=0`, `PREFILL_FAST=0`, `VISION=1`, `VISION_NATIVE=1`):

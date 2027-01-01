@@ -16,7 +16,7 @@ Serve **DeepSeek-V4.1-Flash-1214** (`EXL3 1.7.1`, `mul1` codebook) on a **single
 > [!CAUTION]
 > **Single DGX Spark (`TP=1`) Users — You MUST Follow Every Host Setup Step!**
 >
-> Fitting `107.6 GiB` of weights + **DSpark** + **Native CUDA Vision** + **1M KV (4 slots)** inside a single `121.7 GiB` Linux-visible DGX Spark leaves **zero margin for skipped steps**. Before running `./start.sh`, you **MUST** complete every prerequisite in [Single-Spark Host Setup & Quick Start](#single-spark-host-setup--quick-start):
+> Fitting `107.6 GiB` of weights + **DSpark** + **Native CUDA Vision** + **1M KV (4 slots)** inside a single `121.7 GiB` Linux-visible DGX Spark leaves **zero margin for skipped steps**. Before running `./start.sh`, you **MUST** complete every prerequisite in [Single-Spark Host Setup & Quick Start](#single-spark-host-setup--quick-start-for-new-users--fresh-install):
 > 1. **Headless mode (`multi-user.target`)** — desktop/Xorg/Wayland/GDM disabled and rebooted.
 > 2. **[`spark-attic`](https://github.com/bertholomus/spark-attic) installed & running** (`+2,044 MiB` display carveout) with `kho=off` in `/proc/cmdline`.
 > 3. **Nothing else running on the Spark** — no other containers, LLMs, notebooks, browsers, IDEs, or background file transfers.
@@ -27,36 +27,39 @@ Serve **DeepSeek-V4.1-Flash-1214** (`EXL3 1.7.1`, `mul1` codebook) on a **single
 - **API:** OpenAI-compatible & Anthropic Messages at `http://<head>:8888/v1` (thinking on/off, tool calling, HTTP/SSE logprobs, OpenAI `prediction` copy-drafting, 1214 `tokenize_prompt` control-token boundaries, **vision up to 50 images per request / 40,000 visual tokens**, DSpark speculative decoding).
 - **Engine:** Upstream [ashhart/TensorFold](https://github.com/ashhart/TensorFold) (`83b5b7f1`, Zig 0.17.0, `sm_121`) + GB10 CUDA/Zig patches (`zig/patches-upstream/0001`–`0168`), multi-stage BuildKit image (`1ae9b1367760`), single container (`./start.sh`) with embedded native CUDA Vision — no Python sidecar required.
 - **1× DGX Spark (TP=1):** `1.55 bpw + DSpark + Native Streaming BF16 CUDA Vision` (`108.5 GiB`, `98.8%` of 2× Spark benchmark accuracy), **full `1M` (`1,048,576`) default context & shared 5-bit MLA KV pool** (`PARALLEL=4`, `MAX_TOKENS=131072`; opt-in `KV_FP4=1` saves another `0.49 GiB`), **`2,043 / 2,044 MiB` `spark-attic` display carveout**, **`5.07 GiB` post-boot `MemAvailable` (`RssAnon 0.11 GiB` with `ENGINE_MALLOC_TUNING=1`)** and `0 MiB` idle Vision (no sidecar container).
-- **Versions:** `main` / tag `v1214` serves **DeepSeek-V4.1-Flash-1214** (`mul1` EXL3); for the older **1017** checkpoint (`mcg` EXL3), use `git checkout v1017` (or branch `1017`).
+- **Version:** Recipe **`v2.0.0`** ([`VERSION`](VERSION), [`CHANGELOG.md`](CHANGELOG.md)) on `main` / tag `v1214` serves **DeepSeek-V4.1-Flash-1214** (`mul1` EXL3); for the older **1017** checkpoint (`mcg` EXL3), use `git checkout v1017` (or branch `1017`).
 - **One command:** `./start.sh` starts cleanly; `./start.sh restart` restarts; `./stop.sh` stops cleanly.
 
 ---
 
-## Performance (1× DGX Spark · Patches `0001`–`0168`)
+## Performance (1× DGX Spark · Out-of-the-Box Defaults · Patches `0001`–`0168`)
 
-Measured live on a **single NVIDIA DGX Spark** (`1.55 bpw + DSpark + Native CUDA Vision`, default lossless FP8 `CONTEXT=1048576`, `POOL_TOKENS=1048576`, `PREFILL_ROWS=2048`, `EXPERT_TOPP=0.85`, DSpark drafts on, `0001`–`0168`, compacted RAM, `Δxid=0`, `Δnvrm_oom=0`):
+**All speeds below are achieved straight out of the box with `./start.sh` — zero custom flags or `scripts/local.sh` overrides required.**
 
-### Decode — Thinking On (`256` tokens, default FP8 1M KV)
+Measured live on a clean solo **single NVIDIA DGX Spark** running pure default `./start.sh` (`tensorfold-dsv41:dsv41-mul1-tp1-1ae9b1367760`, `1.55 bpw + DSpark + Native CUDA Vision`, patches `0001`–`0168`, lossless FP8 1M KV `CONTEXT=1048576`, `POOL_TOKENS=1048576`, `KV_FP4=0`, `PREFILL_ROWS=2048`, `PREFILL_FAST=0`, `VISION=1`, `VISION_NATIVE=1`, `DRAFTS=1`, `EXPERT_TOPP=0.85`, `ENGRAM_CACHE=262144`, `GRAPHS_MAX=24`, `DRAFT_GRAPHS_MAX=16`, `ENGINE_MALLOC_TUNING=1`, `STREAM_LAZY=1`, `DROP_CACHES=auto`, `COMPACT_MEMORY=auto`, `ATTIC=auto` `spark-attic`):
 
-| Mode | Concurrency | Aggregate (tok/s) | Per-Stream (tok/s) | TTFT |
-| --- | ---: | ---: | ---: | ---: |
-| **`T=1.0, top_k=20`** *(GPU device-draft `DRAFT_TOPK=1`)* | **×1** | **49.3** | **49.3** | `438 ms` |
-| **`T=1.0, top_k=20`** *(GPU device-draft `DRAFT_TOPK=1`)* | **×4** | **103.4** | **28.5** | `1.52 s` |
-| **`T=1.0, top_k=0`** *(prose)* | **×1** | **48.9** | **48.9** | `436 ms` |
-| **`T=1.0, top_k=0`** *(prose)* | **×4** | **100.2** | **27.4** | `1.45 s` |
-| **`T=0`** *(`tools/bench.py`, greedy)* | **×1** | **42.0** | **42.0** | `500 ms` |
-| **`T=0`** *(`tools/bench.py`, greedy)* | **×4** | **104.9** | **27.0** | — |
+### Decode — `DeepSeek-V4.1-Flash-1214` (Prose, `temp 1` · thinking on · `top_k 20`)
 
-### Cold Prefill — `tools/bench.py` (`cached=0`, `PREFILL_ROWS=2048`)
+| Concurrency | Aggregate (tok/s) | Per-Stream (tok/s) | TTFT |
+| ---: | ---: | ---: | ---: |
+| **×1** | **55.5** | **55.5** | `386 ms` |
+| **×2** | **71.1** | **37.9** | `548 ms` |
+| **×3** | **88.8** | **30.4** | `494 ms` |
+| **×4** | **103.8** | **28.6** | `1.01 s` |
+
+### Cold Prefill — `DeepSeek-V4.1-Flash-1214` (`PREFILL_ROWS=2048`, lossless FP8 1M KV)
 
 | Context | Prompt Tokens | Prefill (tok/s) | TTFT |
-| --- | ---: | ---: | ---: |
-| **4K** | `3,848` | **2,043.0** | `1.88 s` |
-| **16K** | `15,331` | **2,267.4** | `6.76 s` |
-| **32K** | `30,683` | **2,336.4** | `13.13 s` |
-| **64K** | `61,285` | **2,366.8** | `25.89 s` |
+| ---: | ---: | ---: | ---: |
+| **4k** | `4,115` | **2,319.7** | `2.09 s` |
+| **8k** | `8,214` | **2,150.9** | `4.13 s` |
+| **16k** | `16,399` | **2,663.2** | `6.47 s` |
+| **32k** | `32,789` | **2,653.1** | `12.67 s` |
+| **64k** | `65,555` | **2,499.3** | `26.54 s` |
+| **128k** | `131,090` | **2,342.5** | `56.27 s` |
+| **256k** | `262,164` | **2,057.2** | `127.75 s` |
 
-*(On the same `0001`–`0168` server, SparkDash uncached prefill reaches **`2,448–2,537 tok/s`** at 32K–64K and **`2,208 tok/s`** at 128K; earlier `0001`–`0102` SparkDash baseline was `34.0 / 49.0 / 56.7 / 59.8 agg tok/s` prose decode and `2,058–2,145 tok/s` 4K–64K / `1,750 tok/s` 256K prefill. For 2× DGX Spark TP=2 reference numbers with `2.92 bpw`: SparkDash Prose `×1 64.5 / ×2 91.8 / ×3 102.7 / ×4 117.9 agg tok/s`, Prefill `2,375.6–3,021.9 tok/s` across 2K–256K.)*
+*(Earlier `0001`–`0102` single-Spark baseline was `34.0 / 49.0 / 56.7 / 59.8 agg tok/s` prose decode and `2,058–2,145 tok/s` 4K–64K / `1,750 tok/s` 256K prefill — patches `0103`–`0168` + default GB10 memory hygiene deliver **+63% C=1 / +74% C=4 decode** and up to **+27% long-context prefill** with zero quality or KV loss. For 2× DGX Spark TP=2 reference numbers with `2.92 bpw`: Prose `×1 64.5 / ×2 91.8 / ×3 102.7 / ×4 117.9 agg tok/s`, Prefill `2,375.6–3,021.9 tok/s` across 2K–256K.)*
 
 ---
 
@@ -95,8 +98,8 @@ Evaluated across **619 standardized problems** (`lm-eval 0.4.12` + `EvalScope BF
 | **MBPP Code (100 · pass@1)** | **78.00%** | 77.00% | **`+1.00 pt`** |
 | **Hard Math, Code & 96K Suite (53)** | **53 / 53 (100%)** | 53 / 53 (100%) | `0.00 pts` (tie) |
 | **Thinking Tokens (15 Hard Tasks)** | **5,621 tok (1.12×)** | 5,017 tok (1.00×) | `+12%` |
-| **Decode Prose (`T=1.0, top_k=20`, ×1 / ×4)** | **49.3 / 103.4 agg tok/s** *(0001–0168)* | 64.5 / 117.9 agg tok/s *(SparkDash)* | `T=1.0`, thinking on, `top_k 20` |
-| **Cold Prefill (4K / 16K / 32K / 64K)** | **2,043 / 2,267 / 2,336 / 2,367 tok/s** | 2,920 / 2,915 / 2,713 / 2,376 tok/s *(8K–256K)* | `cached=0`, `PREFILL_ROWS=2048` |
+| **Decode Prose (`T=1.0, top_k=20`, ×1 / ×4)** | **55.5 / 103.8 agg tok/s** *(0001–0168)* | 64.5 / 117.9 agg tok/s | `T=1.0`, thinking on, `top_k 20` |
+| **Cold Prefill (16K / 64K / 128K / 256K)** | **2,663 / 2,499 / 2,343 / 2,057 tok/s** | 2,920 / 2,915 / 2,713 / 2,376 tok/s | `cached=0`, `PREFILL_ROWS=2048` |
 | **Loaded Weights · Active KV Pool** | **107.6 GiB · 1M KV (`spark-attic`)** | 198.0 GiB · 1.5M KV | `−46%` weights, `−50%` hardware |
 
 ### Quality Evaluation vs Source Weights (`DERISKED=0` & `DERISKED=1`)
@@ -219,7 +222,7 @@ All runs below completed with **zero crashes, zero OOMs, and zero `memguard` tri
 > [!TIP]
 > **Running into OOM or `memguard` kills?** Disable Vision with `VISION=0 ./start.sh restart` (or put `VISION=0` in `scripts/local.sh`). If you also need video (`video_url`) support via the legacy Python sidecar (`VISION_NATIVE=0`), make sure nothing else runs on the Spark or offload it with `VISION_ADDR=<lan-ip>:18950`.
 
-### Single-Spark Host Setup & Quick Start
+### Single-Spark Host Setup & Quick Start (For New Users — Fresh Install)
 
 1. **Make the Spark strictly headless (disable desktop / Xorg / GDM) and reboot:**
    ```bash
@@ -230,22 +233,26 @@ All runs below completed with **zero crashes, zero OOMs, and zero `memguard` tri
    *(To revert back to the graphical desktop later: `sudo systemctl set-default graphical.target && sudo systemctl add-wants graphical.target gdm.service && sudo systemctl start gdm`, or reboot after `set-default graphical.target`.)*
 2. **Install and start [`bertholomus/spark-attic`](https://github.com/bertholomus/spark-attic) (REQUIRED):**
    Ensure `/run/spark-attic/attic.sock` and `/etc/spark-attic/key` are active (`+2,044 MiB` display carveout, auto-detected by `ATTIC=auto`; use `ATTIC=1` to fail fast if the daemon is missing). Confirm `kho=off` is in `/proc/cmdline`.
-3. **Run the one-time GB10 host setup script (persists sysctls, defragments RAM, and verifies readiness):**
+3. **Clone, run one-time GB10 host setup, and launch (exact copy-paste sequence):**
    ```bash
-   sudo ./scripts/setup-host-gb10.sh
-   ```
-   This idempotent script writes `/etc/sysctl.d/90-gb10-unified-memory.conf` (`vm.watermark_boost_factor=0`, `vm.swappiness=1`, `vm.compaction_proactiveness=0`), runs `sysctl --system`, drops page caches & compacts RAM when the server is stopped, and prints a readiness check (`multi-user.target`, `spark-attic`, `kho=off`, `MemAvailable`, `zone Normal order-9+`). You can re-run `./scripts/setup-host-gb10.sh --check` anytime without `sudo`.
-   *(On GB10 unified memory, these sysctls plus pre-launch `DROP_CACHES=auto` and `COMPACT_MEMORY=auto` in `./start.sh` prevent `kswapd0`/`kcompactd0` thrashing and `NVRM _memdescAllocInternal` compaction stalls that can cut cold prefill speed in half when `MemAvailable` dips below `~5.0 GiB` or `order-9+` pages are fragmented. If you run `./start.sh` without passwordless `sudo` and `order-9+ < 64`, `start.sh` prints the exact one-liner to defragment before launch.)*
-4. **Prepare & start (auto-downloads the matching checkpoint, packs TP=1 Engram, builds AOT assets, and launches):**
-   ```bash
-   # Default (DERISKED=0) — auto-downloads Mia-AiLab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark if missing:
-   ./start.sh
+   git clone https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark.git
+   cd DeepSeek-V4.1-Flash-1214-One-DGX-Spark
 
-   # Or serve the DERISKED 1-Spark variant — auto-downloads Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-One-DGX-Spark
-   # and reuses the same packed TP=1 Engram shards:
-   DERISKED=1 ./start.sh
+   # 1) One-time host tuning: persists GB10 sysctls, drops caches & compacts RAM, runs readiness check
+   sudo ./scripts/setup-host-gb10.sh
+
+   # 2) Build, download, pack Engram, compile sm_121 AOT cubins, and start (all automatic):
+   ./start.sh
+   # (Or for the DERISKED variant: DERISKED=1 ./start.sh)
    ```
-   *(After downloading `~109 GiB` of weights + Engram on a fresh box, running `sudo ./scripts/setup-host-gb10.sh` or rebooting keeps Linux `zone Normal` defragmented for full `2,043–2,367+ tok/s` prefill immediately; set `AUTO_DOWNLOAD=0` to disable automatic Hugging Face checkpoint downloads.)*
+   - **What `sudo ./scripts/setup-host-gb10.sh` does:** writes `/etc/sysctl.d/90-gb10-unified-memory.conf` (`vm.watermark_boost_factor=0`, `vm.swappiness=1`, `vm.compaction_proactiveness=0`), runs `sysctl --system`, drops page caches & compacts RAM when the server is stopped, and prints a readiness check (`multi-user.target`, `spark-attic`, `kho=off`, `MemAvailable`, `zone Normal order-9+`).
+   - **What `./start.sh` does automatically on first run:** builds the multi-stage BuildKit Docker image (`tensorfold-dsv41:dsv41-mul1-tp1-1ae9b1367760`, `0001`–`0168`), auto-downloads `Mia-AiLab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark` (`~109 GiB`, set `AUTO_DOWNLOAD=0` to disable), packs TP=1 Engram shards (`r0of1`), generates `engram-token-map.bin`, `rope.bin`, and `sm_121` Triton AOT cubins for `PREFILL_ROWS=2048`, runs pre-launch `DROP_CACHES=auto` + `COMPACT_MEMORY=auto`, launches the single container with `spark-attic`, and runs a live smoke test.
+   - *(After downloading `~109 GiB` of weights + `~189 GiB` of Engram on a brand-new box, running `./stop.sh && sudo ./scripts/setup-host-gb10.sh && ./start.sh` or rebooting once ensures Linux `zone Normal` stays defragmented for full `2,057–2,663 tok/s` cold prefill immediately.)*
+4. **Verify host health and server readiness:**
+   ```bash
+   ./scripts/setup-host-gb10.sh --check   # read-only GB10 readiness check (no sudo required)
+   python3 tools/gb10_health.py           # MemAvailable, swappiness, compaction, order-9+, Xid/NVRM check
+   ```
 
 > [!IMPORTANT]
 > **Having memory, stability, prefill-stall, or vision problems? Disable Vision first:**
@@ -267,23 +274,33 @@ All runs below completed with **zero crashes, zero OOMs, and zero `memguard` tri
 
 ---
 
-## Updating to the Latest Recipe (`git pull`)
+## For Existing Users Updating to `v2.0.0` (`git pull`)
 
-Every winning TP=1 speed & memory optimization from patches `0001`–`0168` (`PREFILL_ROWS=2048`, `ENGRAM_CACHE=262144`, `GRAPHS_MAX=24`, `DRAFT_GRAPHS_MAX=16`, `RG_TC=1`, `DENSE_W4=15`, `X3LD_EPI_PD=4`, `X3LD_EPI_SK=1`, `DRAFT_TOPK=1`, `COPY_R32=1`, `L39_PRUNE=1`, `SESSION_ASYNC=1`, `ENGINE_MALLOC_TUNING=1`, `STREAM_LAZY=1`, `DROP_CACHES=auto`, `COMPACT_MEMORY=auto`) is **already enabled by default** in `scripts/config.sh` while keeping 100% lossless FP8 KV and Vision defaults.
+Every winning TP=1 speed & memory optimization from patches `0001`–`0168` (`PREFILL_ROWS=2048`, `ENGRAM_CACHE=262144`, `GRAPHS_MAX=24`, `DRAFT_GRAPHS_MAX=16`, `RG_TC=1`, `DENSE_W4=15`, `X3LD_EPI_PD=4`, `X3LD_EPI_SK=1`, `DRAFT_TOPK=1`, `COPY_R32=1`, `L39_PRUNE=1`, `SESSION_ASYNC=1`, `ENGINE_MALLOC_TUNING=1`, `STREAM_LAZY=1`, `DROP_CACHES=auto`, `COMPACT_MEMORY=auto`) is **already the out-of-the-box default** in `scripts/config.sh` while keeping 100% lossless FP8 1M KV and Native CUDA Vision defaults.
 
-To upgrade an existing Spark and immediately get the full speeds (`2,043–2,367+ tok/s` cold prefill, `42–49 tok/s` C=1 / `100–105 agg tok/s` C=4 decode):
+To upgrade an existing Spark and immediately get the full speeds (`2,057–2,663 tok/s` cold prefill across 4K–256K, `55.5 / 71.1 / 88.8 / 103.8 agg tok/s` decode):
 
 ```bash
-git pull
 ./stop.sh
-sudo ./scripts/setup-host-gb10.sh          # run once: persists GB10 sysctls & compacts RAM while stopped
-./start.sh restart                         # automatically rebuilds Docker image + sm_121 AOT cubins & starts
+git pull
+sudo ./scripts/setup-host-gb10.sh          # persists GB10 sysctls & compacts RAM while server is stopped
+./start.sh                                 # (or ./start.sh restart) auto-rebuilds Docker image + AOT cubins & starts
 ```
 
-- **Automatic rebuild & AOT refresh:** `./start.sh restart` hashes `zig/patches-upstream/*.patch`, `zig/Dockerfile`, and `PREFILL_ROWS` via `prepared_state()`, so it **automatically rebuilds the BuildKit image and refreshes `sm_121` Triton AOT cubins** while reusing your existing weights and packed Engram shards. *(If you normally pass `PREPARE=0`, omit it on your first restart after `git pull`.)*
-- **Check `scripts/local.sh` for old overrides:** If you previously pinned older values like `PREFILL_ROWS=1024`, `GRAPHS_MAX=6`, `DRAFT_GRAPHS_MAX=4`, or `ENGRAM_CACHE=65536` in `scripts/local.sh`, remove those lines so the faster `scripts/config.sh` defaults take effect.
-- **Defragment RAM (or reboot once):** Running `sudo ./scripts/setup-host-gb10.sh` while the server is stopped (or rebooting once after a long uptime / large download) restores clean 2 MiB (`order-9+`) pages in Linux `zone Normal` so cold prefill runs at full speed instead of stalling under `kcompactd0`. If you previously booted on a fragmented host, clear any stale calibration cache once (`rm -f ~/.cache/dsv41-tensorfold/cache-*/calib/calib-*.json`) before `./start.sh restart`.
-- **If you hit any memory, stability, or vision problems after updating:** disable Vision with `VISION=0 ./start.sh restart` (or add `VISION=0` to `scripts/local.sh`).
+Then verify your upgraded host:
+
+```bash
+./scripts/setup-host-gb10.sh --check
+python3 tools/gb10_health.py
+```
+
+- **When does the Docker image rebuild automatically?** Both `./start.sh` and `./start.sh restart` hash `zig/patches-upstream/*.patch`, `zig/Dockerfile`, and `PREFILL_ROWS` via `image_hash()` / `prepared_state()`. Whenever `git pull` brings new patches or Dockerfile updates, `./start.sh` (when stopped) or `./start.sh restart` (when running) **automatically rebuilds the BuildKit image (`tensorfold-dsv41:dsv41-mul1-tp1-<hash>`) and refreshes any missing `sm_121` Triton AOT cubins** while reusing your existing EXL3 weights and packed Engram shards. *(You do NOT need a separate build command; if you normally set `PREPARE=0`, omit it on your first launch after `git pull`.)*
+- **Check `scripts/local.sh` for stale overrides:** If you previously pinned `IMAGE=...`, `PREFILL_ROWS=1024`, `GRAPHS_MAX=6`, `DRAFT_GRAPHS_MAX=4`, `ENGRAM_CACHE=65536`, `ENGINE_MALLOC_TUNING=0`, or `STREAM_LAZY=0` in `scripts/local.sh`, remove those lines so the new defaults and automatic Docker rebuilds take effect (`start.sh` also emits a warning on launch if any of those limiting overrides are still set in `scripts/local.sh`).
+- **Reset stale calibration cache if upgrading from an older or fragmented host:** The container writes calibration files as `root` under `~/.cache/dsv41-tensorfold/cache-*/calib/`. If you previously calibrated on a busy or fragmented host, clear them once while stopped so DSpark re-calibrates cleanly on the compacted host:
+  ```bash
+  sudo rm -f ~/.cache/dsv41-tensorfold/cache-*/calib/calib-zig-*.json
+  ```
+- **If you hit any memory pressure, stability, or vision problems after updating:** disable Vision first with `VISION=0 ./start.sh restart` (or add `VISION=0` to `scripts/local.sh`).
 
 ---
 
@@ -347,7 +364,7 @@ Settings load in order: environment → `scripts/local.sh` → `.env` → defaul
 ## Troubleshooting
 
 - **Memory pressure, stability, or vision issues — disable Vision first (`VISION=0`)** — run `VISION=0 ./start.sh restart` (or add `VISION=0` to `scripts/local.sh`). This disables image encoding completely (`TF_DSV41_IMAGES=0`), eliminates transient Vision GPU/host spikes (or `~1.0–1.5 GiB` if using the legacy Python sidecar `VISION_NATIVE=0`), and is the fastest way to isolate memory or stability issues.
-- **Slow cold prefill (`~1,000–1,400 tok/s` instead of `2,043–2,367+ tok/s`) or `MemAvailable < 5.0 GiB`** — Linux `zone Normal` fragmentation (`order-9+ < 64` in `/proc/buddyinfo`) or default `vm.swappiness`/`vm.compaction_proactiveness` causes `kcompactd0` and `NVRM _memdescAllocInternal` stalls. Run `./stop.sh && sudo ./scripts/setup-host-gb10.sh && ./start.sh` (or reboot once), check `./scripts/setup-host-gb10.sh --check` and `python3 tools/gb10_health.py`, and remove any stale calibration file (`rm -f ~/.cache/dsv41-tensorfold/cache-*/calib/calib-*.json`) before restarting. If background services must stay running on the Spark, free headroom with `VISION=0 ./start.sh restart`, `KV_FP4=1`, or `POOL_TOKENS=524288`.
+- **Slow cold prefill (`~1,000–1,400 tok/s` instead of `2,057–2,663 tok/s`) or `MemAvailable < 5.0 GiB`** — Linux `zone Normal` fragmentation (`order-9+ < 64` in `/proc/buddyinfo`) or default `vm.swappiness`/`vm.compaction_proactiveness` causes `kcompactd0` and `NVRM _memdescAllocInternal` stalls. Stop other containers/services, run `./stop.sh && sudo ./scripts/setup-host-gb10.sh && ./start.sh` (or reboot once), check `./scripts/setup-host-gb10.sh --check` and `python3 tools/gb10_health.py`, and clear any stale calibration files (`sudo rm -f ~/.cache/dsv41-tensorfold/cache-*/calib/calib-zig-*.json`) before restarting. If background services must stay running on the Spark, free headroom with `VISION=0 ./start.sh restart`, `KV_FP4=1`, or `POOL_TOKENS=524288`.
 - **`prepare-tp1.sh`: `MODEL_DIR does not exist`** — by default `./start.sh` auto-downloads the checkpoint via `hf download`; if you set `AUTO_DOWNLOAD=0`, download it manually or point `MODEL_DIR` at an existing directory, then re-run `./scripts/prepare-tp1.sh` (finished steps are skipped).
 - **Engram download: `PermissionError` under `~/.cache/huggingface/hub/.locks`** — an earlier container wrote that cache as root. Set `HF_CACHE` in `scripts/local.sh` to a directory you own (for example `HF_CACHE=$HOME/.cache/dsv41-hf`) and re-run `./scripts/prepare-tp1.sh`.
 - **`start.sh`: `PoolDoesNotFit` after the weights load** — the engine checks `MemAvailable - pool - measured boot growth - SERVE_DIP_GIB >= FLOOR_HARD_GIB` and exits (code 70) when it fails; the `error: kv:` line shows the numbers. First stop anything else holding memory on the Spark (desktop/GDM, another model server, or Docker containers with restart policies). If it still does not fit, disable Vision (`VISION=0`), lower `POOL_TOKENS` (e.g. `524288`), enable `KV_FP4=1`, or cap graph memory growth with `GRAPH_FLOOR_GIB=3.5` and `GRAPHS_MAX=6`.
@@ -361,6 +378,7 @@ Settings load in order: environment → `scripts/local.sh` → `.env` → defaul
 ## Repository Layout
 
 ```text
+VERSION                           current recipe semver (printed in start.sh banner)
 start.sh, stop.sh                 start single-Spark TP=1 server and stop cleanly
 scripts/config.sh                 all settings and defaults (TP=1 + spark-attic)
 scripts/setup-host-gb10.sh        idempotent GB10 sysctl/defrag host setup & --check readiness probe
