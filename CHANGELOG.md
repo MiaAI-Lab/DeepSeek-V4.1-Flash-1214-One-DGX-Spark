@@ -1,5 +1,22 @@
 # Changelog
 
+## 2027-01-01 (One DGX Spark · TP=1 — GB10 Unified-Memory Compaction-Cliff Guardrails & Sysctl Hygiene)
+
+Diagnosed the post-Dec-29 cold-prefill slowdown via controlled A/B against cached `05b33114bc1b` (`0001`–`0120`), Nsight Systems kernel profiling (`tf_x3gm_fp8_gu_mix` spiking `6.2–7.8 ms → 89–257 ms` under `NVRM _memdescAllocInternal` OOM contention + `kcompactd0` compaction storms when `MemAvailable < ~5.0 GiB`), and headroom sweeps (`2,310–2,369 tok/s` restored on `1ae9b1367760` once `MemAvailable >= 5.27 GiB`), confirming zero engine regression in `0121`–`0168`.
+
+- **Pre-launch & post-load GB10 guardrails (`start.sh`, `scripts/test_tp1_recipe.py`):**
+  - Warns unconditionally before launch when `vm.swappiness > 10` or `vm.compaction_proactiveness > 0` (`gb10_warn_sysctl_hygiene`), even when `DROP_CACHES=0`.
+  - Warns after smoke test when post-boot `MemAvailable < 5.0 GiB` (`gb10_warn_postload_headroom`), surfacing the GB10 unified-memory compaction cliff and mitigation knobs (`vm.swappiness=1`, `vm.compaction_proactiveness=0`, stopping unused background services, or `KV_FP4=1` / `POOL_TOKENS=524288`).
+- **Compaction-cliff diagnostics (`tools/gb10_health.py`, `tools/test_gb10_health.py`):**
+  - Captures `vm.compaction_proactiveness`, `/proc/buddyinfo` `zone Normal` free `order-9+` (`>= 2 MiB`) block count, and `NVRM _memdescAllocInternal` OOM contention events on both local and remote hosts.
+  - Emits non-fatal diagnostic `notice:` lines in snapshot and `--compare` delta summaries whenever `order9+ == 0`, `nvrm_memdesc_oom > 0`, `vm.compaction_proactiveness > 0`, or `MemAvailable < 5.0 GiB`, preserving strict fail-closed `Δpswpout == 0` and `ΔXid == 0` gates.
+- **Host setup documentation (`README.md`):**
+  - Documents `vm.swappiness=1` and `vm.compaction_proactiveness=0` alongside `vm.watermark_boost_factor=0` in `/etc/sysctl.d/90-gb10-unified-memory.conf` and explains the `~5.0 GiB` compaction cliff.
+- **Verified live impact (`vm.swappiness=1 vm.compaction_proactiveness=0`, fresh calibration, default `1M` FP8 on shared host with background services running):**
+  - `T=1.0, top_k=0` prose decode: `39.7 / 78.2` → **`46.1 tok/s` (`C=1`) / `83.0 agg tok/s` (`C=4`)**; `T=1.0, top_k=20` GPU device-draft decode: `37.0 / 79.3` → **`44.1 tok/s` (`C=1`) / `82.2 agg tok/s` (`C=4`)**; `Δxid=0`.
+  - Cold prefill (`1M` FP8 on shared `4.1–4.5 GiB` host): `16K` `1,348–1,404` → **`1,634.3 tok/s`** (`+16–21%`); with `KV_FP4=1` (`4.92 GiB`): **`1,698 / 1,834 tok/s`** (16K/32K); with `>= 5.3 GiB` headroom: **`2,310 / 2,369 / 2,178 tok/s`** (16K/32K/64K).
+  - Verified default `ENGRAM_CACHE=262144` + `STREAM_LAZY=1` outperforms `ENGRAM_CACHE=65536` + `STREAM_LAZY=0` in both `MemAvailable` (`4.1` vs `3.4 GiB`) and cold 16K prefill (`1,634.3` vs `1,581.4 tok/s`).
+
 ## 2026-12-31 (One DGX Spark · TP=1 — Port of 2× DGX Sparks `v1.4.1`–`v1.7.2`: Tool-Calling, Stability, `top_k` GPU Drafts, `KV_FP4`, Memory Reclaim & Guardrails)
 
 Ported the full TP=1-applicable engine, recipe, BuildKit, and tooling stack from [`MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks) (`v1.4.1`–`v1.7.2`) while preserving all One-DGX-Spark R1–R6 GB10 optimizations (`0103`–`0120`), vision/KV fixes (`0121`–`0126`), and long connector tool names (`0130`).

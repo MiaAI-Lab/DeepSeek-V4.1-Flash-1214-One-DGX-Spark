@@ -223,6 +223,34 @@ class StartDryRunTests(unittest.TestCase):
                 self.assertNotEqual(res.returncode, 0)
                 self.assertIn(msg, res.stderr)
 
+    def test_gb10_sysctl_and_postload_headroom_warnings(self):
+        # Extract the two pure helper functions from start.sh and verify warn thresholds
+        script = (
+            "warn() { printf 'WARN: %s\\n' \"$*\" >&2; }\n"
+            "eval \"$(awk '/^gb10_warn_sysctl_hygiene\\(\\) \\{/,/^\\}/' ./start.sh)\"\n"
+            "eval \"$(awk '/^gb10_warn_postload_headroom\\(\\) \\{/,/^\\}/' ./start.sh)\"\n"
+            "gb10_warn_sysctl_hygiene 1 0\n"
+            "gb10_warn_postload_headroom 5.4\n"
+        )
+        clean = run_bash(script)
+        self.assertEqual(clean.returncode, 0, clean.stderr)
+        self.assertEqual(clean.stderr.strip(), "")
+
+        script_warn = (
+            "warn() { printf 'WARN: %s\\n' \"$*\" >&2; }\n"
+            "eval \"$(awk '/^gb10_warn_sysctl_hygiene\\(\\) \\{/,/^\\}/' ./start.sh)\"\n"
+            "eval \"$(awk '/^gb10_warn_postload_headroom\\(\\) \\{/,/^\\}/' ./start.sh)\"\n"
+            "gb10_warn_sysctl_hygiene 60 20\n"
+            "gb10_warn_postload_headroom 4.4\n"
+        )
+        warned = run_bash(script_warn)
+        self.assertEqual(warned.returncode, 0)
+        self.assertIn("vm.swappiness=60", warned.stderr)
+        self.assertIn("vm.compaction_proactiveness=20", warned.stderr)
+        self.assertIn("MemAvailable=4.4 GiB", warned.stderr)
+        self.assertIn("KV_FP4=1", warned.stderr)
+        self.assertIn("POOL_TOKENS=524288", warned.stderr)
+
 
 class MemguardTests(unittest.TestCase):
     def test_hard_trigger_logs_meminfo_and_retries_failed_kill(self):

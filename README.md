@@ -20,7 +20,7 @@ Serve **DeepSeek-V4.1-Flash-1214** (`EXL3 1.7.1`, `mul1` codebook) on a **single
 > 1. **Headless mode (`multi-user.target`)** — desktop/Xorg/Wayland/GDM disabled and rebooted.
 > 2. **[`spark-attic`](https://github.com/bertholomus/spark-attic) installed & running** (`+2,044 MiB` display carveout) with `kho=off` in `/proc/cmdline`.
 > 3. **Nothing else running on the Spark** — no other containers, LLMs, notebooks, browsers, IDEs, or background file transfers.
-> 4. **Kernel sysctl & defrag** — `vm.watermark_boost_factor=0` and `compact_memory` before launch.
+> 4. **Kernel sysctl & defrag** — `vm.watermark_boost_factor=0`, `vm.swappiness=1`, `vm.compaction_proactiveness=0`, and `compact_memory` before launch (keeps post-boot `MemAvailable >= 5.0 GiB` and prevents `kcompactd0` prefill stalls).
 >
 > Skipping any of these steps will cause `PoolDoesNotFit` at boot or OOM/`memguard` kills under load. *(If you cannot dedicate the Spark or still hit OOM, disable Vision with `VISION=0` or DSpark with `DRAFTS=0`.)*
 
@@ -77,7 +77,7 @@ Run the full **DeepSeek-V4.1-Flash-1214** model with **DSpark speculative decodi
 >    - **No large file copies, `rsync`, `hf download`, or `hf upload` while serving.** Large transfers buffer `2–4 GiB` in Xet/page cache (tripping `memguard`) and fragment Linux `zone Normal`. Always run `./stop.sh` first before copying or uploading large files.
 > 3. **Kernel & memory setup:**
 >    - `kho=off` MUST be present in `/proc/cmdline`.
->    - Run `echo 0 | sudo tee /proc/sys/vm/watermark_boost_factor` (prevents spurious `~550 MiB` transient watermark drops) and `echo 1 | sudo tee /proc/sys/vm/compact_memory` **before** `./start.sh` (or reboot) after any large disk transfer so `zone Normal` has free 2 MiB (`order-9`) blocks.
+>    - Run `vm.watermark_boost_factor=0`, `vm.swappiness=1`, and `vm.compaction_proactiveness=0` (prevents spurious `~550 MiB` transient watermark drops, swap thrashing, and `kcompactd0` direct-compaction stalls that can cut cold prefill throughput in half when `MemAvailable` dips below `~5.0 GiB`) and `echo 1 | sudo tee /proc/sys/vm/compact_memory` **before** `./start.sh` (or reboot) after any large disk transfer so `zone Normal` has free 2 MiB (`order-9`) blocks.
 >    - Stop unused Ubuntu desktop/printer daemons (`cups`, `cups-browsed`, `fwupd`, `snapd`, `ModemManager`, `colord`, `gnome-remote-desktop`) if you want an extra `~120–180 MiB` of baseline headroom.
 > 4. **Local NVMe disk budget (`~600 GiB` recommended):** `~109 GiB` for the 1.55 bpw checkpoint + `~189 GiB` for original Engram shards 47 & 48 + `~189 GiB` for packed TP=1 Engram shards (`r0of1`) + `~108 GiB` for the `/prepared` fast-load cache. *(Original shards 47 & 48 can be deleted after packing if NVMe space is tight.)*
 > 5. **Per-chat image limit (`VISION_MAX_IMAGES=50`, `VISION_MAX_ROWS=40000`):** supports **up to 50 images per chat request** and **40,000 total visual tokens** (`<= 1,024` tokens per image — ~40 max-resolution images or 50 medium-resolution images per request; configurable in `scripts/local.sh`). Images encode serially so peak GPU scratch stays `~175 MiB` regardless of image count, with `~10 MiB/image` temporary host staging during prefill (~500 MiB peak for 50 max-res images) and KV prefix reuse across follow-up turns.
@@ -231,12 +231,17 @@ All runs below completed with **zero crashes, zero OOMs, and zero `memguard` tri
    *(To revert back to the graphical desktop later: `sudo systemctl set-default graphical.target && sudo systemctl add-wants graphical.target gdm.service && sudo systemctl start gdm`, or reboot after `set-default graphical.target`.)*
 2. **Install and start [`bertholomus/spark-attic`](https://github.com/bertholomus/spark-attic) (REQUIRED):**
    Ensure `/run/spark-attic/attic.sock` and `/etc/spark-attic/key` are active (`+2,044 MiB` display carveout, auto-detected by `ATTIC=auto`; use `ATTIC=1` to fail fast if the daemon is missing). Confirm `kho=off` is in `/proc/cmdline`.
-3. **Configure kernel watermark and defragment RAM BEFORE starting (especially after downloading weights):**
+3. **Configure kernel watermark, swap/compaction sysctls, and defragment RAM BEFORE starting (especially after downloading weights):**
    ```bash
-   echo "vm.watermark_boost_factor=0" | sudo tee /etc/sysctl.d/90-watermark-boost.conf
+   sudo tee /etc/sysctl.d/90-gb10-unified-memory.conf >/dev/null <<'EOF'
+   vm.watermark_boost_factor=0
+   vm.swappiness=1
+   vm.compaction_proactiveness=0
+   EOF
    sudo sysctl --system
    echo 1 | sudo tee /proc/sys/vm/compact_memory
    ```
+   *(On GB10 unified memory, `vm.swappiness=1` and `vm.compaction_proactiveness=0` prevent `kswapd0`/`kcompactd0` thrashing and `NVRM _memdescAllocInternal` compaction stalls when post-boot `MemAvailable` approaches `~5.0 GiB`. If background services must share the Spark and post-boot `MemAvailable` drops below `5.0 GiB`, use `KV_FP4=1` or `POOL_TOKENS=524288`.)*
 4. **Prepare & start (auto-downloads the matching checkpoint, packs TP=1 Engram, builds AOT assets, and launches):**
    ```bash
    # Default (DERISKED=0) — auto-downloads Mia-AiLab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark if missing:

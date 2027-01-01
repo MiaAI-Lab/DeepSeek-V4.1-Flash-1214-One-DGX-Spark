@@ -32,6 +32,13 @@ from typing import Any, Dict, List, Optional, Tuple
 
 # Matches both "NVRM: Xid (PCI:0000:01:00): 79" and "NVRM: Xid (0000:03:00): 14"
 XID_RE = re.compile(r"NVRM:.*Xid\s*\((?:PCI:)?[^)]*\):\s*(\d+)", re.IGNORECASE)
+# Matches GB10 unified-memory allocator contention:
+# "NVRM: GPU0 nvCheckOkFailedNoLog: Check failed: Out of memory [NV_ERR_NO_MEMORY] (0x00000051) returned from _memdescAllocInternal(pMemDesc)"
+NVRM_MEMDESC_OOM_RE = re.compile(
+    r"NVRM:.*(?:(?:Out of memory|NV_ERR_NO_MEMORY).*_memdescAllocInternal|_memdescAllocInternal.*(?:Out of memory|NV_ERR_NO_MEMORY))",
+    re.IGNORECASE,
+)
+GB10_COMPACTION_CLIFF_MIB = 5120.0
 
 
 def _read_text(path: str) -> str:
@@ -79,6 +86,41 @@ def parse_xid_lines(text: str) -> List[str]:
     return [line.strip() for line in text.splitlines() if XID_RE.search(line)]
 
 
+def parse_nvrm_memdesc_oom_lines(text: str) -> List[str]:
+    """Return all normalized lines matching NVRM _memdescAllocInternal OOM contention."""
+    return [line.strip() for line in text.splitlines() if NVRM_MEMDESC_OOM_RE.search(line)]
+
+
+def parse_buddyinfo(text: str) -> Dict[str, int]:
+    """Parse /proc/buddyinfo and return free order-9+ (2 MiB+) block counts for zone Normal."""
+    out: Dict[str, int] = {}
+    for line in text.splitlines():
+        parts = line.split()
+        # Format: Node <n>, zone <name> <ord0> <ord1> ... <ord9> ...
+        if len(parts) < 14:
+            continue
+        try:
+            z_idx = parts.index("zone")
+        except ValueError:
+            continue
+        if z_idx + 1 >= len(parts):
+            continue
+        zone_name = parts[z_idx + 1]
+        if zone_name != "Normal":
+            continue
+        counts: List[int] = []
+        for tok in parts[z_idx + 2 :]:
+            try:
+                counts.append(int(tok))
+            except ValueError:
+                counts = []
+                break
+        if len(counts) > 9:
+            out["normal_order9"] = out.get("normal_order9", 0) + counts[9]
+            out["normal_order9_plus"] = out.get("normal_order9_plus", 0) + sum(counts[9:])
+    return out
+
+
 def _has_real_log_lines(stdout: str) -> bool:
     for line in stdout.splitlines():
         s = line.strip()
@@ -90,10 +132,10 @@ def _has_real_log_lines(stdout: str) -> bool:
     return False
 
 
-def read_xid_events(timeout: int = 10) -> Tuple[Optional[List[str]], str]:
-    """Return (xid_lines, source) from kernel log.
+def read_kernel_log_events(timeout: int = 10) -> Tuple[Optional[List[str]], Optional[List[str]], str]:
+    """Return (xid_lines, nvrm_memdesc_oom_lines, source) from kernel log.
 
-    Returns (None, 'unavailable') if neither journalctl nor dmesg returns at least
+    Returns (None, None, 'unavailable') if neither journalctl nor dmesg returns at least
     one real kernel log entry (fail-closed against '-- No entries --' or empty output).
     """
     for cmd, src in (
@@ -111,10 +153,16 @@ def read_xid_events(timeout: int = 10) -> Tuple[Optional[List[str]], str]:
                 timeout=timeout,
             )
             if r.returncode == 0 and _has_real_log_lines(r.stdout):
-                return parse_xid_lines(r.stdout), src
+                return parse_xid_lines(r.stdout), parse_nvrm_memdesc_oom_lines(r.stdout), src
         except (OSError, subprocess.SubprocessError):
             continue
-    return None, "unavailable"
+    return None, None, "unavailable"
+
+
+def read_xid_events(timeout: int = 10) -> Tuple[Optional[List[str]], str]:
+    """Return (xid_lines, source) from kernel log."""
+    xids, _, src = read_kernel_log_events(timeout=timeout)
+    return xids, src
 
 
 def build_snapshot(
@@ -126,6 +174,9 @@ def build_snapshot(
     xid_events: Optional[List[str]],
     xid_source: str,
     ts: Optional[float] = None,
+    compaction_proactiveness_text: Optional[str] = None,
+    buddyinfo_text: Optional[str] = None,
+    nvrm_memdesc_oom_events: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     vm = parse_vmstat(vmstat_text)
     mi = parse_meminfo(meminfo_text)
@@ -135,6 +186,13 @@ def build_snapshot(
             swappiness = int(swappiness_text.strip())
         except ValueError:
             swappiness = None
+    compaction_proactiveness: Optional[int] = None
+    if compaction_proactiveness_text is not None:
+        try:
+            compaction_proactiveness = int(compaction_proactiveness_text.strip())
+        except ValueError:
+            compaction_proactiveness = None
+    buddy = parse_buddyinfo(buddyinfo_text) if buddyinfo_text else {}
     boot_id = boot_id_text.strip() if boot_id_text and boot_id_text.strip() else None
 
     swap_used_kib: Optional[int] = None
@@ -142,6 +200,7 @@ def build_snapshot(
         swap_used_kib = mi["SwapTotal"] - mi["SwapFree"]
 
     xid_count = len(xid_events) if isinstance(xid_events, list) else None
+    memdesc_oom_count = len(nvrm_memdesc_oom_events) if isinstance(nvrm_memdesc_oom_events, list) else None
     return {
         "host": host,
         "boot_id": boot_id,
@@ -151,11 +210,15 @@ def build_snapshot(
         "swap_total_mib": round(mi["SwapTotal"] / 1024.0, 1) if "SwapTotal" in mi else None,
         "swap_used_mib": round(swap_used_kib / 1024.0, 1) if swap_used_kib is not None else None,
         "swappiness": swappiness,
+        "compaction_proactiveness": compaction_proactiveness,
+        "normal_order9_plus": buddy.get("normal_order9_plus"),
         "pswpin": vm.get("pswpin"),
         "pswpout": vm.get("pswpout"),
         "xid_count": xid_count,
         "xid_events": xid_events,
         "xid_source": xid_source,
+        "nvrm_memdesc_oom_count": memdesc_oom_count,
+        "nvrm_memdesc_oom_events": nvrm_memdesc_oom_events,
     }
 
 
@@ -167,10 +230,18 @@ def collect_local() -> Dict[str, Any]:
     except OSError:
         sw_text = None
     try:
+        cp_text: Optional[str] = _read_text("/proc/sys/vm/compaction_proactiveness")
+    except OSError:
+        cp_text = None
+    try:
+        buddy_text: Optional[str] = _read_text("/proc/buddyinfo")
+    except OSError:
+        buddy_text = None
+    try:
         boot_text: Optional[str] = _read_text("/proc/sys/kernel/random/boot_id")
     except OSError:
         boot_text = None
-    xid_events, xid_src = read_xid_events()
+    xid_events, memdesc_oom_events, xid_src = read_kernel_log_events()
     return build_snapshot(
         host=socket.gethostname(),
         vmstat_text=vm_text,
@@ -179,6 +250,9 @@ def collect_local() -> Dict[str, Any]:
         boot_id_text=boot_text,
         xid_events=xid_events,
         xid_source=xid_src,
+        compaction_proactiveness_text=cp_text,
+        buddyinfo_text=buddy_text,
+        nvrm_memdesc_oom_events=memdesc_oom_events,
     )
 
 
@@ -186,6 +260,10 @@ _REMOTE_PROBE_PY = r"""
 import json, re, socket, subprocess, time
 
 XID_RE = re.compile(r"NVRM:.*Xid\s*\((?:PCI:)?[^)]*\):\s*(\d+)", re.IGNORECASE)
+NVRM_MEMDESC_OOM_RE = re.compile(
+    r"NVRM:.*(?:(?:Out of memory|NV_ERR_NO_MEMORY).*_memdescAllocInternal|_memdescAllocInternal.*(?:Out of memory|NV_ERR_NO_MEMORY))",
+    re.IGNORECASE,
+)
 
 def rd(path):
     try:
@@ -197,6 +275,8 @@ def rd(path):
 vm_txt = rd("/proc/vmstat") or ""
 mi_txt = rd("/proc/meminfo") or ""
 sw_txt = rd("/proc/sys/vm/swappiness")
+cp_txt = rd("/proc/sys/vm/compaction_proactiveness")
+buddy_txt = rd("/proc/buddyinfo") or ""
 boot_txt = rd("/proc/sys/kernel/random/boot_id")
 
 vm = {}
@@ -225,7 +305,7 @@ for line in mi_txt.splitlines():
             except ValueError:
                 pass
 
-xid_events, xid_src = None, "unavailable"
+xid_events, memdesc_oom_events, xid_src = None, None, "unavailable"
 def has_real(out):
     for ln in out.splitlines():
         s = ln.strip()
@@ -244,11 +324,26 @@ for cmd, src in (
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=8)
         if r.returncode == 0 and has_real(r.stdout):
-            xid_events = [ln.strip() for ln in r.stdout.splitlines() if XID_RE.search(ln)]
+            lines = r.stdout.splitlines()
+            xid_events = [ln.strip() for ln in lines if XID_RE.search(ln)]
+            memdesc_oom_events = [ln.strip() for ln in lines if NVRM_MEMDESC_OOM_RE.search(ln)]
             xid_src = src
             break
     except Exception:
         continue
+
+normal_order9_plus = None
+for line in buddy_txt.splitlines():
+    p = line.split()
+    if len(p) >= 14 and "zone" in p:
+        zi = p.index("zone")
+        if zi + 1 < len(p) and p[zi + 1] == "Normal":
+            try:
+                counts = [int(t) for t in p[zi + 2:]]
+                if len(counts) > 9:
+                    normal_order9_plus = (normal_order9_plus or 0) + sum(counts[9:])
+            except ValueError:
+                pass
 
 swap_used_kib = None
 if "SwapTotal" in mi and "SwapFree" in mi and mi["SwapFree"] <= mi["SwapTotal"]:
@@ -261,6 +356,13 @@ if sw_txt is not None:
     except ValueError:
         pass
 
+compaction_proactiveness = None
+if cp_txt is not None:
+    try:
+        compaction_proactiveness = int(cp_txt.strip())
+    except ValueError:
+        pass
+
 print(json.dumps({
     "host": socket.gethostname(),
     "boot_id": boot_txt.strip() if boot_txt and boot_txt.strip() else None,
@@ -270,11 +372,15 @@ print(json.dumps({
     "swap_total_mib": round(mi["SwapTotal"] / 1024.0, 1) if "SwapTotal" in mi else None,
     "swap_used_mib": round(swap_used_kib / 1024.0, 1) if swap_used_kib is not None else None,
     "swappiness": swappiness,
+    "compaction_proactiveness": compaction_proactiveness,
+    "normal_order9_plus": normal_order9_plus,
     "pswpin": vm.get("pswpin"),
     "pswpout": vm.get("pswpout"),
     "xid_count": len(xid_events) if isinstance(xid_events, list) else None,
     "xid_events": xid_events,
     "xid_source": xid_src,
+    "nvrm_memdesc_oom_count": len(memdesc_oom_events) if isinstance(memdesc_oom_events, list) else None,
+    "nvrm_memdesc_oom_events": memdesc_oom_events,
 }))
 """
 
@@ -305,6 +411,55 @@ def collect_cluster(worker: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
     return snap
 
 
+def _event_set_diff(before_ev: Any, after_ev: Any) -> Optional[List[str]]:
+    if not (isinstance(before_ev, list) and isinstance(after_ev, list)):
+        return None
+    b_counts: Dict[str, int] = {}
+    for line in before_ev:
+        b_counts[line] = b_counts.get(line, 0) + 1
+    a_counts: Dict[str, int] = {}
+    for line in after_ev:
+        a_counts[line] = a_counts.get(line, 0) + 1
+    new_list: List[str] = []
+    for line, cnt in a_counts.items():
+        extra = cnt - b_counts.get(line, 0)
+        if extra > 0:
+            new_list.extend([line] * extra)
+    return new_list
+
+
+def compaction_cliff_notices(node: Dict[str, Any], is_delta: bool = False) -> List[str]:
+    """Return non-fatal GB10 unified-memory compaction-cliff diagnostic notices."""
+    if "error" in node:
+        return []
+    notices: List[str] = []
+    o9 = node.get("normal_order9_plus_after" if is_delta else "normal_order9_plus")
+    if type(o9) is int and o9 == 0:
+        notices.append(
+            "zone Normal has 0 order-9+ (2 MiB) contiguous blocks (/proc/buddyinfo); "
+            "run compact_memory before launch or free host RAM to avoid GPU prefill compaction stalls"
+        )
+    oom_n = node.get("delta_nvrm_memdesc_oom" if is_delta else "nvrm_memdesc_oom_count")
+    if type(oom_n) is int and oom_n > 0:
+        label = f"Δnvrm_memdesc_oom={oom_n}" if is_delta else f"nvrm_memdesc_oom={oom_n}"
+        notices.append(
+            f"{label} (NVRM _memdescAllocInternal OOM contention detected; "
+            "check MemAvailable >= 5.0 GiB, vm.swappiness=1, vm.compaction_proactiveness=0, or KV_FP4=1)"
+        )
+    cp = node.get("compaction_proactiveness")
+    if type(cp) is int and cp > 0:
+        notices.append(
+            f"vm.compaction_proactiveness={cp} (>0; set vm.compaction_proactiveness=0 to prevent kcompactd0 prefill stalls)"
+        )
+    avail = node.get("mem_avail_after_mib" if is_delta else "mem_avail_mib")
+    if isinstance(avail, (int, float)) and not isinstance(avail, bool) and float(avail) < GB10_COMPACTION_CLIFF_MIB:
+        notices.append(
+            f"MemAvailable={avail:.1f} MiB (< {GB10_COMPACTION_CLIFF_MIB:.0f} MiB / 5.0 GiB GB10 compaction cliff; "
+            "consider freeing host RAM, KV_FP4=1, or POOL_TOKENS=524288)"
+        )
+    return notices
+
+
 def diff_snapshot(before: Dict[str, Any], after: Dict[str, Any]) -> Dict[str, Any]:
     if "error" in before or "error" in after:
         return {"error": before.get("error") or after.get("error")}
@@ -331,28 +486,21 @@ def diff_snapshot(before: Dict[str, Any], after: Dict[str, Any]) -> Dict[str, An
 
     b_src, a_src = before.get("xid_source"), after.get("xid_source")
     xid_source_changed = b_src != a_src
-    b_ev, a_ev = before.get("xid_events"), after.get("xid_events")
     new_xids: Optional[List[str]] = None
     delta_xid: Optional[int] = None
+    new_memdesc_oom: Optional[List[str]] = None
+    delta_nvrm_memdesc_oom: Optional[int] = None
     if not xid_source_changed and a_src not in (None, "unavailable"):
-        if isinstance(b_ev, list) and isinstance(a_ev, list):
-            # Event-set diff catches new Xids even if an old Xid rotated out of the log
-            b_counts: Dict[str, int] = {}
-            for line in b_ev:
-                b_counts[line] = b_counts.get(line, 0) + 1
-            a_counts: Dict[str, int] = {}
-            for line in a_ev:
-                a_counts[line] = a_counts.get(line, 0) + 1
-            new_list: List[str] = []
-            for line, cnt in a_counts.items():
-                extra = cnt - b_counts.get(line, 0)
-                if extra > 0:
-                    new_list.extend([line] * extra)
-            new_xids = new_list
-            delta_xid = len(new_list)
+        # Event-set diff catches new events even if an old entry rotated out of the log
+        new_xids = _event_set_diff(before.get("xid_events"), after.get("xid_events"))
+        if new_xids is not None:
+            delta_xid = len(new_xids)
+        new_memdesc_oom = _event_set_diff(before.get("nvrm_memdesc_oom_events"), after.get("nvrm_memdesc_oom_events"))
+        if new_memdesc_oom is not None:
+            delta_nvrm_memdesc_oom = len(new_memdesc_oom)
         # Never fall back to count-only subtraction when event lists are missing (fail-closed)
 
-    return {
+    out: Dict[str, Any] = {
         "host": after.get("host") or before.get("host"),
         "boot_id": after.get("boot_id"),
         "integrity_errors": errors,
@@ -366,12 +514,18 @@ def diff_snapshot(before: Dict[str, Any], after: Dict[str, Any]) -> Dict[str, An
         "mem_avail_after_mib": after.get("mem_avail_mib"),
         "swap_used_after_mib": after.get("swap_used_mib"),
         "swappiness": after.get("swappiness"),
+        "compaction_proactiveness": after.get("compaction_proactiveness"),
+        "normal_order9_plus_after": after.get("normal_order9_plus"),
         "delta_xid": delta_xid,
         "new_xids": new_xids,
+        "delta_nvrm_memdesc_oom": delta_nvrm_memdesc_oom,
+        "new_nvrm_memdesc_oom": new_memdesc_oom,
         "xid_source_before": b_src,
         "xid_source_after": a_src,
         "xid_source_changed": xid_source_changed,
     }
+    out["notices"] = compaction_cliff_notices(out, is_delta=True)
+    return out
 
 
 def diff_cluster(
@@ -449,12 +603,19 @@ def format_summary(deltas: Dict[str, Dict[str, Any]]) -> str:
         if "error" in d:
             lines.append(f"  {role}: ERROR ({d['error']})")
             continue
+        extra = ""
+        if d.get("normal_order9_plus_after") is not None:
+            extra += f" order9+={d.get('normal_order9_plus_after')}"
+        if d.get("delta_nvrm_memdesc_oom") is not None:
+            extra += f" Δnvrm_oom={d.get('delta_nvrm_memdesc_oom')}"
         lines.append(
             f"  {role} ({d.get('host')}): Δpswpout={d.get('delta_pswpout')} "
             f"Δpswpin={d.get('delta_pswpin')} Δswap={d.get('delta_swap_used_mib')} MiB "
             f"avail={d.get('mem_avail_after_mib')} MiB (Δ{d.get('delta_mem_avail_mib')}) "
-            f"swappiness={d.get('swappiness')} Δxid={d.get('delta_xid')} ({d.get('xid_source_after')})"
+            f"swappiness={d.get('swappiness')} Δxid={d.get('delta_xid')} ({d.get('xid_source_after')}){extra}"
         )
+        for notice in d.get("notices") or []:
+            lines.append(f"    notice: {notice}")
     return "\n".join(lines)
 
 
@@ -520,12 +681,21 @@ def main(argv: Optional[List[str]] = None) -> int:
             if "error" in n:
                 print(f"  {role}: ERROR ({n['error']})")
             else:
+                extra = ""
+                if n.get("compaction_proactiveness") is not None:
+                    extra += f" compact={n.get('compaction_proactiveness')}"
+                if n.get("normal_order9_plus") is not None:
+                    extra += f" order9+={n.get('normal_order9_plus')}"
+                if n.get("nvrm_memdesc_oom_count") is not None:
+                    extra += f" nvrm_oom={n.get('nvrm_memdesc_oom_count')}"
                 print(
                     f"  {role} ({n.get('host')}): avail={n.get('mem_avail_mib')} MiB "
                     f"swap={n.get('swap_used_mib')}/{n.get('swap_total_mib')} MiB "
                     f"swappiness={n.get('swappiness')} pswpout={n.get('pswpout')} "
-                    f"xids={n.get('xid_count')} ({n.get('xid_source')})"
+                    f"xids={n.get('xid_count')} ({n.get('xid_source')}){extra}"
                 )
+                for notice in compaction_cliff_notices(n, is_delta=False):
+                    print(f"    notice: {notice}")
         if snap_errs:
             print("Snapshot issues: " + "; ".join(snap_errs), file=sys.stderr)
     return 0 if not snap_errs else 1

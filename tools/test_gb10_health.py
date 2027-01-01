@@ -157,6 +157,57 @@ class TestGb10Health(unittest.TestCase):
             self.assertIsNone(ev)
             self.assertEqual(src, "unavailable")
 
+    def test_buddyinfo_and_nvrm_memdesc_oom_compaction_cliff_notices(self):
+        buddy_zero = (
+            "Node 0, zone      DMA    575    413    291    136     83     51     28     19     13      7     10     12      5      6\n"
+            "Node 0, zone   Normal  12464  32304  24843  21624  10592   7199   3753   1596    232      0      0      0      0      0\n"
+        )
+        buddy_ok = (
+            "Node 0, zone   Normal   5471  17739  15581  17489   7547   6190   4146   1579    353     19      2      0      0      0\n"
+        )
+        self.assertEqual(gh.parse_buddyinfo(buddy_zero)["normal_order9_plus"], 0)
+        self.assertEqual(gh.parse_buddyinfo(buddy_ok)["normal_order9_plus"], 21)
+
+        log = (
+            "[ 10.0] kernel: NVRM: GPU0 nvCheckOkFailedNoLog: Check failed: Out of memory [NV_ERR_NO_MEMORY] "
+            "(0x00000051) returned from _memdescAllocInternal(pMemDesc) @ mem_desc.c:1196\n"
+            "[ 12.0] kernel: normal log line\n"
+        )
+        ooms = gh.parse_nvrm_memdesc_oom_lines(log)
+        self.assertEqual(len(ooms), 1)
+
+        low_meminfo = (
+            "MemTotal:       125810100 kB\n"
+            "MemAvailable:     4400000 kB\n"
+            "SwapTotal:        8388604 kB\n"
+            "SwapFree:         8388604 kB\n"
+        )
+        before = gh.build_snapshot(
+            "rtxspark", SAMPLE_VMSTAT, SAMPLE_MEMINFO, "1", "b1", [], "journalctl",
+            ts=1000.0, compaction_proactiveness_text="0", buddyinfo_text=buddy_ok, nvrm_memdesc_oom_events=[],
+        )
+        after = gh.build_snapshot(
+            "rtxspark", SAMPLE_VMSTAT, low_meminfo, "1", "b1", [], "journalctl",
+            ts=1010.0, compaction_proactiveness_text="20", buddyinfo_text=buddy_zero, nvrm_memdesc_oom_events=ooms,
+        )
+        self.assertEqual(gh.compaction_cliff_notices(before, is_delta=False), [])
+        after_notices = gh.compaction_cliff_notices(after, is_delta=False)
+        self.assertTrue(any("order-9+" in n for n in after_notices))
+        self.assertTrue(any("_memdescAllocInternal" in n for n in after_notices))
+        self.assertTrue(any("compaction_proactiveness=20" in n for n in after_notices))
+        self.assertTrue(any("compaction cliff" in n for n in after_notices))
+
+        deltas = gh.diff_cluster({"head": before}, {"head": after})
+        # Notices are diagnostic and do not break strict zero-swap / zero-Xid pass semantics
+        ok, reasons = gh.check_gates(deltas)
+        self.assertTrue(ok, reasons)
+        self.assertEqual(deltas["head"]["delta_nvrm_memdesc_oom"], 1)
+        self.assertEqual(deltas["head"]["normal_order9_plus_after"], 0)
+        summary = gh.format_summary(deltas)
+        self.assertIn("order9+=0", summary)
+        self.assertIn("Δnvrm_oom=1", summary)
+        self.assertIn("notice:", summary)
+
 
 if __name__ == "__main__":
     unittest.main()

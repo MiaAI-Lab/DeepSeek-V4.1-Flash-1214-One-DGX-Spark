@@ -196,9 +196,12 @@ fi
 unset _kv_fmt _kv_gib _suggested_pool
 
 gb10_prelaunch_mem_hygiene() {
-  local before after sw dropped=0
+  local before after sw cp dropped=0
+  local sw_file="${GB10_SWAPPINESS_FILE:-/proc/sys/vm/swappiness}"
+  local cp_file="${GB10_COMPACTION_FILE:-/proc/sys/vm/compaction_proactiveness}"
   before=$(awk '/^MemAvailable:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo "?")
-  sw=$(cat /proc/sys/vm/swappiness 2>/dev/null || echo "?")
+  sw=$(cat "$sw_file" 2>/dev/null || echo "?")
+  cp=$(cat "$cp_file" 2>/dev/null || echo "?")
   if [[ "$DROP_CACHES" != 0 ]]; then
     sync 2>/dev/null || true
     if [[ -w /proc/sys/vm/drop_caches ]]; then
@@ -208,7 +211,25 @@ gb10_prelaunch_mem_hygiene() {
     fi
   fi
   after=$(awk '/^MemAvailable:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo "?")
-  echo "$dropped $before $after $sw"
+  echo "$dropped $before $after $sw $cp"
+}
+
+gb10_warn_sysctl_hygiene() {
+  local sw="${1:-?}" cp="${2:-?}"
+  if [[ "$sw" =~ ^[0-9]+$ ]] && (( sw > 10 )); then
+    warn "GB10 unified memory: vm.swappiness=$sw (>10); set vm.swappiness=1 to prevent swap thrashing"
+  fi
+  if [[ "$cp" =~ ^[0-9]+$ ]] && (( cp > 0 )); then
+    warn "GB10 unified memory: vm.compaction_proactiveness=$cp (>0); set vm.compaction_proactiveness=0 to prevent kcompactd0 prefill stalls"
+  fi
+}
+
+gb10_warn_postload_headroom() {
+  local avail_gib="${1:-}"
+  [[ "$avail_gib" =~ ^[0-9]+([.][0-9]+)?$ ]] || return 0
+  if LC_ALL=C awk -v a="$avail_gib" 'BEGIN {exit !(a < 5.0)}'; then
+    warn "GB10 unified memory: post-boot MemAvailable=${avail_gib} GiB (< 5.0 GiB compaction cliff); cold prefill can stall under kcompactd0/NVRM pressure. Set vm.swappiness=1 vm.compaction_proactiveness=0, stop unused background services, or use KV_FP4=1 / POOL_TOKENS=524288."
+  fi
 }
 
 if (( ! DRY )); then
@@ -217,19 +238,17 @@ if (( ! DRY )); then
   if ss -ltn "sport = :$PORT" 2>/dev/null | grep -q LISTEN; then
     die "port $PORT is already in use: $(ss -ltnp "sport = :$PORT" 2>/dev/null | tail -n +2)"
   fi
+  _mres=$(gb10_prelaunch_mem_hygiene 2>/dev/null) || _mres="0 ? ? ? ?"
+  read -r _mdrop _mbef _maft _msw _mcp <<< "$_mres"
   if [[ "$DROP_CACHES" != 0 ]]; then
-    _mres=$(gb10_prelaunch_mem_hygiene 2>/dev/null) || _mres="0 ? ? ?"
-    read -r _mdrop _mbef _maft _msw <<< "$_mres"
     if [[ "$_mdrop" == 1 ]]; then
-      log "GB10 page-cache flush: MemAvailable ${_mbef} -> ${_maft} MiB (swappiness=${_msw})"
+      log "GB10 page-cache flush: MemAvailable ${_mbef} -> ${_maft} MiB (swappiness=${_msw}, compaction_proactiveness=${_mcp})"
     elif [[ "$DROP_CACHES" == 1 ]]; then
-      warn "GB10 page-cache flush skipped (needs passwordless sudo for /proc/sys/vm/drop_caches; MemAvailable=${_maft} MiB, swappiness=${_msw})"
+      warn "GB10 page-cache flush skipped (needs passwordless sudo for /proc/sys/vm/drop_caches; MemAvailable=${_maft} MiB, swappiness=${_msw}, compaction_proactiveness=${_mcp})"
     fi
-    if [[ "$_msw" =~ ^[0-9]+$ ]] && (( _msw > 10 )); then
-      warn "GB10 unified memory: vm.swappiness=$_msw (>10); set vm.swappiness=1 to prevent swap thrashing"
-    fi
-    unset _mres _mdrop _mbef _maft _msw
   fi
+  gb10_warn_sysctl_hygiene "$_msw" "$_mcp"
+  unset _mres _mdrop _mbef _maft _msw _mcp
   if (( MIN_AVAIL_GIB > 0 )); then
     await_local_memory || true
     here_gb=$HERE_GB
@@ -383,10 +402,11 @@ else
   fail "the smoke test request failed; the server is still running"
 fi
 
+mem_here=$(mem_available_gib)
 if awk -v g="$MEMGUARD_GIB" 'BEGIN {exit !(g > 0)}'; then
-  mem_here=$(mem_available_gib)
   log "Memory after load: ${mem_here} GiB available here (memguard floor: $MEMGUARD_GIB GiB)"
 fi
+gb10_warn_postload_headroom "$mem_here"
 
 IP=$(hostname -I 2>/dev/null | awk '{print $1}')
 [[ "$HOST" == 0.0.0.0 || "$HOST" == "::" ]] || IP="$HOST"
