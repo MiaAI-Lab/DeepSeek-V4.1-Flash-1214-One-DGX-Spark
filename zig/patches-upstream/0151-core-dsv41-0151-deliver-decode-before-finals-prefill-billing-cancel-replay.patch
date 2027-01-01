@@ -1,0 +1,847 @@
+From 2f57d539eef2f4988aa084e0b6632f336e67e182 Mon Sep 17 00:00:00 2001
+From: stab-porter <stab-porter@local>
+Date: Fri, 1 Jan 2027 00:41:49 +0200
+Subject: [PATCH] core/dsv41: 0151 deliver decode before finals, bill
+ piece/final GPU time as prefill, cancel whole replay
+
+---
+ zig/src/core/lane_review_test.zig             | 204 ++++++++++++++++++
+ zig/src/core/lane_rounds.zig                  |  35 ++-
+ zig/src/core/lane_rounds_test.zig             | 135 ++++++++++++
+ zig/src/core/lanes/fake.zig                   |  22 ++
+ zig/src/families/deepseek_v41/draft/iface.zig |   6 +
+ zig/src/families/deepseek_v41/draft/lanes.zig |   1 +
+ .../families/deepseek_v41/draft_host_test.zig |   1 +
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ zig/src/families/deepseek_v41/kv/sched.zig    |  31 ++-
+ zig/src/families/deepseek_v41/sched_host.zig  |   8 +-
+ zig/src/families/deepseek_v41/target.zig      |  35 ++-
+ .../families/deepseek_v41/whole_prefill.zig   |  75 +++++++
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ 13 files changed, 546 insertions(+), 10 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/whole_prefill.zig
+
+diff --git a/zig/src/core/lane_review_test.zig b/zig/src/core/lane_review_test.zig
+index 7e9685126..3759d7a19 100644
+--- a/zig/src/core/lane_review_test.zig
++++ b/zig/src/core/lane_review_test.zig
+@@ -240,3 +240,207 @@ test "failed repeated pieces drop their job once and skip its remaining batches"
+     try std.testing.expectEqual(@as(usize, 12), b3.tokens);
+     try std.testing.expectEqual(@as(usize, 3), target.runs);
+ }
++
++
++const EarlyDeliverTag = enum { deliver_a, done_a, finish_call, deliver_b, done_b };
++
++const EarlyDeliverHarness = struct {
++    const Trace = struct {
++        gpa: std.mem.Allocator,
++        items: std.ArrayList(EarlyDeliverTag) = .empty,
++        fn push(self: *@This(), tag: EarlyDeliverTag) void {
++            self.items.append(self.gpa, tag) catch unreachable;
++        }
++    };
++    const Wrap = struct {
++        inner: lanes.backend.Backend,
++        trace: *Trace,
++        fn backend(w: *@This()) lanes.backend.Backend {
++            var b = w.inner;
++            b.ptr = w;
++            b.vtable = &vtable;
++            return b;
++        }
++        const vtable: lanes.backend.Backend.VTable = .{
++            .prefill = prefill,
++            .first = first,
++            .queue = queue,
++            .read = read,
++            .verify = verify,
++            .keep = keep,
++            .draft = draft,
++            .release = release,
++            .begin = begin,
++            .piece = piece,
++            .finish = finish,
++            .join = join,
++            .pieces = pieces,
++        };
++        fn self_(ptr: *anyopaque) *@This() { return @ptrCast(@alignCast(ptr)); }
++        fn prefill(p_: *anyopaque, s: *lanes.Stream) anyerror!void { const w = self_(p_); return w.inner.vtable.prefill(w.inner.ptr, s); }
++        fn first(p_: *anyopaque, s: *lanes.Stream, pos: u64) anyerror!u64 { const w = self_(p_); return w.inner.vtable.first(w.inner.ptr, s, pos); }
++        fn queue(p_: *anyopaque, s: *lanes.Stream, f: lanes.backend.Feed, pos: u64) anyerror!u64 { const w = self_(p_); return w.inner.vtable.queue(w.inner.ptr, s, f, pos); }
++        fn read(p_: *anyopaque, h_: u64) anyerror!u32 { const w = self_(p_); return w.inner.vtable.read(w.inner.ptr, h_); }
++        fn verify(p_: *anyopaque, ws: []const lanes.backend.Window, out: []lanes.backend.Verified) anyerror!void { const w = self_(p_); return w.inner.vtable.verify(w.inner.ptr, ws, out); }
++        fn keep(p_: *anyopaque, ws: []const lanes.backend.Window, ps: []const []const u32) anyerror!void { const w = self_(p_); return w.inner.vtable.keep(w.inner.ptr, ws, ps); }
++        fn draft(p_: *anyopaque, rs: []const lanes.backend.DraftRequest) anyerror!void { const w = self_(p_); return w.inner.vtable.draft(w.inner.ptr, rs); }
++        fn release(p_: *anyopaque, s: *lanes.Stream) void { const w = self_(p_); w.inner.vtable.release(w.inner.ptr, s); }
++        fn begin(p_: *anyopaque, s: *lanes.Stream) anyerror!lanes.backend.Backend.Begun { const w = self_(p_); return w.inner.vtable.begin.?(w.inner.ptr, s); }
++        fn piece(p_: *anyopaque, s: *lanes.Stream, a: u64, b: u64, sv: bool) anyerror!void { const w = self_(p_); return w.inner.vtable.piece.?(w.inner.ptr, s, a, b, sv); }
++        fn join(p_: *anyopaque, s: *lanes.Stream) anyerror!bool { const w = self_(p_); return w.inner.vtable.join.?(w.inner.ptr, s); }
++        fn pieces(p_: *anyopaque, list: []const lanes.backend.Backend.Piece) anyerror!void { const w = self_(p_); return w.inner.vtable.pieces.?(w.inner.ptr, list); }
++        fn finish(p_: *anyopaque, s: *lanes.Stream) anyerror!void {
++            const w = self_(p_);
++            w.trace.push(.finish_call);
++            return w.inner.vtable.finish.?(w.inner.ptr, s);
++        }
++    };
++    const Plan = struct {
++        const Seq = struct { key: usize, n: u64, done: bool = false };
++        gpa: std.mem.Allocator,
++        seqs: std.ArrayList(Seq) = .empty,
++        left_count: usize = 0,
++        fn self_(ctx: *anyopaque) *@This() { return @ptrCast(@alignCast(ctx)); }
++        fn beginAdmit(_: *anyopaque) void {}
++        fn admit(ctx: *anyopaque, ask: api.Rounds.Ask, _: *[]const u8) api.Rounds.Verdict {
++            const pl = self_(ctx);
++            pl.seqs.append(pl.gpa, .{ .key = ask.key, .n = ask.prompt.len }) catch return .refuse;
++            return .admit;
++        }
++        fn admitted(_: *anyopaque) anyerror!void {}
++        fn arm(_: *anyopaque, _: usize) void {}
++        fn began(_: *anyopaque, _: usize, _: bool) void {}
++        fn plan(ctx: *anyopaque, pieces_: *std.ArrayList(api.Rounds.Piece), finals: *std.ArrayList(usize)) anyerror!void {
++            pieces_.clearRetainingCapacity();
++            finals.clearRetainingCapacity();
++            for (self_(ctx).seqs.items) |*x| if (!x.done) {
++                try pieces_.append(std.heap.page_allocator, .{ .key = x.key, .start = 0, .end = x.n - 1, .save = false });
++                try finals.append(std.heap.page_allocator, x.key);
++                x.done = true;
++            };
++        }
++        fn left(ctx: *anyopaque, key: usize) void {
++            const pl = self_(ctx);
++            pl.left_count += 1;
++            for (pl.seqs.items, 0..) |x, i| if (x.key == key) {
++                _ = pl.seqs.orderedRemove(i);
++                return;
++            };
++        }
++        fn after(_: *anyopaque, _: f64, _: f64) void {}
++        fn rounds(pl: *@This()) api.Rounds {
++            return .{ .ctx = pl, .vtable = &.{ .begin_admit = beginAdmit, .admit = admit, .admitted = admitted, .arm = arm, .began = began, .plan = plan, .left = left, .after = after } };
++        }
++    };
++    const Sink = struct {
++        trace: *Trace,
++        tok_tag: EarlyDeliverTag,
++        done_tag: EarlyDeliverTag,
++        tokens: usize = 0,
++        done: ?Reason = null,
++        fn event(ctx: *anyopaque, _: Id, e: *const Event) void {
++            const s: *@This() = @ptrCast(@alignCast(ctx));
++            switch (e.*) {
++                .tokens => |t| {
++                    s.tokens += t.len;
++                    s.trace.push(s.tok_tag);
++                },
++                .finished => |f| {
++                    s.done = f.reason;
++                    s.trace.push(s.done_tag);
++                },
++                else => {},
++            }
++        }
++    };
++};
++
++test "round delivers active decode tokens before running non-join finals" {
++    const gpa = std.testing.allocator;
++    var costs: [16]lanes.config.Cost = undefined;
++    for (&costs, 1..) |*c, w| c.* = .{ .width = @intCast(w), .ms = 5.0 + 0.8 * @as(f64, @floatFromInt(w)) };
++    var cfg = try lanes.Config.init(gpa, .{ .exact_width = 16, .gpu_tokens = true, .mtp = true, .speculate = true, .speculate_early = false, .drafts = 4, .window_costs = &costs, .mtp_step_ms = 0.5, .hidden_rows = true, .batch_rows = 32, .max_streams = 8, .draft_streams = true, .join_tail = false }, 16, 15);
++    defer cfg.deinit(gpa);
++    var target: lanes.fake.Fake = .{ .gpa = gpa };
++    defer target.deinit();
++    var trace: EarlyDeliverHarness.Trace = .{ .gpa = gpa };
++    defer trace.items.deinit(gpa);
++    var wrap: EarlyDeliverHarness.Wrap = .{ .inner = target.runBackend(), .trace = &trace };
++    var clock: lanes.fake.FixedClock = .{};
++    var core = lanes.Engine.init(gpa, &cfg, wrap.backend(), clock.clock());
++    defer core.deinit();
++    var host = LaneHost.init(std.heap.page_allocator, std.testing.io, &core, .{ .lanes = 4 });
++    var pl: EarlyDeliverHarness.Plan = .{ .gpa = gpa };
++    defer pl.seqs.deinit(gpa);
++    host.rounds = pl.rounds();
++    defer api.Rounds.Test.close(&host);
++
++    const p_a = [_]u32{ 1, 2, 3, 4 };
++    const p_b = [_]u32{ 5, 6, 7, 8 };
++    var sa: EarlyDeliverHarness.Sink = .{ .trace = &trace, .tok_tag = .deliver_a, .done_tag = .done_a };
++    var sb: EarlyDeliverHarness.Sink = .{ .trace = &trace, .tok_tag = .deliver_b, .done_tag = .done_b };
++    const ra: Request = .{ .prompt = &p_a, .max_tokens = 20 };
++    const rb: Request = .{ .prompt = &p_b, .max_tokens = 4 };
++    const e = host.engine();
++
++    try e.submit(1, &ra, .{ .ctx = &sa, .event = EarlyDeliverHarness.Sink.event });
++    try std.testing.expect(api.Rounds.Test.step(&host));
++    try std.testing.expectEqual(@as(usize, 1), sa.tokens);
++
++    trace.items.clearRetainingCapacity();
++    try e.submit(2, &rb, .{ .ctx = &sb, .event = EarlyDeliverHarness.Sink.event });
++    try std.testing.expect(api.Rounds.Test.step(&host));
++    try std.testing.expectEqualSlices(EarlyDeliverTag, &.{ .deliver_a, .finish_call, .deliver_b }, trace.items.items);
++    try std.testing.expectEqual(@as(usize, 1), sb.tokens);
++
++    while (sa.done == null or sb.done == null) try std.testing.expect(api.Rounds.Test.step(&host));
++    try std.testing.expectEqual(Reason.length, sa.done.?);
++    try std.testing.expectEqual(Reason.length, sb.done.?);
++    try std.testing.expectEqual(@as(usize, 20), sa.tokens);
++    try std.testing.expectEqual(@as(usize, 4), sb.tokens);
++    try std.testing.expectEqual(@as(usize, 2), pl.left_count);
++}
++
++test "finishing decode stream delivers and leaves before non-join final without disturbing finals" {
++    const gpa = std.testing.allocator;
++    var costs: [16]lanes.config.Cost = undefined;
++    for (&costs, 1..) |*c, w| c.* = .{ .width = @intCast(w), .ms = 5.0 + 0.8 * @as(f64, @floatFromInt(w)) };
++    var cfg = try lanes.Config.init(gpa, .{ .exact_width = 16, .gpu_tokens = true, .mtp = true, .speculate = true, .speculate_early = false, .drafts = 4, .window_costs = &costs, .mtp_step_ms = 0.5, .hidden_rows = true, .batch_rows = 32, .max_streams = 8, .draft_streams = true, .join_tail = false }, 16, 15);
++    defer cfg.deinit(gpa);
++    var target: lanes.fake.Fake = .{ .gpa = gpa };
++    defer target.deinit();
++    var trace: EarlyDeliverHarness.Trace = .{ .gpa = gpa };
++    defer trace.items.deinit(gpa);
++    var wrap: EarlyDeliverHarness.Wrap = .{ .inner = target.runBackend(), .trace = &trace };
++    var clock: lanes.fake.FixedClock = .{};
++    var core = lanes.Engine.init(gpa, &cfg, wrap.backend(), clock.clock());
++    defer core.deinit();
++    var host = LaneHost.init(std.heap.page_allocator, std.testing.io, &core, .{ .lanes = 4 });
++    var pl: EarlyDeliverHarness.Plan = .{ .gpa = gpa };
++    defer pl.seqs.deinit(gpa);
++    host.rounds = pl.rounds();
++    defer api.Rounds.Test.close(&host);
++
++    const p_a = [_]u32{ 1, 2, 3, 4 };
++    const p_b = [_]u32{ 5, 6, 7, 8 };
++    var sa: EarlyDeliverHarness.Sink = .{ .trace = &trace, .tok_tag = .deliver_a, .done_tag = .done_a };
++    var sb: EarlyDeliverHarness.Sink = .{ .trace = &trace, .tok_tag = .deliver_b, .done_tag = .done_b };
++    const ra: Request = .{ .prompt = &p_a, .max_tokens = 2 };
++    const rb: Request = .{ .prompt = &p_b, .max_tokens = 1 };
++    const e = host.engine();
++
++    try e.submit(1, &ra, .{ .ctx = &sa, .event = EarlyDeliverHarness.Sink.event });
++    try std.testing.expect(api.Rounds.Test.step(&host));
++    try std.testing.expectEqual(@as(usize, 1), sa.tokens);
++    try std.testing.expectEqual(@as(?Reason, null), sa.done);
++
++    trace.items.clearRetainingCapacity();
++    try e.submit(2, &rb, .{ .ctx = &sb, .event = EarlyDeliverHarness.Sink.event });
++    try std.testing.expect(api.Rounds.Test.step(&host));
++    try std.testing.expectEqualSlices(EarlyDeliverTag, &.{ .deliver_a, .done_a, .finish_call, .deliver_b, .done_b }, trace.items.items);
++    try std.testing.expectEqual(Reason.length, sa.done.?);
++    try std.testing.expectEqual(Reason.length, sb.done.?);
++    try std.testing.expectEqual(@as(usize, 2), sa.tokens);
++    try std.testing.expectEqual(@as(usize, 1), sb.tokens);
++    try std.testing.expectEqual(@as(usize, 2), pl.left_count);
++}
+diff --git a/zig/src/core/lane_rounds.zig b/zig/src/core/lane_rounds.zig
+index 262c5d971..29b4a88e1 100644
+--- a/zig/src/core/lane_rounds.zig
++++ b/zig/src/core/lane_rounds.zig
+@@ -51,6 +51,9 @@ pub const Rounds = struct {
+         left: *const fn (ctx: *anyopaque, key: usize) void,
+         /// After the round: the pieces' seconds and the decode round's (finals included).
+         after: *const fn (ctx: *anyopaque, piece_s: f64, decode_s: f64) void,
++        /// Wait for the backend's stream to finish the round's pieces when decoders are active (null: none),
++        /// so `piece_s` includes the GPU work that `step` would otherwise wait for.
++        sync: ?*const fn (ctx: *anyopaque) anyerror!void = null,
+     };
+ };
+ 
+@@ -176,13 +179,27 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+             dropPiece(h, job, h.words(e));
+         };
+     }
++    // A piece beside decoders: wait for its GPU work before t1, or the decode step would wait for it and the
++    // piece's time would count as decode_s: the fair-share debt would never build. A failure is only logged
++    // here: the decode step waits for the same stream next and fails the round.
++    if (h.pieces.items.len > 0 and h.core.activeCount() > 0) if (rd.vtable.sync) |wait| {
++        wait(rd.ctx) catch |e| std.log.warn("round sync failed: {t}", .{e});
++    };
+     const t1 = std.Io.Clock.awake.now(h.io).toNanoseconds();
+     // Config.join_tail: a joined prompt's last token decodes in this round's window; else its own runs after
+     const join = h.core.cfg.join_tail;
++    // A prompt's last pass (its decoder replay) is prompt work wherever it runs: its time is part of piece_s
++    var finals_ns: i96 = 0;
+     if (join and h.finals.items.len > 0) {
+         did = true;
++        const f0 = std.Io.Clock.awake.now(h.io).toNanoseconds();
+         runFinals(h);
++        if (h.core.activeCount() > 0) if (rd.vtable.sync) |wait| {
++            wait(rd.ctx) catch |e| std.log.warn("round sync failed: {t}", .{e});
++        };
++        finals_ns = std.Io.Clock.awake.now(h.io).toNanoseconds() - f0;
+     }
++    var stepped = false;
+     if (h.core.activeCount() > 0) {
+         did = true;
+         const lt = @import("lane_trace.zig");
+@@ -193,20 +210,32 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+             return true;
+         };
+         if (h.trace) |t| t.end(&traced);
++        stepped = true;
+     }
+     if (!join and h.finals.items.len > 0) {
+         did = true;
++        // Flush already-decoding streams' newly sampled tokens before blocking on joiners'
++        // non-join final passes; skip keys still in `h.finals` so their jobs stay live.
++        if (stepped) deliverReady(h, h.finals.items);
++        const f0 = std.Io.Clock.awake.now(h.io).toNanoseconds();
+         runFinals(h);
++        finals_ns = std.Io.Clock.awake.now(h.io).toNanoseconds() - f0;
+     }
+     const t2 = std.Io.Clock.awake.now(h.io).toNanoseconds();
++    deliverReady(h, &.{});
++    rd.vtable.after(rd.ctx, seconds(t1 - t0 + finals_ns), seconds(t2 - t1 - finals_ns));
++    return did;
++}
++
++/// Flushes newly emitted tokens (and finished streams) to their sinks; skips any job in `skip` so
++/// pointers held in `h.finals` stay live until `runFinals` consumes them.
++fn deliverReady(h: *LaneHost, skip: []const usize) void {
+     var i: usize = 0;
+     while (i < h.admitted.items.len) {
+         const job = h.admitted.items[i];
+-        if (job.started and h.deliver(job)) continue; // it left the list: the next job slid into slot i
++        if (job.started and std.mem.indexOfScalar(usize, skip, @intFromPtr(job)) == null and h.deliver(job)) continue; // it left the list: the next job slid into slot i
+         i += 1;
+     }
+-    rd.vtable.after(rd.ctx, seconds(t1 - t0), seconds(t2 - t1));
+-    return did;
+ }
+ 
+ /// A job whose piece failed: dropped and taken out of this round's finals (`drop` frees the job).
+diff --git a/zig/src/core/lane_rounds_test.zig b/zig/src/core/lane_rounds_test.zig
+index 68c17235a..a874ce6b6 100644
+--- a/zig/src/core/lane_rounds_test.zig
++++ b/zig/src/core/lane_rounds_test.zig
+@@ -503,3 +503,138 @@ test "a failed round ends the prompts whose finals it never ran: their lanes fre
+     try std.testing.expectEqual(@as(usize, 0), pl.seqs.items.len); // the planner heard both leave
+     try std.testing.expectEqual(@as(u32, 0), target.lanes.count()); // no stream holds a lane
+ }
++
++test "fair-share accounting: a piece's GPU time is charged to piece_s, not to the decode step" {
++    // The fake's piece returns at once and leaves 40 ms of GPU work pending; a decode step takes 10 ms and waits for
++    // pending work first. Rounds.sync waits before t1, so the piece's 40 ms are in piece_s and not in decode_s. A
++    // prompt's last pass takes 60 ms in the round of its last piece: prompt work too, though it runs after the step.
++    const gpa = std.testing.allocator;
++    var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
++    defer cfg.deinit(gpa);
++    var target: lanes.fake.Fake = .{ .gpa = gpa, .piece_wait_ms = 40, .step_wait_ms = 10, .final_wait_ms = 60, .wait_io = std.testing.io };
++    defer target.deinit();
++    var clock: lanes.fake.FixedClock = .{};
++    var core = lanes.Engine.init(gpa, &cfg, target.pieceBackend(), clock.clock());
++    defer core.deinit();
++    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 2 });
++    const Plan = struct {
++        const Seq = struct { key: usize, n: u64, done: u64 = 0, decoding: bool = false };
++        seqs: std.ArrayList(Seq) = .empty,
++        target: *lanes.fake.Fake,
++        piece_beside_decode: bool = false,
++        mixed_rounds: u32 = 0,
++        mixed_piece_s: f64 = 0,
++        mixed_decode_s: f64 = 0,
++        most_piece_s: f64 = 0,
++        most_decode_s: f64 = 0,
++        fn self(ctx: *anyopaque) *@This() {
++            return @ptrCast(@alignCast(ctx));
++        }
++        fn beginAdmit(_: *anyopaque) void {}
++        fn admit(ctx: *anyopaque, ask: api.Rounds.Ask, _: *[]const u8) api.Rounds.Verdict {
++            const p = self(ctx);
++            for (p.seqs.items) |x| if (!x.decoding) return .{ .wait = .engine_busy };
++            p.seqs.append(gpa, .{ .key = ask.key, .n = ask.prompt.len }) catch return .refuse;
++            return .admit;
++        }
++        fn admitted(_: *anyopaque) anyerror!void {}
++        fn arm(_: *anyopaque, _: usize) void {}
++        fn began(_: *anyopaque, _: usize, _: bool) void {}
++        fn plan(ctx: *anyopaque, pieces: *std.ArrayList(api.Rounds.Piece), finals: *std.ArrayList(usize)) anyerror!void {
++            const p = self(ctx);
++            pieces.clearRetainingCapacity();
++            finals.clearRetainingCapacity();
++            var decoding = false;
++            for (p.seqs.items) |x| decoding = decoding or x.decoding;
++            p.piece_beside_decode = false;
++            for (p.seqs.items) |*x| if (!x.decoding) {
++                if (x.done < x.n - 1) {
++                    const end = @min(x.done + 3, x.n - 1);
++                    try pieces.append(gpa, .{ .key = x.key, .start = x.done, .end = end, .save = false });
++                    x.done = end;
++                    if (decoding) p.piece_beside_decode = true;
++                    break; // one prompt prefills at a time
++                }
++            };
++            for (p.seqs.items) |*x| if (!x.decoding and x.done == x.n - 1) {
++                try finals.append(gpa, x.key);
++                x.decoding = true;
++            };
++        }
++        fn left(ctx: *anyopaque, key: usize) void {
++            const p = self(ctx);
++            for (p.seqs.items, 0..) |x, i| if (x.key == key) {
++                _ = p.seqs.orderedRemove(i);
++                return;
++            };
++        }
++        fn after(ctx: *anyopaque, piece_s: f64, decode_s: f64) void {
++            const p = self(ctx);
++            if (p.piece_beside_decode) {
++                p.mixed_rounds += 1;
++                p.mixed_piece_s += piece_s;
++                p.mixed_decode_s += decode_s;
++                p.most_piece_s = @max(p.most_piece_s, piece_s);
++                p.most_decode_s = @max(p.most_decode_s, decode_s);
++            }
++        }
++        fn sync(ctx: *anyopaque) anyerror!void {
++            self(ctx).target.syncPending();
++        }
++    };
++    var pl: Plan = .{ .target = &target };
++    defer pl.seqs.deinit(gpa);
++    host.rounds = .{ .ctx = &pl, .vtable = &.{ .begin_admit = Plan.beginAdmit, .admit = Plan.admit, .admitted = Plan.admitted, .arm = Plan.arm, .began = Plan.began, .plan = Plan.plan, .left = Plan.left, .after = Plan.after, .sync = Plan.sync } };
++    const Box = struct {
++        mutex: std.Io.Mutex = .init,
++        tokens: usize = 0,
++        done: ?Reason = null,
++        fn event(ctx: *anyopaque, _: Id, e: *const Event) void {
++            const b: *@This() = @ptrCast(@alignCast(ctx));
++            b.mutex.lockUncancelable(std.testing.io);
++            defer b.mutex.unlock(std.testing.io);
++            switch (e.*) {
++                .tokens => |t| b.tokens += t.len,
++                .finished => |f| b.done = f.reason,
++                else => {},
++            }
++        }
++        fn wait(b: *@This()) !Reason {
++            for (0..10_000) |_| {
++                b.mutex.lockUncancelable(std.testing.io);
++                const d = b.done;
++                b.mutex.unlock(std.testing.io);
++                if (d) |r| return r;
++                std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
++            }
++            return error.Timeout;
++        }
++    };
++    const p1 = [_]u32{ 3, 1, 4, 1 };
++    const p2 = [_]u32{ 2, 7, 1, 8, 2, 8, 4 };
++    var b1: Box = .{};
++    var b2: Box = .{};
++    const r1: Request = .{ .prompt = &p1, .max_tokens = 40 };
++    const r2: Request = .{ .prompt = &p2, .max_tokens = 12 };
++    const e = host.engine();
++    try e.submit(1, &r1, .{ .ctx = &b1, .event = Box.event });
++    try e.submit(2, &r2, .{ .ctx = &b2, .event = Box.event });
++    try host.start();
++    {
++        errdefer host.stop();
++        try std.testing.expectEqual(Reason.length, try b1.wait());
++        try std.testing.expectEqual(Reason.length, try b2.wait());
++    }
++    host.stop();
++    try std.testing.expect(pl.mixed_rounds >= 2);
++    const avg_piece = pl.mixed_piece_s / @as(f64, @floatFromInt(pl.mixed_rounds));
++    const avg_decode = pl.mixed_decode_s / @as(f64, @floatFromInt(pl.mixed_rounds));
++    // without the wait piece_s is ~ 0 and the decode step is charged the piece's 40 ms
++    try std.testing.expect(avg_piece > 0.035);
++    try std.testing.expect(avg_piece > avg_decode);
++    // the round of the last piece: its 40 ms and the last pass's 60 ms; charged to decode_s they would pay off the debt
++    try std.testing.expect(pl.most_piece_s > 0.095);
++    try std.testing.expect(pl.most_decode_s < 0.055);
++    try std.testing.expectEqual(@as(usize, 40), b1.tokens);
++    try std.testing.expectEqual(@as(usize, 12), b2.tokens);
++}
+diff --git a/zig/src/core/lanes/fake.zig b/zig/src/core/lanes/fake.zig
+index 85f12cd91..822a49279 100644
+--- a/zig/src/core/lanes/fake.zig
++++ b/zig/src/core/lanes/fake.zig
+@@ -94,6 +94,11 @@ pub const Fake = struct {
+     image_words: bool = false, // an image row feeds a word of its image's identity, as a tower's row would
+     image_rows: usize = 0, // image rows fed (`image_words`): the rows a tower had to make
+     gpu_charge: ?f64 = null, // each verify and step charges its streams this many GPU seconds, as a timed backend does
++    piece_wait_ms: u64 = 0, // each piece leaves this many ms of GPU work pending
++    step_wait_ms: u64 = 0, // each decode step (read or verify) waits this many ms, and for pending piece work first
++    final_wait_ms: u64 = 0, // a prompt's last pass (its decoder replay and last token) waits this many ms
++    pending_piece_ms: u64 = 0, // piece GPU work not yet waited for
++    wait_io: ?std.Io = null, // the clock those waits sleep on (null: no waits)
+     head_accepts: ?usize = null, // head drafts a round right before one wrong (null: one in five wrong)
+     keep_calls: usize = 0, // backend keep calls, including fully accepted lone windows when opted in
+     full_keeps: usize = 0, // of those, windows kept whole (every row accepted): main never makes these
+@@ -196,6 +201,20 @@ pub const Fake = struct {
+         if (h.items.len != start or end + 1 > s.prompt_len) return error.PositionMismatch;
+         for (start..end) |at| try h.append(x.gpa, x.word(s, at));
+         x.pieces_run += 1;
++        if (x.piece_wait_ms > 0) x.pending_piece_ms += x.piece_wait_ms;
++    }
++
++    /// Wait for the pending piece work and then `ms` more, as waiting for a GPU stream does.
++    fn waitGpu(x: *Fake, ms: u64) void {
++        const total = x.pending_piece_ms + ms;
++        x.pending_piece_ms = 0;
++        const io = x.wait_io orelse return;
++        if (total > 0) std.Io.sleep(io, .fromMilliseconds(@intCast(total)), .awake) catch {};
++    }
++
++    /// What a planner's Rounds.sync does: wait for the pieces only.
++    pub fn syncPending(x: *Fake) void {
++        x.waitGpu(0);
+     }
+ 
+     fn finish(ptr: *anyopaque, s: *Stream) anyerror!void {
+@@ -203,6 +222,7 @@ pub const Fake = struct {
+         const h = &x.lane(s).history;
+         if (h.items.len + 1 != s.prompt_len) return error.PositionMismatch;
+         try h.append(x.gpa, x.word(s, s.prompt_len - 1));
++        if (x.final_wait_ms > 0) x.waitGpu(x.final_wait_ms);
+     }
+ 
+     /// What prompt row `at` feeds: its token, or with `image_words` inside an image a word of that image and row.
+@@ -441,6 +461,7 @@ pub const Fake = struct {
+ 
+     fn read(ptr: *anyopaque, handle: u64) anyerror!u32 {
+         const x = self(ptr);
++        x.waitGpu(x.step_wait_ms);
+         x.ringFree(handle);
+         if (x.fail_read == handle) return error.GpuFailed;
+         return x.drawn.items[handle];
+@@ -448,6 +469,7 @@ pub const Fake = struct {
+ 
+     fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
+         const x = self(ptr);
++        x.waitGpu(x.step_wait_ms);
+         x.rounds += 1;
+         if (x.fail_round == x.rounds) return error.GpuFailed;
+         x.last_rows = 0;
+diff --git a/zig/src/families/deepseek_v41/draft/iface.zig b/zig/src/families/deepseek_v41/draft/iface.zig
+index af6c5bcfe..a02edd8ac 100644
+--- a/zig/src/families/deepseek_v41/draft/iface.zig
++++ b/zig/src/families/deepseek_v41/draft/iface.zig
+@@ -69,6 +69,8 @@ pub const Target = struct {
+         images: ?*const fn (ptr: *anyopaque, slot: u32, images: []const lanes.stream.Image) anyerror!void = null,
+         /// Before prompt completion: the first token's allowed bits; empty means no grammar.
+         first_mask: ?*const fn (ptr: *anyopaque, slot: u32, bits: []const u32) void = null,
++        /// Before whole-prompt prefill: the host's cancellation check, borrowed for this pass only.
++        cancel_check: ?*const fn (ptr: *anyopaque, slot: u32, check: ?lanes.stream.CancelCheck) void = null,
+         /// After `prefill`: the prompt rows the slot took from kept state (its first row computed is this one).
+         resumed: ?*const fn (ptr: *anyopaque, slot: u32) u64 = null,
+         /// After `prefill`: why the slot's prompt resumed no deeper (null: none, or the target does not say).
+@@ -91,6 +93,10 @@ pub const Target = struct {
+         return (t.vtable.images orelse return error.NoImages)(t.ptr, slot, images);
+     }
+ 
++    pub fn setCancel(t: Target, slot: u32, check: ?lanes.stream.CancelCheck) void {
++        if (t.vtable.cancel_check) |f| f(t.ptr, slot, check);
++    }
++
+     /// The prompt rows the slot's last `prefill` took from kept state (0: none, or a target that keeps none).
+     pub fn resumedRows(t: Target, slot: u32) u64 {
+         return if (t.vtable.resumed) |f| f(t.ptr, slot) else 0;
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+index 822bc6240..875d4f66a 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -201,6 +201,7 @@ pub const Lanes = struct {
+         x.target.admit(slot, s.max_new);
+         if (s.images.len > 0) try x.target.setImages(slot, s.images);
+         try x.target.firstMask(slot, try first_mask.take(x, st, s));
++        x.target.setCancel(slot, s.cancel_check);
+         st.first = if (s.logprobs) |k| try x.target.scoredPrompt(slot, ids, s.sampling, ids.len, k, &st.first_row, false) else try x.target.prefill(slot, ids, s.sampling, ids.len);
+         s.cached = @intCast(x.target.resumedRows(slot));
+         if (x.target.lastMiss(slot)) |m| s.cache_why = iface.Target.missWhy(m);
+diff --git a/zig/src/families/deepseek_v41/draft_host_test.zig b/zig/src/families/deepseek_v41/draft_host_test.zig
+index d38479adf..d0ba56dfc 100644
+--- a/zig/src/families/deepseek_v41/draft_host_test.zig
++++ b/zig/src/families/deepseek_v41/draft_host_test.zig
+@@ -11,4 +11,5 @@ test {
+ 
+ test {
+     _ = @import("draft/review_release_test.zig");
++    _ = @import("whole_prefill.zig");
+ }
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index f287dfce2..758b7d5e4 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 137, 82, 45, 58 }, counts);
++    try t.expectEqual([4]usize{ 138, 82, 45, 58 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/kv/sched.zig b/zig/src/families/deepseek_v41/kv/sched.zig
+index 506c7e803..c7d195899 100644
+--- a/zig/src/families/deepseek_v41/kv/sched.zig
++++ b/zig/src/families/deepseek_v41/kv/sched.zig
+@@ -184,6 +184,7 @@ pub const Settings = struct {
+     decode_rows: u64 = 512, // TF_DSV41_PREFILL_DECODE_ROWS: cap rows/round while decoders are active (0: uncapped)
+     short: u64 = 512, // TF_DSV41_BATCH_SHORT: prompts with at most this many tokens left go every round
+     share: f64 = 0.5, // TF_DSV41_PREFILL_SHARE
++    owe_alone: bool = true, // TF_DSV41_PREFILL_OWE_ALONE: a piece read while nobody writes is owed to who writes later (0: no phantom debt)
+     long_prompt: u64 = 32768, // TF_DSV41_LONG_PROMPT / TF_DSV41_PREFILL_CONCURRENT (0: no limit)
+     concurrent: u64 = 1,
+     session_min: u64 = 64, // shorter prompts are not snapshotted
+@@ -198,6 +199,7 @@ pub const Settings = struct {
+         if (try envInt("TF_DSV41_PREFILL_DECODE_ROWS")) |v| s.decode_rows = v;
+         if (try envInt("TF_DSV41_BATCH_SHORT")) |v| s.short = v;
+         if (try envFloat("TF_DSV41_PREFILL_SHARE")) |v| s.share = v;
++        s.owe_alone = try @import("sys").environment.read(bool, "TF_DSV41_PREFILL_OWE_ALONE", s.owe_alone);
+         if (try envInt("TF_DSV41_LONG_PROMPT")) |v| s.long_prompt = v;
+         if (try envInt("TF_DSV41_PREFILL_CONCURRENT")) |v| s.concurrent = v;
+         if (!(s.share > 0.0 and s.share <= 1.0) or s.long_prompt < 1) return error.BadSettings;
+@@ -342,6 +344,7 @@ pub const Planner = struct {
+     gpa: std.mem.Allocator,
+     s: Settings,
+     fair: Fairness,
++    beside: bool = false, // a stream was writing when this round's pieces were planned
+     seqs: std.ArrayList(Seq) = .empty, // the requests in the slots, in admission order
+     rows_now: ?u64 = null, // the rows of the last prefill round (adaptive rows)
+     counts: Counts = .{},
+@@ -479,6 +482,7 @@ pub const Planner = struct {
+         finals.clearRetainingCapacity();
+         var decoding = false;
+         for (p.seqs.items) |x| decoding = decoding or x.decoding;
++        p.beside = decoding;
+         const allow = p.fair.allow(decoding);
+         var waiting: std.ArrayList(*Seq) = .empty;
+         defer waiting.deinit(p.gpa);
+@@ -557,7 +561,7 @@ pub const Planner = struct {
+         };
+         var prefilling = false;
+         for (p.seqs.items) |x| prefilling = prefilling or !x.decoding;
+-        p.fair.after(piece_s, decode_s, prefilling);
++        p.fair.after(if (p.beside or p.s.owe_alone) piece_s else 0.0, decode_s, prefilling);
+     }
+ };
+ 
+@@ -622,3 +626,28 @@ test {
+     _ = @import("sched_crash_test.zig");
+     _ = @import("sched_vision_pieces_test.zig");
+ }
++
++test "TF_DSV41_PREFILL_OWE_ALONE: a long prompt read alone keeps going when a short chat joins and writes" {
++    const t = std.testing;
++    for ([_]bool{ true, false }) |owe| {
++        var p = Planner.init(t.allocator, .{ .decode_rows = 1024, .owe_alone = owe });
++        defer p.deinit();
++        var out: std.ArrayList(Piece) = .empty;
++        defer out.deinit(p.gpa);
++        var finals: std.ArrayList(usize) = .empty;
++        defer finals.deinit(p.gpa);
++        try p.seqs.append(p.gpa, .{ .key = 1, .n = 200001, .submitted = 1, .done = 0, .save_at = null });
++        for (0..10) |_| { // 8 s of reading, nobody writes
++            try p.plan(null, &out, &finals);
++            p.after(0.8, 0);
++        }
++        const before = p.find(1).?.done;
++        try p.seqs.append(p.gpa, .{ .key = 2, .n = 9, .submitted = 2, .done = 8, .save_at = null, .decoding = true });
++        var rounds: usize = 0;
++        while (p.find(1).?.done == before) : (rounds += 1) {
++            try p.plan(null, &out, &finals);
++            p.after(if (out.items.len > 0) 0.4 else 0, 0.04);
++        }
++        try t.expect(if (owe) rounds >= 200 else rounds == 1);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/sched_host.zig b/zig/src/families/deepseek_v41/sched_host.zig
+index bc09f712e..7c0e5157a 100644
+--- a/zig/src/families/deepseek_v41/sched_host.zig
++++ b/zig/src/families/deepseek_v41/sched_host.zig
+@@ -58,7 +58,7 @@ pub const SchedHost = struct {
+     }
+ 
+     pub fn rounds(h: *SchedHost) api.Rounds {
+-        return .{ .ctx = h, .vtable = &.{ .begin_admit = beginAdmit, .admit = admit, .admitted = admitted, .arm = arm, .began = began, .plan = plan, .left = left, .after = after } };
++        return .{ .ctx = h, .vtable = &.{ .begin_admit = beginAdmit, .admit = admit, .admitted = admitted, .arm = arm, .began = began, .plan = plan, .left = left, .after = after, .sync = sync } };
+     }
+ 
+     pub fn describe(h: *const SchedHost, buf: []u8) []const u8 {
+@@ -224,6 +224,12 @@ pub const SchedHost = struct {
+     fn after(ctx: *anyopaque, piece_s: f64, decode_s: f64) void {
+         self(ctx).p.after(piece_s, decode_s);
+     }
++
++    /// Rank 0 waits for the piece's GPU work (all ranks run the leader's plan in the same order).
++    fn sync(ctx: *anyopaque) anyerror!void {
++        const h = self(ctx);
++        try h.gt.f.runner.stream.synchronize();
++    }
+ };
+ 
+ fn flag(name: [:0]const u8) !bool {
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index 4bae29fb2..15d809de2 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -71,6 +71,8 @@ pub const GpuTarget = struct {
+     replay_runs: u64 = 0,
+     /// Per-slot images staged by `setImages` for the next prompt (borrowed until prefill finishes; 0074).
+     slot_images: [16][]const lanes.stream.Image = @splat(&.{}),
++    /// Per-slot cancellation check staged by `setCancel` for whole-prompt replay prefill (borrowed for one pass).
++    slot_cancel: [16]?lanes.stream.CancelCheck = @splat(null),
+     /// Per-slot active vision buffers across `begin`/`piece`/`finish` (TF_DSV41_PREFILL_PIECES=1; 0085).
+     slot_vision: [16]?SlotVision = @splat(null),
+ 
+@@ -93,7 +95,18 @@ pub const GpuTarget = struct {
+         return .{ .ptr = t, .vtable = &vtable };
+     }
+ 
+-    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .first_mask = firstMask, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt, .images = setImages };
++    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .first_mask = firstMask, .cancel_check = setCancel, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt, .images = setImages };
++
++    fn setCancel(p: *anyopaque, slot: u32, check: ?lanes.stream.CancelCheck) void {
++        const t = self_(p);
++        if (slot < t.slot_cancel.len) t.slot_cancel[slot] = check;
++    }
++
++    fn takeCancel(t: *GpuTarget, slot: u32) ?lanes.stream.CancelCheck {
++        if (slot >= t.slot_cancel.len) return null;
++        defer t.slot_cancel[slot] = null;
++        return t.slot_cancel[slot];
++    }
+ 
+     fn setImages(p: *anyopaque, slot: u32, images: []const lanes.stream.Image) anyerror!void {
+         const t = self_(p);
+@@ -219,8 +232,22 @@ pub const GpuTarget = struct {
+         return if (finish_) finish(p, slot, ids, sampling, draw) else prefill(p, slot, ids, sampling, draw);
+     }
+ 
++    // Only the leader sees the client. Stop between complete Forward operations, never while a
++    // follower is still expecting more rows of the same op_prefill. A poll is not a session cut.
++    fn prefillRange(t: *GpuTarget, ids: []const u32, cancel: ?lanes.stream.CancelCheck) !void {
++        const st = pf.state(t.f);
++        if (cancel == null or st.mode != .replay) return t.f.prefill(ids);
++        const rows: usize = if (st.k4) pf.K4.rows else @intCast(t.f.opts.prefill_rows);
++        var pass = @import("whole_prefill.zig").Pass.init(ids, rows, t.f.opts.pf_tbo, cancel.?);
++        while (try pass.next()) |part| {
++            if (part.ahead.len > 0) try t.f.prefillAhead(part.ahead);
++            try t.f.prefill(part.ids);
++        }
++    }
++
+     fn prefill(p: *anyopaque, slot: u32, ids: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!u32 {
+         const t = self_(p);
++        const cancel = t.takeCancel(slot);
+         const bits = t.takeFirst(slot);
+         if (!available(p, slot)) return error.SlotUnavailable;
+         if (t.rows) |b| try b.beginPrefill(slot) else if (slot != 0) return error.Slots;
+@@ -285,15 +312,15 @@ pub const GpuTarget = struct {
+             };
+             if (save_at) |s_at| {
+                 const cut: usize = @intCast(s_at);
+-                try t.f.prefill(eff_ids[at..cut]);
++                try t.prefillRange(eff_ids[at..cut], cancel);
+                 if (cache_ids_owned) |cids| if (t.sessions) |ss| ss.replaceHistAt(slot, at, cids[at..cut]);
+                 // full mode: the piece's last rows to the drafter first, so the snapshot's drafter rings hold them
+                 if (pf.state(t.f).mode == .full) try t.handTaps(slot);
+                 _ = try t.sessions.?.savePrompt();
+-                try t.f.prefill(eff_ids[cut .. at + sp.prefill]);
++                try t.prefillRange(eff_ids[cut .. at + sp.prefill], cancel);
+                 if (cache_ids_owned) |cids| if (t.sessions) |ss| ss.replaceHistAt(slot, cut, cids[cut .. at + sp.prefill]);
+             } else {
+-                try t.f.prefill(rest[0..sp.prefill]);
++                try t.prefillRange(rest[0..sp.prefill], cancel);
+                 if (cache_ids_owned) |cids| if (t.sessions) |ss| ss.replaceHistAt(slot, at, cids[at .. at + sp.prefill]);
+             }
+             // the decoder replay over the prompt's tail (full mode: nothing)
+diff --git a/zig/src/families/deepseek_v41/whole_prefill.zig b/zig/src/families/deepseek_v41/whole_prefill.zig
+new file mode 100644
+index 000000000..d6ba936df
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/whole_prefill.zig
+@@ -0,0 +1,75 @@
++//! Whole-prompt replay: keep the existing snapshot boundaries, but give the leader a chance to
++//! stop dispatching work between them. The pieces planner owns its own cancellation points.
++const std = @import("std");
++const CancelCheck = @import("lanes").stream.CancelCheck;
++
++pub const Pass = struct {
++    rest: []const u32,
++    rows: usize,
++    group: usize,
++    cancel: CancelCheck,
++
++    pub fn init(ids: []const u32, rows: usize, tbo: bool, cancel: CancelCheck) Pass {
++        return .{ .rest = ids, .rows = rows, .group = if (tbo) 2 * rows else rows, .cancel = cancel };
++    }
++
++    const Part = struct { ids: []const u32, ahead: []const u32 };
++
++    pub fn next(p: *Pass) error{Cancelled}!?Part {
++        // Check even after the last dispatch: a cancelled cut must not start a snapshot or replay.
++        if (p.cancel.check(p.cancel.ptr)) return error.Cancelled;
++        if (p.rest.len == 0) return null;
++        const ids = p.rest[0..@min(p.group, p.rest.len)];
++        p.rest = p.rest[ids.len..];
++        return .{ .ids = ids, .ahead = p.rest[0..@min(p.rows, p.rest.len)] };
++    }
++};
++
++const Stop = struct {
++    requested: bool = false,
++
++    fn check(ptr: *anyopaque) bool {
++        const stop: *Stop = @ptrCast(@alignCast(ptr));
++        return stop.requested;
++    }
++
++    fn hook(s: *Stop) CancelCheck {
++        return .{ .ptr = s, .check = check };
++    }
++};
++
++test "whole prefill: cancel before dispatch, between groups and before a snapshot" {
++    const t = std.testing;
++    const ids: [9000]u32 = @splat(7);
++    for ([_]bool{ false, true }) |tbo| {
++        const width: usize = if (tbo) 8192 else 4096;
++        for ([_]usize{ 0, width, ids.len }) |stop_at| {
++            var stop: Stop = .{};
++            var pass = Pass.init(&ids, 4096, tbo, stop.hook());
++            var done: usize = 0;
++            while (done < stop_at) done += (try pass.next()).?.ids.len;
++            try t.expectEqual(stop_at, done);
++            stop.requested = true;
++            try t.expectError(error.Cancelled, pass.next());
++        }
++    }
++}
++
++test "whole prefill: a resumed range across image rows retains absolute vision indices and stops at the cache cut" {
++    const t = std.testing;
++    const vbase = @import("image_opts.zig").VBASE;
++    var ids: [10001]u32 = @splat(42);
++    for (0..1500) |k| ids[5000 + k] = vbase + @as(u32, @intCast(k));
++    const cut = 9984;
++    for ([_]bool{ false, true }) |tbo| {
++        var stop: Stop = .{};
++        var at: usize = 1024;
++        var pass = Pass.init(ids[at..cut], 2048, tbo, stop.hook());
++        while (try pass.next()) |part| {
++            try t.expectEqualSlices(u32, ids[at..][0..part.ids.len], part.ids);
++            at += part.ids.len;
++            try t.expectEqualSlices(u32, ids[at..@min(at + 2048, cut)], part.ahead);
++        }
++        try t.expectEqual(@as(usize, cut), at);
++    }
++}
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index e63878d6f..a7e1ea0eb 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -132,6 +132,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_DS_EXPERT_TOPP", .scope = .dsv41, .kind = .real, .max = 1, .forms = "selective DSpark MoE top-p threshold in (0, 1) (unset = off)" },
+     .{ .name = "TF_DSV41_DS_EXPERT_TOPP_MODE", .scope = .dsv41, .kind = .u32, .min = 1, .max = 4, .forms = "1=final layer anchor-protected, 2=final layer all, 3=all layers anchor-protected, 4=all layers all" },
+     .{ .name = "TF_DSV41_PREFILL_SHARE", .scope = .dsv41, .kind = .positive_real, .trim = " ", .max = 1, .forms = "a finite share greater than 0 and at most 1" },
++    .{ .name = "TF_DSV41_PREFILL_OWE_ALONE", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1 (0: a prompt piece read while nobody writes owes nothing; unset: 1)" },
+     .{ .name = "TF_DSV41_FLOOR_GIB", .scope = .dsv41, .kind = .positive_real, .trim = " ", .forms = "a finite GiB amount greater than 0" },
+     .{ .name = "TF_DSV41_FLOOR_PF_CHUNK_GIB", .scope = .dsv41, .kind = .real, .trim = " ", .forms = "a finite GiB amount of at least 0" },
+     .{ .name = "TF_DSV41_FLOOR_PF_INDEX_GIB", .scope = .dsv41, .kind = .real, .trim = " ", .forms = "a finite GiB amount of at least 0" },
+-- 
+2.53.0
+

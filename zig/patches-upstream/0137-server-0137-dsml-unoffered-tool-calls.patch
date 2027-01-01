@@ -1,0 +1,810 @@
+From 47a21890bcc59bcb029ad19921b8f132931c328d Mon Sep 17 00:00:00 2001
+From: tool-porter <tool-porter@local>
+Date: Fri, 1 Jan 2027 00:39:25 +0200
+Subject: [PATCH] server: 0137 parse well-formed unoffered DSML tool calls
+ whole and streamed (2x 0136)
+
+---
+ zig/src/server/chat.zig                  |   8 +-
+ zig/src/server/chat_generation.zig       |  23 +++-
+ zig/src/server/openai.zig                |  24 +++-
+ zig/src/server/openai_calls.zig          |   3 +-
+ zig/src/server/reply_text.zig            |  18 +++
+ zig/src/server/tool_dsml.zig             |   2 +
+ zig/src/server/tool_dsml_reply_test.zig  | 160 +++++++++++++++++++++++
+ zig/src/server/tool_dsml_stream.zig      |   3 +-
+ zig/src/server/tool_dsml_stream_test.zig | 137 ++++++++++++++++++-
+ zig/src/server/tool_parse.zig            |  30 +++--
+ zig/src/server/tool_stream.zig           |  61 ++++++---
+ 11 files changed, 433 insertions(+), 36 deletions(-)
+
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index 846747c1..5a40af95 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -41,6 +41,8 @@ pub const Input = struct {
+     tools: []const Value = &.{},
+     /// Tools rendered into the prompt; when null, falls back to ``tools`` (set on ``tool_choice: "none"`` to preserve prefix cache).
+     prompt_tools: ?[]const Value = null,
++    /// True when the request explicitly disabled tool calls (``tool_choice: "none"``).
++    tool_choice_none: bool = false,
+     prompt: ?Prompt = null,
+     workspace: ?workspace.Request = null,
+     max_tokens: ?i64 = null,
+@@ -90,9 +92,9 @@ pub const Input = struct {
+         return self.prompt_tools orelse self.tools;
+     }
+ 
+-    /// True when tool_choice is "none" with rendered prompt_tools kept for prefix cache reuse (#272, #296).
++    /// True when tool_choice is "none" (including with rendered prompt_tools kept for prefix cache reuse, #272, #296).
+     pub fn suppressesTools(self: *const Input) bool {
+-        return self.tools.len == 0 and self.renderedTools().len > 0;
++        return self.tool_choice_none or (self.tools.len == 0 and self.renderedTools().len > 0);
+     }
+ 
+     /// The prompt rows the engine computes: ``prompt_logprobs``' alternatives, or echo's ``logprobs`` when more.
+@@ -544,7 +546,7 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
+     if (srv.recipients and input.prompt == null) gen.recipient = try recipient_reply.Reading.of(a, srv.text, request.prompt, input.tools, prepared.reasoning);
+     const result: Failure!Reply = blk: {
+         if (sink) |s| if (s.begin) |begin| begin(s.ctx, prepared.prompt_len) catch break :blk error.Cancelled;
+-        if (sink != null and input.tools.len > 0 and srv.text.vtable.format != .kimi and !@import("chat_inkling2.zig").enabled(srv)) gen.calls = tool_stream.Streamer.init(a, input.tools) catch |e| break :blk e;
++        if (sink != null and (input.tools.len > 0 or (input.prompt == null and !input.suppressesTools())) and srv.text.vtable.format != .kimi and !@import("chat_inkling2.zig").enabled(srv)) gen.calls = tool_stream.Streamer.init(a, input.tools) catch |e| break :blk e;
+         gen.loop(gone) catch |e| break :blk e;
+         break :blk gen.finish(cx, prepared.prompt_len, received, prepared.thinking, prepared.reasoning, effort, prepared.sampled, prepared.drafts);
+     };
+diff --git a/zig/src/server/chat_generation.zig b/zig/src/server/chat_generation.zig
+index cf371315..6425ba7c 100644
+--- a/zig/src/server/chat_generation.zig
++++ b/zig/src/server/chat_generation.zig
+@@ -147,7 +147,11 @@ pub const Generation = struct {
+ 
+     /// Whether the route's own tool parser would find a call, or a refused envelope, in `text` taken as the answer.
+     fn callIn(g: *const Generation, text: []const u8) Allocator.Error!bool {
+-        if (g.tools.len == 0) return false;
++        if (g.tools.len == 0) {
++            if (g.suppress_tools or !g.chat or @import("tool_dsml.zig").findOpen(text, 0) == null) return false;
++            const parsed = try tool_parse.parse(g.a, text, g.tools, null);
++            return parsed.calls != null;
++        }
+         const parsed = try tool_parse.parse(g.a, try tool_lfm2.dsml(g.a, try tool_ernie.dsmlFor(g.srv, g.a, text, g.tools, true), g.tools, true), g.tools, null);
+         return parsed.calls != null or parsed.rejected_envelopes > 0;
+     }
+@@ -249,9 +253,12 @@ pub const Generation = struct {
+         }
+         // the answer only, so a call the reasoning mentions is not made
+         answer = try tool_lfm2.dsml(g.a, try tool_ernie.dsmlFor(g.srv, g.a, answer, g.tools, false), g.tools, false);
++        const dsml_only = g.tools.len == 0 and !g.suppress_tools and g.calls != null;
+         const hide = g.calls != null or g.suppress_tools;
+-        const shown = if (hide) try reply_text.hideInto(g.a, &g.hidden, answer, false, true, reply_text.openersOf(g.srv.markers)) else answer;
+-        const vis = reply_text.heldBack(if (g.srv.info.capability(.reasoning)) reply_text.streamingVisible(shown) else shown, hide);
++        const openers = if (dsml_only) reply_text.dsml_openers else reply_text.openersOf(g.srv.markers);
++        const shown = if (hide) try reply_text.hideInto(g.a, &g.hidden, answer, false, true, openers) else answer;
++        const visible_shown = if (g.srv.info.capability(.reasoning)) reply_text.streamingVisible(shown) else shown;
++        const vis = if (dsml_only) visible_shown[0..reply_text.pyRstrip(visible_shown).len] else reply_text.heldBack(visible_shown, hide);
+         const copied = @intFromPtr(vis.ptr) >= @intFromPtr(g.hidden.items.ptr) and @intFromPtr(vis.ptr) <= @intFromPtr(g.hidden.items.ptr) + g.hidden.items.len;
+         const delta = g.streamed.after(vis, !copied);
+         if (delta.len > 0) try g.streamed.set(g.a, vis, delta);
+@@ -515,7 +522,15 @@ pub const Generation = struct {
+             const thought = g.streamed_reasoning.text.items;
+             if (reasoning) |r| if (std.mem.startsWith(u8, r, thought) and r.len > thought.len)
+                 try g.emit(sink, try deltaOf(a, "reasoning_content", r[thought.len..]));
+-            const shown = if (g.calls != null) try tool_stream.endProse(a, content, if (read) content else text, g.tools, reason, g.single) else if (g.suppress_tools) try reply_text.cutProse(a, content) else content;
++            const dsml_only = g.tools.len == 0 and !g.suppress_tools and g.calls != null;
++            const shown = if (dsml_only)
++                try tool_stream.endDsmlProse(a, content, if (read) content else text, reason, g.single)
++            else if (g.calls != null)
++                try tool_stream.endProse(a, content, if (read) content else text, g.tools, reason, g.single)
++            else if (g.suppress_tools)
++                try reply_text.cutProse(a, content)
++            else
++                content;
+             const sent = g.streamed.text.items;
+             const rest = if (std.mem.startsWith(u8, shown, sent) and shown.len > sent.len) shown[sent.len..] else "";
+             if (rest.len > 0) try g.emit(sink, .{ .string = rest });
+diff --git a/zig/src/server/openai.zig b/zig/src/server/openai.zig
+index 7b092c0d..215a8185 100644
+--- a/zig/src/server/openai.zig
++++ b/zig/src/server/openai.zig
+@@ -142,6 +142,7 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
+         const req_choice = body.get("tool_choice");
+         input.tools = if (srv.text.native_deepseek) try @import("deepseek_request.zig").active(cx, req_tools, req_choice) else try tool_specs.active(cx, req_tools, req_choice);
+         if (tool_specs.choiceDisables(req_choice)) {
++            input.tool_choice_none = true;
+             input.prompt_tools = if (srv.text.native_deepseek) try @import("deepseek_request.zig").rendered(cx, req_tools, req_choice) else try tool_specs.rendered(cx, req_tools, req_choice);
+         }
+         input.prediction = parsePrediction(cx.a, body.get("prediction"));
+@@ -466,6 +467,7 @@ pub const Run = struct {
+     const StreamSink = struct {
+         run: *Run,
+         tools: bool,
++        dsml_fallback: bool = false,
+         prompt_len: usize,
+         opened: bool = false,
+         pending: std.ArrayList(Value) = .empty, // research progress waits for actual engine admission
+@@ -498,6 +500,14 @@ pub const Run = struct {
+             if (!s.tools) {
+                 // completions stream text only, with its logprob rows when asked
+                 if (!r.is_chat and delta != .string and (delta != .object or delta.object.get("content") == null)) return;
++                if (s.dsml_fallback) {
++                    if (delta == .object and delta.object.contains("tool_calls")) {
++                        @import("openai_calls.zig").streamed(r, delta) catch return error.Closed;
++                        if (r.plan.policy.single) return;
++                    } else {
++                        r.prose_sent.appendSlice(r.a, if (delta == .string) delta.string else delta.strField("content") orelse "") catch return error.Closed;
++                    }
++                }
+                 return r.emit(r.chunk(delta, null) catch return error.Closed);
+             }
+             @import("openai_calls.zig").streamed(r, delta) catch return error.Closed;
+@@ -554,6 +564,7 @@ pub const Run = struct {
+     pub fn stream(r: *Run, gone: Gone, field: []const u8) void {
+         const a = r.a;
+         const tools = r.plan.input.tools.len > 0 or r.plan.input.suppressesTools();
++        const dsml_fallback = r.is_chat and !tools and r.srv.text.vtable.format != .kimi and !@import("chat_inkling2.zig").enabled(r.srv);
+         var cx: Cx = .{ .a = a };
+         // Context-window refusals stay streamed unless TF_CONTEXT_LENGTH_HTTP asks for 400; others keep their status.
+         var compaction: ?compact.Stamp = null;
+@@ -570,7 +581,7 @@ pub const Run = struct {
+         };
+         var handed = false; // generate gives the preparing count back from here on
+         defer if (!handed) r.srv.release(prepared.preparing, prepared.request);
+-        var sink_state: StreamSink = .{ .run = r, .tools = tools, .prompt_len = prepared.prompt_len };
++        var sink_state: StreamSink = .{ .run = r, .tools = tools, .dsml_fallback = dsml_fallback, .prompt_len = prepared.prompt_len };
+         handed = true;
+         const sink: chat.Sink = .{ .ctx = &sink_state, .call = StreamSink.call, .begin = StreamSink.begin, .progress = StreamSink.progress, .tokens = if (r.plan.token_stream) token_stream.sinkTokens(StreamSink) else null };
+         var live = gone;
+@@ -618,6 +629,17 @@ pub const Run = struct {
+             } else if (r.plan.policy.kept(reply.content, r.prose_sent.items)) |rest| {
+                 r.emit(r.chunk(.{ .string = rest }, null) catch return) catch return;
+             }
++        } else if (dsml_fallback and (reply.tool_calls_streamed or @import("tool_dsml.zig").findOpen(reply.content, 0) != null)) {
++            calls = r.attachCalls(&reply) catch return;
++            if (calls != null and !reply.tool_calls_streamed) {
++                const deltas = tool_parse.deltas(a, calls.?) catch return;
++                for (deltas) |d| r.emit(r.chunk(d, null) catch return) catch return;
++            }
++            if (reply.content.len > 0 and r.prose_sent.items.len == 0) {
++                r.emit(r.chunk(.{ .string = reply.content }, null) catch return) catch return;
++            } else if (r.plan.policy.kept(reply.content, r.prose_sent.items)) |rest| {
++                r.emit(r.chunk(.{ .string = rest }, null) catch return) catch return;
++            }
+         }
+         @import("logprobs.zig").project(r.srv, &cx, &reply, r.plan.input.tools, calls) catch |e| return r.streamFailed(if (e == error.Refused) cx.message else "out of memory");
+         // the entries no chunk carried yet, once the stop and tool policies are final
+diff --git a/zig/src/server/openai_calls.zig b/zig/src/server/openai_calls.zig
+index 25103362..ebb8a773 100644
+--- a/zig/src/server/openai_calls.zig
++++ b/zig/src/server/openai_calls.zig
+@@ -22,8 +22,9 @@ pub fn attach(r: anytype, reply: *chat.Reply) Allocator.Error!?[]Value {
+                     if (s.incomplete > 0) try reply.runtime.object.put(r.a, "incomplete_tool_calls", try json.intValue(r.a, s.incomplete));
+                 }
+             }
++            return null;
+         }
+-        return null;
++        if (!r.is_chat or reply.native_tool_format or @import("tool_dsml.zig").findOpen(reply.content, 0) == null) return null;
+     }
+     if (reply.native_tool_format) {
+         const found = reply.native_calls;
+diff --git a/zig/src/server/reply_text.zig b/zig/src/server/reply_text.zig
+index b1d4e57f..48d5f0bc 100644
+--- a/zig/src/server/reply_text.zig
++++ b/zig/src/server/reply_text.zig
+@@ -31,6 +31,10 @@ const leads = [calls.len][]const []const u8{ &.{}, &.{ "call:", ":" }, &.{"<\u{f
+ /// The call openers a stream watches for, with their payload leads.
+ pub const Openers = struct { calls: []const [2][]const u8, leads: []const []const []const u8 };
+ pub const shared_openers: Openers = .{ .calls = &calls, .leads = &leads };
++/// DSML-only openers used on chat requests without offered tools so non-DSML markup stays untouched prose.
++const dsml_calls = [_][2][]const u8{ calls[2], calls[4], calls[5] };
++const dsml_leads = [dsml_calls.len][]const []const u8{ leads[2], leads[4], leads[5] };
++pub const dsml_openers: Openers = .{ .calls = &dsml_calls, .leads = &dsml_leads };
+ /// MiniMax-M3's servers also watch for its own block, which tool_minimax.zig rewrites as DSML once it closes.
+ const mm_calls = calls ++ [_][2][]const u8{.{ "]<]minimax[>[<tool_call>", "]<]minimax[>[</tool_call>" }};
+ const mm_leads = leads ++ [_][]const []const u8{&.{}};
+@@ -315,12 +319,26 @@ pub fn finishedProse(a: Allocator, text: []const u8) Allocator.Error![]const u8
+     return if (prose.len != text.len) prose[0..pyRstrip(prose).len] else prose;
+ }
+ 
++/// DSML-only finished prose for chat replies with no offered tools.
++pub fn finishedDsmlProse(a: Allocator, text: []const u8) Allocator.Error![]const u8 {
++    var out: std.ArrayList(u8) = .empty;
++    const prose = try hideInto(a, &out, text, true, true, dsml_openers);
++    return if (prose.len != text.len) prose[0..pyRstrip(prose).len] else prose;
++}
++
+ /// A reply max_tokens cut inside a call it returns: the open envelope is that call, not text (#1238).
+ pub fn cutProse(a: Allocator, text: []const u8) Allocator.Error![]const u8 {
+     const prose = try hideToolCalls(a, text, false);
+     return if (prose.len != text.len) prose[0..pyRstrip(prose).len] else prose;
+ }
+ 
++/// DSML-only cut prose for chat replies with no offered tools.
++pub fn cutDsmlProse(a: Allocator, text: []const u8) Allocator.Error![]const u8 {
++    var out: std.ArrayList(u8) = .empty;
++    const prose = try hideInto(a, &out, text, false, false, dsml_openers);
++    return if (prose.len != text.len) prose[0..pyRstrip(prose).len] else prose;
++}
++
+ const harmony_final = "<|channel|>final<|message|>";
+ const harmony_analysis = "<|channel|>analysis<|message|>";
+ const harmony_ends = [_][]const u8{ "<|return|>", "<|end|>", "<|call|>", "<|start|>" };
+diff --git a/zig/src/server/tool_dsml.zig b/zig/src/server/tool_dsml.zig
+index 087174f6..2bcbc82a 100644
+--- a/zig/src/server/tool_dsml.zig
++++ b/zig/src/server/tool_dsml.zig
+@@ -266,6 +266,7 @@ fn scanBlock(text: []const u8, after_open: usize, sp: *const Spelling) ScanResul
+                 return if (std.mem.indexOf(u8, text[name_start..], sp.close) != null) .malformed else .incomplete;
+             };
+             if (std.mem.indexOf(u8, text[name_start..q], sp.close) != null) return .malformed;
++            if (reply_text.pyStrip(text[name_start..q]).len == 0) return .malformed;
+             if (q + 1 >= text.len) return .incomplete;
+             if (text[q + 1] != '>') return .malformed;
+             pos = q + 2;
+@@ -374,6 +375,7 @@ pub fn calls(a: Allocator, block: []const u8, sp: *const Spelling) Error![]Call
+         const q = std.mem.indexOfScalarPos(u8, block, name_start, '"') orelse return error.Invalid;
+         if (!std.mem.startsWith(u8, block[q..], "\">")) return error.Invalid;
+         const invoke_name = reply_text.pyStrip(block[name_start..q]);
++        if (invoke_name.len == 0) return error.Invalid;
+         pos = q + 2;
+         const arguments = try json.newObject(a);
+         while (true) {
+diff --git a/zig/src/server/tool_dsml_reply_test.zig b/zig/src/server/tool_dsml_reply_test.zig
+index 1d07d0e0..6a0c0f2a 100644
+--- a/zig/src/server/tool_dsml_reply_test.zig
++++ b/zig/src/server/tool_dsml_reply_test.zig
+@@ -343,3 +343,163 @@ test "DSML string argument containing nested DSML markup and malformed opener pa
+     try std.testing.expectEqual(@as(usize, 0), seen_m[0].calls);
+     try std.testing.expectEqualStrings("stop", seen_m[0].finish);
+ }
++
++test "DSML unoffered invokes parse as structured tool_calls whole and streamed with offered, empty, or omitted tools" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const bodies = [_][]const u8{
++        // (b) tools[] provided (does not contain mcp_read or mcp_write)
++        try chatBody(a, t.tools_text, ",\"max_tokens\":2000"),
++        // (c) tools: []
++        try chatBody(a, "[]", ",\"max_tokens\":2000"),
++        // (c) tools omitted
++        "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":2000",
++    };
++    for (spellings) |*sp| {
++        const mcp_read = try t.invoke(a, sp, "mcp_read", &.{
++            .{ "path", true, "src/main.zig" },
++            .{ "offset", false, "10" },
++        });
++        const mcp_write = try t.invoke(a, sp, "mcp_write", &.{
++            .{ "path", true, "out.txt" },
++            .{ "content", true, "hello" },
++        });
++        const lookup = try t.invoke(a, sp, "lookup", &.{.{ "q", true, "hi" }});
++
++        // (b), (c), (e): leading prose + single unoffered invoke across all 3 request shapes and all 3 DSML spellings
++        const single_reply = try std.mem.concat(a, u8, &.{ "Let me check that file.\n\n", try t.block(a, sp, &.{mcp_read}) });
++        for (bodies) |body| {
++            const seen = try agree(a, single_reply, body);
++            try std.testing.expectEqual(@as(usize, 1), seen.calls);
++            try std.testing.expectEqualStrings("{\"path\":\"src/main.zig\",\"offset\":10}", seen.args);
++            try std.testing.expectEqualStrings("Let me check that file.", seen.content);
++            try std.testing.expectEqualStrings("tool_calls", seen.finish);
++            try std.testing.expect(std.mem.indexOf(u8, seen.content, "DSML") == null);
++        }
++
++        // (d): multi-invoke mix of offered + unoffered tools, and multiple unoffered tools
++        const mix_reply = try std.mem.concat(a, u8, &.{ "Running both.\n\n", try t.block(a, sp, &.{ lookup, mcp_read }) });
++        const mix_seen = try agree(a, mix_reply, bodies[0]);
++        try std.testing.expectEqual(@as(usize, 2), mix_seen.calls);
++        try std.testing.expectEqualStrings("{\"q\":\"hi\"}{\"path\":\"src/main.zig\",\"offset\":10}", mix_seen.args);
++        try std.testing.expectEqualStrings("Running both.", mix_seen.content);
++        try std.testing.expectEqualStrings("tool_calls", mix_seen.finish);
++
++        const multi_unoffered = try std.mem.concat(a, u8, &.{ "Step one.\n\n", try t.block(a, sp, &.{ mcp_read, mcp_write }) });
++        for (bodies[1..]) |body| {
++            const seen = try agree(a, multi_unoffered, body);
++            try std.testing.expectEqual(@as(usize, 2), seen.calls);
++            try std.testing.expectEqualStrings("{\"path\":\"src/main.zig\",\"offset\":10}{\"path\":\"out.txt\",\"content\":\"hello\"}", seen.args);
++            try std.testing.expectEqualStrings("Step one.", seen.content);
++            try std.testing.expectEqualStrings("tool_calls", seen.finish);
++        }
++
++        // parallel_tool_calls: false with omitted tools limits to 1 call whole and streamed
++        const single_no_tools = "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":2000,\"parallel_tool_calls\":false";
++        const capped = try agree(a, multi_unoffered, single_no_tools);
++        try std.testing.expectEqual(@as(usize, 1), capped.calls);
++        try std.testing.expectEqualStrings("{\"path\":\"src/main.zig\",\"offset\":10}", capped.args);
++        try std.testing.expectEqualStrings("Step one.", capped.content);
++        try std.testing.expectEqualStrings("tool_calls", capped.finish);
++    }
++
++    // (e) leading thinking + leading prose + unoffered DSML invoke with omitted tools
++    const sp_v41 = &spellings[1];
++    const thought_reply = try std.mem.concat(a, u8, &.{
++        "Need to inspect config.</think>\nI will read it.\n\n",
++        try t.block(a, sp_v41, &.{try t.invoke(a, sp_v41, "mcp_read", &.{.{ "path", true, "cfg.toml" }})}),
++    });
++    const think_body = "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":2000,\"chat_template_kwargs\":{\"enable_thinking\":true}";
++    const think_seen = try agree(a, thought_reply, think_body);
++    try std.testing.expectEqual(@as(usize, 1), think_seen.calls);
++    try std.testing.expectEqualStrings("{\"path\":\"cfg.toml\"}", think_seen.args);
++    try std.testing.expectEqualStrings("I will read it.", think_seen.content);
++    try std.testing.expectEqualStrings("tool_calls", think_seen.finish);
++
++    // (f) malformed/empty invoke, truncated tag at EOF, and casual DSML prose stay safe with omitted tools
++    const safe_cases = [_][]const u8{
++        "Plain prose mentioning <\u{ff5c}DSML\u{ff5c} calls> casually.",
++        "Truncated opener: <\u{ff5c}DSML\u{ff5c} calls>",
++        "Truncated invoke name: <\u{ff5c}DSML\u{ff5c} calls><\u{ff5c}DSML\u{ff5c} invoke name=\"mcp_re",
++        "Empty name:\n<\u{ff5c}DSML\u{ff5c} calls><\u{ff5c}DSML\u{ff5c} invoke name=\"\"></\u{ff5c}DSML\u{ff5c} invoke></\u{ff5c}DSML\u{ff5c} calls>",
++    };
++    for (safe_cases) |raw| {
++        const seen = try agree(a, raw, bodies[2]);
++        try std.testing.expectEqual(@as(usize, 0), seen.calls);
++        try std.testing.expectEqualStrings("stop", seen.finish);
++        try std.testing.expectEqualStrings(raw[0..@min(raw.len, seen.content.len)], seen.content);
++    }
++
++    // tool_choice "none" stays strictly suppressed even when tools is empty or omitted
++    const none_reply = try std.mem.concat(a, u8, &.{ "Answer only.\n", try t.block(a, sp_v41, &.{try t.invoke(a, sp_v41, "mcp_read", &.{.{ "path", true, "a" }})}) });
++    for ([_][]const u8{
++        try chatBody(a, "[]", ",\"tool_choice\":\"none\",\"max_tokens\":2000"),
++        "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"tool_choice\":\"none\",\"max_tokens\":2000",
++    }) |none_body| {
++        const seen = try both(a, none_reply, none_body, false);
++        for (seen) |res| {
++            try std.testing.expectEqual(@as(usize, 0), res.calls);
++            try std.testing.expectEqualStrings("stop", res.finish);
++            try std.testing.expectEqualStrings("Answer only.", std.mem.trimEnd(u8, res.content, " \t\r\n"));
++            try std.testing.expect(std.mem.indexOf(u8, res.content, "DSML") == null);
++        }
++    }
++}
++
++test "DSML unoffered regression: unclosed block, embedded XML DSML, single-call prose, and trailing newlines" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const sp = &spellings[1];
++    const offered_body = try chatBody(a, t.tools_text, ",\"max_tokens\":2000");
++    const empty_body = try chatBody(a, "[]", ",\"max_tokens\":2000");
++    const omitted_body = "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":2000";
++    const single_omitted = "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":2000,\"parallel_tool_calls\":false";
++    const single_empty = try chatBody(a, "[]", ",\"max_tokens\":2000,\"parallel_tool_calls\":false");
++
++    // Blocker 1: unoffered invoke closed without outer </|DSML| calls> emits 0 calls whole and streamed
++    const unclosed = try std.mem.concat(a, u8, &.{ sp.open, try t.invoke(a, sp, "mcp_read", &.{}) });
++    for ([_][]const u8{ offered_body, empty_body, omitted_body }) |body| {
++        const seen = try agree(a, unclosed, body);
++        try std.testing.expectEqual(@as(usize, 0), seen.calls);
++        try std.testing.expectEqualStrings("", seen.args);
++        try std.testing.expectEqualStrings("stop", seen.finish);
++    }
++
++    // Blocker 2: DSML inside literal XML <tool_call> parameter stays prose whole and streamed when tools omitted
++    const embedded = try std.mem.concat(a, u8, &.{
++        "<tool_call><function=d><parameter=x>",
++        try t.block(a, sp, &.{try t.invoke(a, sp, "mcp_read", &.{})}),
++        "</parameter></function></tool_call>",
++    });
++    for ([_][]const u8{ empty_body, omitted_body }) |body| {
++        const seen = try agree(a, embedded, body);
++        try std.testing.expectEqual(@as(usize, 0), seen.calls);
++        try std.testing.expectEqualStrings("", seen.args);
++        try std.testing.expectEqualStrings("stop", seen.finish);
++    }
++
++    // Blocker 3: literal <tool_call> prose after first DSML call is preserved under parallel_tool_calls: false
++    const after_literal = try std.mem.concat(a, u8, &.{
++        try t.block(a, sp, &.{try t.invoke(a, sp, "mcp_read", &.{.{ "p", true, "a" }})}),
++        "\nSee <tool_call>ok</tool_call>.",
++    });
++    for ([_][]const u8{ single_omitted, single_empty }) |body| {
++        const seen = try agree(a, after_literal, body);
++        try std.testing.expectEqual(@as(usize, 1), seen.calls);
++        try std.testing.expectEqualStrings("{\"p\":\"a\"}", seen.args);
++        try std.testing.expectEqualStrings("See <tool_call>ok</tool_call>.", seen.content);
++        try std.testing.expectEqualStrings("tool_calls", seen.finish);
++    }
++
++    // Blocker 4: ordinary no-tool SSE prose preserves trailing newlines under parallel_tool_calls: false and default
++    for ([_][]const u8{ "Plain answer.\n\n", "Line one\nLine two\n" }) |prose| {
++        for ([_][]const u8{ omitted_body, empty_body, single_omitted, single_empty }) |body| {
++            const seen = try agree(a, prose, body);
++            try std.testing.expectEqual(@as(usize, 0), seen.calls);
++            try std.testing.expectEqualStrings(prose, seen.content);
++            try std.testing.expectEqualStrings("stop", seen.finish);
++        }
++    }
++}
+diff --git a/zig/src/server/tool_dsml_stream.zig b/zig/src/server/tool_dsml_stream.zig
+index b02046b1..5adec8f5 100644
+--- a/zig/src/server/tool_dsml_stream.zig
++++ b/zig/src/server/tool_dsml_stream.zig
+@@ -88,7 +88,7 @@ fn invokes(s: anytype, text: []const u8) Next {
+     return if (open == .part or close == .part) .wait else .rejected;
+ }
+ 
+-/// An invoke's name: the bytes to the first quote, then ``>``; an offered name sends its header.
++/// An invoke's name: the bytes to the first quote, then ``>``; an offered name sends its header, unoffered waits for block close.
+ fn name(s: anytype, text: []const u8, out: *std.ArrayList(Value)) Allocator.Error!Next {
+     const d = &s.dsml;
+     const q = std.mem.indexOfScalarPos(u8, text, d.at, '"');
+@@ -101,6 +101,7 @@ fn name(s: anytype, text: []const u8, out: *std.ArrayList(Value)) Allocator.Erro
+     if (at + 1 >= text.len) return .wait;
+     if (text[at + 1] != '>') return .rejected;
+     const written = reply_text.pyStrip(text[d.from..at]);
++    if (written.len == 0) return .rejected;
+     d.name = s.known.get(try std.ascii.allocLowerString(s.a, written)) orelse return .rejected;
+     try s.begin(d.name, out);
+     d.sent += 1;
+diff --git a/zig/src/server/tool_dsml_stream_test.zig b/zig/src/server/tool_dsml_stream_test.zig
+index 4fdca256..a7b847ff 100644
+--- a/zig/src/server/tool_dsml_stream_test.zig
++++ b/zig/src/server/tool_dsml_stream_test.zig
+@@ -203,7 +203,8 @@ pub fn earlyBreaks(a: Allocator, sp: *const Spelling) ![]const []const u8 {
+     const q = "\" string=\"true\">";
+     var out: std.ArrayList([]const u8) = .empty;
+     for ([_][]const []const u8{
+-        &.{ sp.open, sp.invoke_open, "launch\">", sp.param_open, "q", q, "a", sp.param_close, sp.invoke_close, sp.close }, // not offered
++        &.{ sp.open, sp.invoke_open, "\">", sp.param_open, "q", q, "a", sp.param_close, sp.invoke_close, sp.close }, // empty name
++        &.{ sp.open, sp.invoke_open, "   \">", sp.param_open, "q", q, "a", sp.param_close, sp.invoke_close, sp.close }, // whitespace-only name
+         &.{ sp.open, "x", sp.invoke_open, "lookup\">", sp.invoke_close, sp.close }, // text before the invoke
+         &.{ sp.open, sp.invoke_open, "lookup\" >", sp.invoke_close, sp.close }, // the name's quote without >
+         &.{ sp.open, "\n", sp.close }, // no invoke
+@@ -281,7 +282,7 @@ test "a DSML block that breaks after a header went out: the whole reply keeps it
+     const cases = [_]struct { []const u8, []const u8 }{
+         .{ try std.mem.concat(a, u8, &.{ head, "n\" string=\"yes\">3", sp.param_close, sp.invoke_close, sp.close }), "{\"q\":\"a\"" },
+         .{ try std.mem.concat(a, u8, &.{ head, "n\" string=\"false\">{oops", sp.param_close, sp.invoke_close, sp.close }), "{\"q\":\"a\",\"n\":" },
+-        .{ try std.mem.concat(a, u8, &.{ head, "n\" string=\"true\">b", sp.param_close, sp.invoke_close, sp.invoke_open, "launch\">", sp.invoke_close, sp.close }), "{\"q\":\"a\",\"n\":\"b\"}" },
++        .{ try std.mem.concat(a, u8, &.{ head, "n\" string=\"true\">b", sp.param_close, sp.invoke_close, sp.invoke_open, "\">", sp.invoke_close, sp.close }), "{\"q\":\"a\",\"n\":\"b\"}" },
+     };
+     for (cases) |case| {
+         try std.testing.expect((try tool_parse.parse(a, case[0], tools, null)).calls == null);
+@@ -351,3 +352,135 @@ test "a cut DSML value replays from the stream; a cut before the invoke name mak
+         try std.testing.expectEqualStrings(case[1], try joined(a, out.items));
+     }
+ }
++
++test "unoffered DSML tool calls stream across every byte and UTF-8 boundary, with or without offered tools" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const offered = try toolsOf(a);
++    const empty: []const Value = &.{};
++    for (spellings) |*sp| {
++        const unoffered_one = try invoke(a, sp, "mcp_read", &.{
++            .{ "path", true, "docs/\u{4e2d}\u{6587}.md" },
++            .{ "limit", false, "42" },
++        });
++        const unoffered_two = try invoke(a, sp, "mcp_write", &.{
++            .{ "path", true, "out.txt" },
++            .{ "body", true, "line 1\n\"quoted\" <\u{ff5c}DSML\u{ff5c}" },
++        });
++        const offered_one = try invoke(a, sp, " LOOKUP ", &.{.{ "q", true, "offered" }});
++        const cases = [_]struct {
++            tools: []const Value,
++            text: []const u8,
++            want_names: []const u8,
++            want_args: []const u8,
++        }{
++            // (b) tools[] provided, single unoffered tool
++            .{
++                .tools = offered,
++                .text = try block(a, sp, &.{unoffered_one}),
++                .want_names = "mcp_read ",
++                .want_args = "{\"path\":\"docs/\u{4e2d}\u{6587}.md\",\"limit\":42}",
++            },
++            // (c) empty tools[], single unoffered tool
++            .{
++                .tools = empty,
++                .text = try block(a, sp, &.{unoffered_one}),
++                .want_names = "mcp_read ",
++                .want_args = "{\"path\":\"docs/\u{4e2d}\u{6587}.md\",\"limit\":42}",
++            },
++            // (d) multi-invoke: offered + unoffered (canonicalized offered name + literal unoffered name)
++            .{
++                .tools = offered,
++                .text = try block(a, sp, &.{ offered_one, unoffered_one }),
++                .want_names = "lookup mcp_read ",
++                .want_args = "{\"q\":\"offered\"}{\"path\":\"docs/\u{4e2d}\u{6587}.md\",\"limit\":42}",
++            },
++            // (d) multi-invoke: multiple unoffered tools without offered tools[]
++            .{
++                .tools = empty,
++                .text = try block(a, sp, &.{ unoffered_one, unoffered_two }),
++                .want_names = "mcp_read mcp_write ",
++                .want_args = "{\"path\":\"docs/\u{4e2d}\u{6587}.md\",\"limit\":42}{\"path\":\"out.txt\",\"body\":\"line 1\\n\\\"quoted\\\" <\u{ff5c}DSML\u{ff5c}\"}",
++            },
++        };
++        for (cases) |c| {
++            const want = try whole(a, c.tools, c.text);
++            try std.testing.expectEqualStrings(c.want_names, want.names);
++            try std.testing.expectEqualStrings(c.want_args, want.args);
++            // 1-byte streaming (splits every multibyte U+FF5C `｜`, tag name, attribute, and value)
++            const one = try bytewise(a, c.tools, c.text);
++            try std.testing.expectEqualStrings(c.want_names, try names(a, one));
++            try std.testing.expectEqualStrings(c.want_args, try joined(a, one));
++            // Explicit split inside multibyte U+FF5C (first 2 bytes of 3-byte 0xEF 0xBD 0x9C), mid-tag-name, and mid-value
++            const bar_pos = std.mem.indexOf(u8, c.text, "\u{ff5c}").?;
++            const name_pos = std.mem.indexOf(u8, c.text, "mcp_read").? + 4;
++            const val_pos = std.mem.indexOf(u8, c.text, "docs/").? + 5;
++            const split_deltas = try streamed(a, c.tools, &.{
++                c.text[0 .. bar_pos + 1],
++                c.text[0 .. bar_pos + 2],
++                c.text[0..name_pos],
++                c.text[0..val_pos],
++                c.text,
++            });
++            try std.testing.expectEqualStrings(c.want_names, try names(a, split_deltas));
++            try std.testing.expectEqualStrings(c.want_args, try joined(a, split_deltas));
++        }
++    }
++}
++
++test "unoffered DSML invoke without outer block close emits zero deltas and embedded DSML inside XML tool_call stays prose" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const offered = try toolsOf(a);
++    const empty: []const Value = &.{};
++    for (spellings) |*sp| {
++        const unoffered_empty = try invoke(a, sp, "mcp_read", &.{});
++        const unoffered_param = try invoke(a, sp, "mcp_read", &.{.{ "path", true, "a" }});
++        const offered_call = try invoke(a, sp, "lookup", &.{.{ "q", true, "hi" }});
++
++        // Blocker 1: unoffered invoke closed without outer block closer must emit zero deltas
++        for ([_][]const u8{
++            try std.mem.concat(a, u8, &.{ sp.open, unoffered_empty }),
++            try std.mem.concat(a, u8, &.{ sp.open, unoffered_param }),
++        }) |unclosed| {
++            for ([_][]const Value{ offered, empty }) |tools| {
++                try std.testing.expect((try tool_parse.parse(a, unclosed, tools, null)).calls == null);
++                try std.testing.expectEqual(@as(usize, 0), (try bytewise(a, tools, unclosed)).len);
++            }
++        }
++
++        // Mixed block without outer closer: offered invoke streams, trailing unoffered invoke does not emit orphaned call
++        const mixed_unclosed = try std.mem.concat(a, u8, &.{ sp.open, offered_call, unoffered_empty });
++        try std.testing.expect((try tool_parse.parse(a, mixed_unclosed, offered, null)).calls == null);
++        const mixed_deltas = try bytewise(a, offered, mixed_unclosed);
++        try std.testing.expectEqualStrings("lookup ", try names(a, mixed_deltas));
++        try std.testing.expectEqualStrings("{\"q\":\"hi\"}", try joined(a, mixed_deltas));
++
++        // Blocker 2: DSML embedded inside a literal XML <tool_call> parameter is not streamed when tools is omitted
++        const inner_dsml = try block(a, sp, &.{unoffered_param});
++        const embedded_xml = try std.mem.concat(a, u8, &.{
++            "<tool_call><function=demo><parameter=doc>",
++            inner_dsml,
++            "</parameter></function></tool_call>",
++        });
++        try std.testing.expect((try tool_parse.parse(a, embedded_xml, empty, null)).calls == null);
++        try std.testing.expectEqual(@as(usize, 0), (try bytewise(a, empty, embedded_xml)).len);
++
++        // Real DSML call followed by literal XML <tool_call> containing embedded DSML emits only the real call
++        const real_then_embedded = try std.mem.concat(a, u8, &.{
++            try block(a, sp, &.{unoffered_empty}),
++            "\n",
++            "<tool_call><function=demo><parameter=doc>",
++            try block(a, sp, &.{try invoke(a, sp, "mcp_write", &.{.{ "path", true, "b" }})}),
++            "</parameter></function></tool_call>",
++        });
++        const want = try whole(a, empty, real_then_embedded);
++        try std.testing.expectEqualStrings("mcp_read ", want.names);
++        try std.testing.expectEqualStrings("{}", want.args);
++        const got = try bytewise(a, empty, real_then_embedded);
++        try std.testing.expectEqualStrings("mcp_read ", try names(a, got));
++        try std.testing.expectEqualStrings("{}", try joined(a, got));
++    }
++}
+diff --git a/zig/src/server/tool_parse.zig b/zig/src/server/tool_parse.zig
+index fbc1fdb1..0ea25f85 100644
+--- a/zig/src/server/tool_parse.zig
++++ b/zig/src/server/tool_parse.zig
+@@ -123,7 +123,7 @@ pub fn parseEnvelopes(a: Allocator, text: []const u8, tools: []const Value, max_
+     return parseMode(a, text, tools, max_calls, false);
+ }
+ fn parseMode(a: Allocator, text: []const u8, tools: []const Value, max_calls: ?usize, allow_bare: bool) Allocator.Error!Parsed {
+-    if (tools.len == 0) return .{ .content = text, .calls = null };
++    if (tools.len == 0 and tool_dsml.findOpen(text, 0) == null) return .{ .content = text, .calls = null };
+     var known: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
+     for (tools) |tool| {
+         const name = try tool_specs.toolName(a, tool);
+@@ -131,7 +131,7 @@ fn parseMode(a: Allocator, text: []const u8, tools: []const Value, max_calls: ?u
+     }
+     const custom = try tool_custom.names(a, tools);
+     const functions = try tool_custom.functions(a, tools);
+-    if (allow_bare) if (try bareCalls(a, text, &known, max_calls, custom, functions)) |calls| return .{ .content = "", .calls = calls };
++    if (allow_bare and tools.len > 0) if (try bareCalls(a, text, &known, max_calls, custom, functions)) |calls| return .{ .content = "", .calls = calls };
+     const schemas = try tool_params.schemas(a, tools);
+     const envs = try envelopes(a, text);
+     if (envs.len == 0) return .{ .content = text, .calls = null };
+@@ -149,9 +149,14 @@ fn parseMode(a: Allocator, text: []const u8, tools: []const Value, max_calls: ?u
+             try residue.appendSlice(a, text[env.start..env.end]);
+             continue;
+         }
++        const dsml_block = tool_dsml.whole(env.payload);
++        if (dsml_block == null and tools.len == 0) {
++            try residue.appendSlice(a, text[env.start..env.end]);
++            continue;
++        }
+         if (max_calls) |m| if (calls.items.len >= m) continue;
+         const parsed: ?[]Call = blk: {
+-            if (tool_dsml.whole(env.payload)) |b| {
++            if (dsml_block) |b| {
+                 break :blk tool_dsml.calls(a, b.inner, b.spelling) catch |e| switch (e) {
+                     error.OutOfMemory => return error.OutOfMemory,
+                     error.Invalid => null,
+@@ -176,6 +181,10 @@ fn parseMode(a: Allocator, text: []const u8, tools: []const Value, max_calls: ?u
+             for (list) |c| {
+                 const offered = try callName(a, c, &known);
+                 if (offered == null) {
++                    if (dsml_block != null) {
++                        if (strip(c.name).len == 0) malformed_custom = true;
++                        continue;
++                    }
+                     unoffered = true;
+                     try keepName(a, &kept_names, strip(c.name));
+                 } else if (tool_custom.isCustom(custom, offered.?) and c.arguments != .string and !tool_custom.isCustom(functions, offered.?)) malformed_custom = true;
+@@ -184,19 +193,24 @@ fn parseMode(a: Allocator, text: []const u8, tools: []const Value, max_calls: ?u
+         };
+         if (reject != .none) {
+             try residue.appendSlice(a, text[env.start..env.end]);
+-            rejected += 1;
+-            if (reject == .unoffered) kept_unoffered += 1 else kept_malformed += 1;
++            if (tools.len > 0) {
++                rejected += 1;
++                if (reject == .unoffered) kept_unoffered += 1 else kept_malformed += 1;
++            }
+             continue;
+         }
+         for (parsed.?) |c| {
+             if (max_calls != null and calls.items.len >= max_calls.?) continue;
+             if (!tool_params.finiteDecoded(c.arguments)) {
+                 try residue.appendSlice(a, text[env.start..env.end]);
+-                rejected += 1;
+-                kept_malformed += 1;
++                if (tools.len > 0) {
++                    rejected += 1;
++                    kept_malformed += 1;
++                }
+                 continue :next_envelope;
+             }
+-            try calls.append(a, try tool_custom.openaiCall(a, (try callName(a, c, &known)).?, c.arguments, custom));
++            const resolved = (try callName(a, c, &known)) orelse strip(c.name);
++            try calls.append(a, try tool_custom.openaiCall(a, resolved, c.arguments, custom));
+         }
+     }
+     try residue.appendSlice(a, text[cursor..]);
+diff --git a/zig/src/server/tool_stream.zig b/zig/src/server/tool_stream.zig
+index b721b566..ab00d929 100644
+--- a/zig/src/server/tool_stream.zig
++++ b/zig/src/server/tool_stream.zig
+@@ -74,6 +74,8 @@ pub const Streamer = struct {
+     tools: []const Value,
+     dsml_start: ?usize = null,
+     dsml_close: []const u8 = "", // the closer of the open DSML block's spelling
++    dsml_sp: *const tool_dsml.Spelling = &tool_dsml.spellings[0],
++    dsml_sent: usize = 0, // invokes already streamed from this DSML block before fallback
+     dsml_searched: usize = 0,
+     dsml_seen: bool = false,
+     buffered_start: usize = 0,
+@@ -151,7 +153,7 @@ pub const Streamer = struct {
+             const rest = text[@min(s.pos, text.len)..];
+             switch (s.state) {
+                 .outside => {
+-                    if (s.pos == 0) {
++                    if (s.pos == 0 and s.tools.len > 0) {
+                         const trimmed = reply_text.pyStrip(text);
+                         if (trimmed.len > 0 and (trimmed[0] == '{' or trimmed[0] == '[' or
+                             std.mem.startsWith(u8, trimmed, "```")))
+@@ -162,15 +164,21 @@ pub const Streamer = struct {
+                     }
+                     if (s.dsml_start) |start| {
+                         const from = @max(s.pos, s.dsml_searched -| (s.dsml_close.len - 1));
+-                        const end = reply_text.findTag(text, from, s.dsml_close) orelse {
++                        if (reply_text.findTag(text, from, s.dsml_close) == null) {
++                            s.dsml_searched = text.len;
++                            return;
++                        }
++                        const end = tool_dsml.blockEnd(text, .{ .at = start, .spelling = s.dsml_sp }) orelse {
+                             s.dsml_searched = text.len;
+                             return;
+                         };
+-                        s.pos = end + s.dsml_close.len;
++                        s.pos = end;
+                         s.searched = s.pos;
+                         s.dsml_start = null;
++                        const skip = s.dsml_sent;
++                        s.dsml_sent = 0;
+                         const parsed = try tool_parse.parse(s.a, text[start..s.pos], s.tools, null);
+-                        if (parsed.calls) |calls| try s.emitCalls(calls, out);
++                        if (parsed.calls) |calls| if (calls.len > skip) try s.emitCalls(calls[skip..], out);
+                     }
+                     s.code.jumpTo(s.pos);
+                     if (text.len < s.searched) s.searched = s.pos;
+@@ -195,20 +203,28 @@ pub const Streamer = struct {
+                             s.state = .dsml;
+                             break;
+                         }
+-                        const mm = tool_minimax.open[1..];
+-                        if (start > 0 and text[start - 1] == ']' and std.mem.startsWith(u8, text[start..], mm)) {
+-                            s.buffered_start = start - 1;
+-                            s.pos = start + mm.len;
+-                            s.state = .minimax;
+-                            break;
+-                        }
+-                        if (start > 0 and text[start - 1] == ']' and text[start..].len < mm.len and std.mem.startsWith(u8, mm, text[start..])) {
+-                            s.searched = start;
+-                            return;
++                        if (s.tools.len > 0) {
++                            const mm = tool_minimax.open[1..];
++                            if (start > 0 and text[start - 1] == ']' and std.mem.startsWith(u8, text[start..], mm)) {
++                                s.buffered_start = start - 1;
++                                s.pos = start + mm.len;
++                                s.state = .minimax;
++                                break;
++                            }
++                            if (start > 0 and text[start - 1] == ']' and text[start..].len < mm.len and std.mem.startsWith(u8, mm, text[start..])) {
++                                s.searched = start;
++                                return;
++                            }
+                         }
+-                        if (std.mem.startsWith(u8, text[start..], "<tool_call>")) {
++                        if (std.ascii.startsWithIgnoreCase(text[start..], "<tool_call>")) {
+                             s.buffered_start = start;
+                             s.pos = start + "<tool_call>".len;
++                            if (s.tools.len == 0 or !std.mem.startsWith(u8, text[start..], "<tool_call>")) {
++                                s.buffered_close = "</tool_call>";
++                                s.dsml_searched = s.pos;
++                                if (!s.giveUp()) return;
++                                break;
++                            }
+                             s.glm = .{ .base = s.pos, .scan = s.pos, .closer = .{ .at = s.pos } };
+                             s.state = .call;
+                             break;
+@@ -499,6 +515,8 @@ pub const Streamer = struct {
+             .rejected => {
+                 s.dsml_start = s.dsml.start;
+                 s.dsml_close = s.dsml.sp.close;
++                s.dsml_sp = s.dsml.sp;
++                s.dsml_sent = s.dsml.sent;
+                 s.pos = s.dsml.start + s.dsml.sp.open.len;
+                 s.dsml_searched = s.pos;
+                 s.state = .outside;
+@@ -542,6 +560,7 @@ pub const Streamer = struct {
+ 
+ /// ``reply_text.cutProse`` that keeps a closed envelope the tools reject, as finished prose does.
+ pub fn cutProse(a: Allocator, content: []const u8, tools: []const Value) Allocator.Error![]const u8 {
++    if (tools.len == 0) return reply_text.cutDsmlProse(a, content);
+     const start = tool_parse.openCall(content) orelse return reply_text.cutProse(a, content);
+     const kept = reply_text.pyStrip((try tool_parse.parseEnvelopes(a, content[0..start], tools, null)).content);
+     if (kept.len == 0) return "";
+@@ -556,6 +575,13 @@ pub fn endProse(a: Allocator, content: []const u8, text: []const u8, tools: []co
+     return if (cut) cutProse(a, content, tools) else reply_text.finishedProse(a, content);
+ }
+ 
++/// DSML-only streamed reply final prose for chat requests without offered tools.
++pub fn endDsmlProse(a: Allocator, content: []const u8, text: []const u8, reason: []const u8, single: bool) Allocator.Error![]const u8 {
++    if (single) return reply_text.finishedDsmlProse(a, content);
++    const cut = std.mem.eql(u8, reason, "length") and (try cutCalls(a, text, &.{})) != null;
++    return if (cut) reply_text.cutDsmlProse(a, content) else reply_text.finishedDsmlProse(a, content);
++}
++
+ /// A reply max_tokens cut inside a call: the calls its stream sent, the cut one included; null when none was left open.
+ pub fn cutCalls(a: Allocator, text: []const u8, tools: []const Value) Allocator.Error!?[]Value {
+     var s: Streamer = try .init(a, tools);
+@@ -564,7 +590,10 @@ pub fn cutCalls(a: Allocator, text: []const u8, tools: []const Value) Allocator.
+     // Canonical JSON recovery reparses earlier calls and preserves null refusal.
+     if (s.state == .glm and tool_glm_stream.isJsonStage(s.glm.stage)) return try tool_json_cut.cutCalls(a, text, tools);
+     // GLM and JSON envelopes stream no call before they close
+-    if (!s.open()) return (try tool_glm_cut.cutCalls(a, text, tools)) orelse try tool_json_cut.cutCalls(a, text, tools);
++    if (!s.open()) {
++        if (tools.len == 0) return null;
++        return (try tool_glm_cut.cutCalls(a, text, tools)) orelse try tool_json_cut.cutCalls(a, text, tools);
++    }
+     const Call = struct { id: []const u8 = "", name: []const u8 = "", args: std.ArrayList(u8) = .empty };
+     const built = try a.alloc(Call, @intCast(s.index + 1));
+     for (built) |*c| c.* = .{};
+-- 
+2.53.0
+

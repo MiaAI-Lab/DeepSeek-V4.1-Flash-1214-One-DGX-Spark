@@ -363,9 +363,10 @@ class Server:
     # ------------------------------------------------------------------ streaming
     def stream(self, messages: list, max_tokens: int = 64, cancel_after: float = None,
                cancel_on_first: bool = False, cancel: threading.Event = None, first: threading.Event = None,
-               keep_text: bool = False) -> dict:
+               keep_text: bool = False, first_content_only: bool = False) -> dict:
         """A streamed request. cancel_after closes the connection that many seconds after sending, cancel when that
-        event is set (the server sees a client that left); first is set at the first content token. Returns a row with
+        event is set (the server sees a client that left). Set first at the first content token. By default, also
+        wake waiters on early exit. With first_content_only the caller must handle completion separately. Return
         ttft, the worst inter-token gap, the gap times, and cancelled=True when it was cut before its end."""
         u = urllib.parse.urlsplit(self.url)
         cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
@@ -442,7 +443,7 @@ class Server:
                 row["error"] = f"{type(e).__name__}: {e}"
         finally:
             done.set()
-            if first is not None:
+            if first is not None and not first_content_only:
                 first.set()          # never leave a waiter hanging on a stream that failed early
             if timer:
                 timer.cancel()

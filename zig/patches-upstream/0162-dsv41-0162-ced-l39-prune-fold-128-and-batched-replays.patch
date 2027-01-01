@@ -1,0 +1,1065 @@
+From 0167a40a56d89f8820edc4c288589c04bbd0afa5 Mon Sep 17 00:00:00 2001
+From: perf-porter <perf-porter@local>
+Date: Fri, 1 Jan 2027 00:44:36 +0200
+Subject: [PATCH] dsv41: 0162 Layer-39 CED decoder replay pruning, 128-row
+ CED_FOLD, and batched folded replays (2x 0171+0177+0179)
+
+
+diff --git a/zig/src/families/deepseek_v41/aot_needs.zig b/zig/src/families/deepseek_v41/aot_needs.zig
+index d797d2d70d..f79f9703c2 100644
+--- a/zig/src/families/deepseek_v41/aot_needs.zig
++++ b/zig/src/families/deepseek_v41/aot_needs.zig
+@@ -517,6 +517,23 @@ fn prompts(gpa: std.mem.Allocator, a: std.mem.Allocator, n: *Needs, cfg: *const
+                 try run(n, cfg, w, sv.o, dec, .decoder, &.{ .{ .slot = 0, .start = 0, .n = k }, .{ .slot = 1, .start = 0, .n = ced.keep } });
+                 try run(n, cfg, w, sv.o, dec, .decoder, &.{ .{ .slot = 0, .start = 0, .n = ced.keep }, .{ .slot = 1, .start = 0, .n = k } });
+             }
++            // 0171: 3-slot and 4-slot replay runs (total crosses pf_rows=256 and covers all mod-16 residues).
++            if (sv.slots >= 3) {
++                k = 33;
++                while (k <= 48) : (k += 1) {
++                    try run(n, cfg, w, sv.o, dec, .decoder, &.{ .{ .slot = 0, .start = 0, .n = 33 }, .{ .slot = 1, .start = 0, .n = 33 }, .{ .slot = 2, .start = 0, .n = k } });
++                    try run(n, cfg, w, sv.o, dec, .decoder, &.{ .{ .slot = 0, .start = 0, .n = ced.keep }, .{ .slot = 1, .start = 0, .n = ced.keep }, .{ .slot = 2, .start = 0, .n = k } });
++                }
++                try run(n, cfg, w, sv.o, dec, .decoder, &.{ .{ .slot = 0, .start = 0, .n = ced.keep }, .{ .slot = 1, .start = 0, .n = ced.keep }, .{ .slot = 2, .start = 0, .n = ced.keep } });
++            }
++            if (sv.slots >= 4) {
++                k = 33;
++                while (k <= 48) : (k += 1) {
++                    try run(n, cfg, w, sv.o, dec, .decoder, &.{ .{ .slot = 0, .start = 0, .n = 33 }, .{ .slot = 1, .start = 0, .n = 33 }, .{ .slot = 2, .start = 0, .n = 33 }, .{ .slot = 3, .start = 0, .n = k } });
++                    try run(n, cfg, w, sv.o, dec, .decoder, &.{ .{ .slot = 0, .start = 0, .n = ced.keep }, .{ .slot = 1, .start = 0, .n = ced.keep }, .{ .slot = 2, .start = 0, .n = ced.keep }, .{ .slot = 3, .start = 0, .n = k } });
++                }
++                try run(n, cfg, w, sv.o, dec, .decoder, &.{ .{ .slot = 0, .start = 0, .n = ced.keep }, .{ .slot = 1, .start = 0, .n = ced.keep }, .{ .slot = 2, .start = 0, .n = ced.keep }, .{ .slot = 3, .start = 0, .n = ced.keep } });
++            }
+             for ([_]bool{ false, true }) |first| {
+                 const mc: MultiCtx = .{ .c = c, .first = first };
+                 try scan(n, .{ .ctx = &mc, .emit = tailsAt }, ced.keep, sv.o.limit - 1);
+diff --git a/zig/src/families/deepseek_v41/block_prefill.zig b/zig/src/families/deepseek_v41/block_prefill.zig
+index 395134aed6..586cc9c0ec 100644
+--- a/zig/src/families/deepseek_v41/block_prefill.zig
++++ b/zig/src/families/deepseek_v41/block_prefill.zig
+@@ -242,6 +242,8 @@ pub const Seg = struct {
+     pub const finish = block_prefill_mhc.finish;
+     pub const postOnly = block_prefill_mhc.postOnly;
+     pub const final = block_prefill_mhc.final;
++    pub const finalLastRow = block_prefill_mhc.finalLastRow;
++    pub const finalLastRows = block_prefill_mhc.finalLastRows;
+     pub const pos = block_prefill_attn.pos;
+     pub const swa = block_prefill_attn.swa;
+     pub const indexKeys = block_prefill_attn.indexKeys;
+@@ -257,6 +259,7 @@ pub const Seg = struct {
+     pub const blockPos = block_prefill_attn.blockPos;
+     pub const compProj = block_prefill_attn.compProj;
+     pub const encoderEnd = block_prefill_attn.encoderEnd;
++    pub const decoderEnd = block_prefill_attn.decoderEnd;
+     pub const attention = block_prefill_attn.attention;
+     pub const core = block_prefill_attn.core;
+ 
+@@ -347,6 +350,22 @@ pub const Seg = struct {
+             } else try s.site(L, "hc_attn", .boundary);
+             // CED's encoder pass stops at the decoder's first layer once its site and compressor ran (`upto`)
+             if (s.part == .encoder and i + 1 == layers.len) return s.encoderEnd(L);
++            // 0163 (2x 0171): CED decoder replay final reuse-only layer (L39): hc_attn wrote w.taps[2] and w.out;
++            // only L39's SWA ring is read afterward, so skip wq_b/attn/wo/exchange/ffn/moe/exchange.
++            if (s.part == .decoder and !head and !e.o.trace and !e.o.front_stage and
++                i + 1 == layers.len and e.cfg.mode(L) == .reuse and decoderPruneEnabled())
++            {
++                const W: i64 = e.cfg.window;
++                const ring_ok = if (s.multi) |segs| blk: {
++                    for (segs) |sp| if (sp.n + W - 1 > 2 * W) break :blk false;
++                    break :blk true;
++                } else !s.staged;
++                if (ring_ok) {
++                    try s.decoderEnd(L);
++                    s.unpend();
++                    return;
++                }
++            }
+             try s.attention(L);
+             if (s.short) try e.prefetchF(L);
+             // TF_DSV41_PF_OVERLAP: the partial went out a piece at a time behind its producer
+@@ -364,9 +383,11 @@ pub const Seg = struct {
+                 try e.glue("trace", &.{ y, .{ .i = L } });
+             }
+         }
+-        if (head)
+-            try s.final()
+-        else if (s.part == .decoder and e.o.front_stage)
++        if (head) {
++            if (s.part == .decoder) {
++                if (s.multi != null) try s.finalLastRows() else try s.finalLastRow();
++            } else try s.final();
++        } else if (s.part == .decoder and e.o.front_stage)
+             try s.postOnly(try e.buf("w.x0", .{}, .bf16, &.{ n, 4 * D }));
+         s.unpend();
+     }
+@@ -386,6 +407,14 @@ pub const Seg = struct {
+     }
+ };
+ 
++/// 0163 (2x 0171): toggleable Layer-39 CED decoder replay pruning (default on; TF_DSV41_L39_PRUNE=0 disables).
++fn decoderPruneEnabled() bool {
++    const raw = std.c.getenv("TF_DSV41_L39_PRUNE") orelse return true;
++    const s = std.mem.span(raw);
++    if (s.len == 0) return true;
++    return !(std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "off"));
++}
++
+ /// The CED stash glue's tensors: the run's streams, normed input and coefficients, then the ring's roles.
+ pub fn stashArgs(e: *E) ![10]Arg {
+     const D: i64 = e.cfg.hidden;
+@@ -412,12 +441,14 @@ fn stageRows(e: *const E) i64 {
+ }
+ 
+ pub const emitMulti = block_prefill_emit.emitMulti;
++pub const emitMultiHead = block_prefill_emit.emitMultiHead;
+ pub const planRuns = block_prefill_emit.planRuns;
+ 
+ /// A prefill program's part: a whole segment, or one of CED replay's passes (ced.zig).
+ pub const Part = enum { whole, encoder, decoder };
+ 
+ pub const emitReplay = block_prefill_emit.emitReplay;
++pub const emitReplayHead = block_prefill_emit.emitReplayHead;
+ pub const emitPrefill = block_prefill_emit.emitPrefill;
+ pub const tbo_min = block_prefill_emit.tbo_min;
+ pub const own_scratch = block_prefill_emit.own_scratch;
+diff --git a/zig/src/families/deepseek_v41/block_prefill_attn.zig b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+index 6c09a34849..39cb448b69 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_attn.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+@@ -168,6 +168,46 @@ pub fn encoderEnd(s: *Seg, L: u32) !void {
+     try s.leave(total);
+ }
+ 
++/// 0163 (2x 0171): CED decoder replay final reuse-only layer (Layer 39): only w.taps[2] (written by hc_attn)
++/// and Layer 39's SWA ring (written here) are read afterward; skips wq_b/rope/fused/wo/exchange/ffn/moe/exchange.
++pub fn decoderEnd(s: *Seg, L: u32) !void {
++    const e = s.e;
++    const n = e.n;
++    const D: i64 = e.cfg.hidden;
++    const hd: i64 = e.cfg.head_dim;
++    const x = try e.buf("w.out", .{}, .bf16, &.{ n, D });
++    const qa = try e.buf("L.qa", .{}, .bf16, &.{ n, e.cfg.q_lora });
++    const kva = try e.buf("L.kva", .{}, .bf16, &.{ n, hd });
++    try s.proj(try e.fmt("L{d}.attn.wq_a", .{L}), .lanes, x, D, e.cfg.q_lora, qa);
++    try s.proj(try e.fmt("L{d}.attn.wkv", .{L}), .lanes, x, D, hd, kva);
++    const qn = try e.buf("L.qn", .{}, .bf16, &.{ n, e.cfg.q_lora });
++    const kv = try e.buf("L.kv", .{}, .bf16, &.{ n, hd });
++    // Join any deferred mHC coef/proj_coef side stream (short <=16-row tails under COEF_LATE / 0059).
++    @import("block_moe.zig").awaitCoefs(e);
++    try e.triton("_rms2", .{ n, 2, 1 }, &.{
++        .{ .name = "XA", .arg = qa },                                                             .{ .name = "xa_rs", .arg = .{ .i = e.cfg.q_lora } },
++        .{ .name = "WA", .arg = try e.weight("L{d}.attn.q_norm", .{L}, .f32, &.{e.cfg.q_lora}) }, .{ .name = "OA", .arg = qn },
++        .{ .name = "oa_rs", .arg = .{ .i = e.cfg.q_lora } },                                      .{ .name = "KA", .arg = .{ .i = e.cfg.q_lora } },
++        .{ .name = "inv_ka", .arg = .{ .f = 1.0 / @as(f64, @floatFromInt(e.cfg.q_lora)) } },      .{ .name = "XB", .arg = kva },
++        .{ .name = "xb_rs", .arg = .{ .i = hd } },                                                .{ .name = "WB", .arg = try e.weight("L{d}.attn.kv_norm", .{L}, .f32, &.{hd}) },
++        .{ .name = "OB", .arg = kv },                                                             .{ .name = "ob_rs", .arg = .{ .i = hd } },
++        .{ .name = "KB", .arg = .{ .i = hd } },                                                   .{ .name = "inv_kb", .arg = .{ .f = 1.0 / @as(f64, @floatFromInt(hd)) } },
++        .{ .name = "eps", .arg = .{ .f = E.dec(e.cfg.eps) } },                                    .{ .name = "BK", .arg = .{ .i = 512 } },
++        .{ .name = "NARROW", .arg = .{ .b = true } },                                             .{ .name = "PDL", .arg = .{ .b = false } },
++    });
++    if (s.multi) |segs| {
++        for (segs, 0..) |sp, j| {
++            try s.enter(sp, j);
++            const rows = try s.swa(L);
++            try s.kvStore(try rowsOf(e, kv, .bf16, e.row0, e.n, hd), rows, 0);
++        }
++        try s.leave(n);
++    } else {
++        const rows = try s.swa(L);
++        try s.kvStore(kv, rows, 0);
++    }
++}
++
+ pub fn attention(s: *Seg, L: u32) !void {
+     const e = s.e;
+     const n = e.n;
+diff --git a/zig/src/families/deepseek_v41/block_prefill_emit.zig b/zig/src/families/deepseek_v41/block_prefill_emit.zig
+index b8d29d2299..272de8d93d 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_emit.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_emit.zig
+@@ -22,6 +22,15 @@ fn rowsCap(o: block.Options) i64 {
+ 
+ /// Several slots' prompt segments or CED decoder replays in one run; each segment's CSA2 steps on its own slot.
+ pub fn emitMulti(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, layers: []const u32, spans_in: []const Span, part: Part) ![]calls.Call {
++    return emitMultiWith(a, cfg, w, o, layers, spans_in, part, false);
++}
++
++/// 0179: Batched folded CED decoder replays with per-slot final norm + batched head -> w.logits [spans.len, V].
++pub fn emitMultiHead(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, layers: []const u32, spans_in: []const Span) ![]calls.Call {
++    return emitMultiWith(a, cfg, w, o, layers, spans_in, .decoder, true);
++}
++
++fn emitMultiWith(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, layers: []const u32, spans_in: []const Span, part: Part, head: bool) ![]calls.Call {
+     if (spans_in.len == 0 or o.image_rows != 0) return error.Unsupported;
+     if (o.pool) |pl| if (pl.split) return error.Unsupported; // split KV's exchanges: one segment a run
+     const spans = try a.dupe(Span, spans_in);
+@@ -40,7 +49,7 @@ pub fn emitMulti(a: std.mem.Allocator, cfg: *const Config, w: *const block.Width
+     var e: E = .{ .a = a, .cfg = cfg, .w = w, .o = o, .n = total, .start = spans[0].start };
+     var s: Seg = .{ .e = &e, .staged = false, .ring = 0, .part = part, .multi = spans };
+     s.setRing();
+-    try s.run(layers, false);
++    try s.run(layers, head);
+     return e.out.items;
+ }
+ 
+@@ -65,6 +74,11 @@ pub fn planRuns(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths
+             for (tails[0..k], 0..) |*t, i| t.* = .{ .slot = @intCast(i), .start = 0, .n = ced.keep };
+             if (emitMulti(a, cfg, w, o, d, tails[0..k], .decoder)) |cs| try out.append(a, cs) else |e| if (e != error.Unsupported) return e;
+         }
++        const kh: usize = @intCast(@min(16, @divFloor(rows, ced.ring)));
++        if (kh >= 2) {
++            for (tails[0..kh], 0..) |*t, i| t.* = .{ .slot = @intCast(i), .start = 0, .n = ced.ring };
++            if (emitMultiHead(a, cfg, w, o, d, tails[0..kh])) |cs| try out.append(a, cs) else |e| if (e != error.Unsupported) return e;
++        }
+     }
+     return out;
+ }
+@@ -75,6 +89,12 @@ pub fn emitReplay(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widt
+     return emitPart(a, cfg, w, o, layers, n, start, part == .whole, part);
+ }
+ 
++/// 0177: CED decoder replay with 1-row final norm + head on row `n - 1` -> w.logits [1, V].
++pub fn emitReplayHead(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, layers: []const u32, n: i64, start: i64) ![]calls.Call {
++    if (layers.len == 0) return error.Unsupported;
++    return emitPart(a, cfg, w, o, layers, n, start, true, .decoder);
++}
++
+ /// The calls of a prefill segment of `n` rows from `start` over `layers`, plus final norm + head when `head`.
+ pub fn emitPrefill(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, layers: []const u32, n: i64, start: i64, head: bool) ![]calls.Call {
+     return emitPart(a, cfg, w, o, layers, n, start, head, .whole);
+diff --git a/zig/src/families/deepseek_v41/block_prefill_mhc.zig b/zig/src/families/deepseek_v41/block_prefill_mhc.zig
+index 28a02f1726..3f86e5469f 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_mhc.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_mhc.zig
+@@ -232,3 +232,90 @@ pub fn final(s: *Seg) !void {
+     }
+     if (e.o.format != .release_fp8) try e.glue("kit_logits", &.{try e.buf("w.logits", .{}, .f32, &.{ n, V })});
+ }
++
++/// 0177: mHC final post + collapse 2 + final norm + head on ONLY row `n - 1` -> w.logits [1, V].
++/// Preserves `g_rank = orig_n * D` because L.recv.moe has shape [world, orig_n, D].
++pub fn finalLastRow(s: *Seg) !void {
++    const e = s.e;
++    s.pend = 0;
++    const orig_n = e.n;
++    const last_row = orig_n - 1;
++    const D: i64 = e.cfg.hidden;
++    const W: i64 = e.o.world;
++    const x = try e.streams();
++    const prev = try coefs(e, e.coef);
++    const g = try gathered(e, "");
++    const x_last = try rowsOf(e, x, .bf16, last_row, 1, 4 * D);
++    const g_last = try e.view(g.t.role, .bf16, &.{ W, 1, D }, &.{ orig_n * D, D, 1 }, last_row * D * 2);
++    const pre_last = try rowsOf(e, prev[0], .f32, last_row, 1, 4);
++    const post_last = try rowsOf(e, prev[1], .f32, last_row, 1, 4);
++    const comb_last = try rowsOf(e, prev[2], .f32, last_row, 1, 16);
++    e.n = 1;
++    defer e.n = orig_n;
++    const part = try e.buf("L.mhc.part", .{}, .f32, &.{ 1, 4, 40, 32 });
++    const c = try e.buf("L.mhc.c", .{}, .bf16, &.{ 1, D });
++    try e.triton("_site", .{ 1, 40, 1 }, &.{
++        .{ .name = "X", .arg = x_last },            .{ .name = "x_stride", .arg = .{ .i = 4 * D } },
++        .{ .name = "XOUT", .arg = x_last },         .{ .name = "G", .arg = g_last },
++        .{ .name = "g_rank", .arg = .{ .i = orig_n * D } }, .{ .name = "POST", .arg = post_last },
++        .{ .name = "COMB", .arg = comb_last },      .{ .name = "PRE", .arg = pre_last },
++        .{ .name = "FN", .arg = x_last },           .{ .name = "PART", .arg = part },
++        .{ .name = "C", .arg = c },                 .{ .name = "TAP", .arg = x_last },
++        .{ .name = "tap_stride", .arg = .{ .i = 0 } }, .{ .name = "R", .arg = .{ .i = 1 } },
++        .{ .name = "D", .arg = .{ .i = D } },       .{ .name = "NB", .arg = .{ .i = 40 } },
++        .{ .name = "BM", .arg = .{ .i = 16 } },     .{ .name = "BK", .arg = .{ .i = 16 } },
++        .{ .name = "WORLD", .arg = .{ .i = W } },   .{ .name = "POST_ON", .arg = .{ .b = true } },
++        .{ .name = "COLLAPSE", .arg = .{ .i = 2 } }, .{ .name = "MIX", .arg = .{ .b = false } },
++        .{ .name = "TAP_ON", .arg = .{ .b = false } }, .{ .name = "SPLIT", .arg = .{ .b = false } },
++    });
++    try s.finish(null, .{ pre_last, post_last, comb_last }, try e.weight("norm", .{}, .f32, &.{D}), part, c, 0);
++    const V: i64 = (try @import("partition.zig").share(e.cfg.vocab, e.o.rank, e.o.world)).len;
++    try e.upstream("head", try e.view(.{ .buf = "w.out" }, .bf16, &.{ 1, D }, &.{ D, 1 }, 0), D, V, try e.view(.{ .buf = "w.logits" }, .f32, &.{ 1, V }, &.{ V, 1 }, 0));
++    if (e.o.format != .release_fp8) try e.glue("kit_logits", &.{try e.buf("w.logits", .{}, .f32, &.{ 1, V })});
++}
++
++/// 0179: Batched folded CED replay final norm + head on each segment's last row -> w.logits [segs.len, V].
++pub fn finalLastRows(s: *Seg) !void {
++    const e = s.e;
++    s.pend = 0;
++    const segs = s.multi orelse return finalLastRow(s);
++    const orig_n = e.n;
++    const m: i64 = @intCast(segs.len);
++    const D: i64 = e.cfg.hidden;
++    const W: i64 = e.o.world;
++    const x = try e.streams();
++    const prev = try coefs(e, e.coef);
++    const g = try gathered(e, "");
++    const nw = try e.weight("norm", .{}, .f32, &.{D});
++    e.n = 1;
++    defer e.n = orig_n;
++    const part = try e.buf("L.mhc.part", .{}, .f32, &.{ 1, 4, 40, 32 });
++    const c = try e.buf("L.mhc.c", .{}, .bf16, &.{ 1, D });
++    for (segs, 0..) |sp, j| {
++        const last_row = sp.row0 + sp.n - 1;
++        const x_last = try rowsOf(e, x, .bf16, last_row, 1, 4 * D);
++        const g_last = try e.view(g.t.role, .bf16, &.{ W, 1, D }, &.{ orig_n * D, D, 1 }, last_row * D * 2);
++        const pre_last = try rowsOf(e, prev[0], .f32, last_row, 1, 4);
++        const post_last = try rowsOf(e, prev[1], .f32, last_row, 1, 4);
++        const comb_last = try rowsOf(e, prev[2], .f32, last_row, 1, 16);
++        try e.triton("_site", .{ 1, 40, 1 }, &.{
++            .{ .name = "X", .arg = x_last },            .{ .name = "x_stride", .arg = .{ .i = 4 * D } },
++            .{ .name = "XOUT", .arg = x_last },         .{ .name = "G", .arg = g_last },
++            .{ .name = "g_rank", .arg = .{ .i = orig_n * D } }, .{ .name = "POST", .arg = post_last },
++            .{ .name = "COMB", .arg = comb_last },      .{ .name = "PRE", .arg = pre_last },
++            .{ .name = "FN", .arg = x_last },           .{ .name = "PART", .arg = part },
++            .{ .name = "C", .arg = c },                 .{ .name = "TAP", .arg = x_last },
++            .{ .name = "tap_stride", .arg = .{ .i = 0 } }, .{ .name = "R", .arg = .{ .i = 1 } },
++            .{ .name = "D", .arg = .{ .i = D } },       .{ .name = "NB", .arg = .{ .i = 40 } },
++            .{ .name = "BM", .arg = .{ .i = 16 } },     .{ .name = "BK", .arg = .{ .i = 16 } },
++            .{ .name = "WORLD", .arg = .{ .i = W } },   .{ .name = "POST_ON", .arg = .{ .b = true } },
++            .{ .name = "COLLAPSE", .arg = .{ .i = 2 } }, .{ .name = "MIX", .arg = .{ .b = false } },
++            .{ .name = "TAP_ON", .arg = .{ .b = false } }, .{ .name = "SPLIT", .arg = .{ .b = false } },
++        });
++        try s.finish(null, .{ pre_last, post_last, comb_last }, nw, part, c, @intCast(j));
++    }
++    e.n = m;
++    const V: i64 = (try @import("partition.zig").share(e.cfg.vocab, e.o.rank, e.o.world)).len;
++    try e.upstream("head", try e.view(.{ .buf = "w.out" }, .bf16, &.{ m, D }, &.{ D, 1 }, 0), D, V, try e.view(.{ .buf = "w.logits" }, .f32, &.{ m, V }, &.{ V, 1 }, 0));
++    if (e.o.format != .release_fp8) try e.glue("kit_logits", &.{try e.buf("w.logits", .{}, .f32, &.{ m, V })});
++}
+diff --git a/zig/src/families/deepseek_v41/ced.zig b/zig/src/families/deepseek_v41/ced.zig
+index 2480548cde..b014ba7780 100644
+--- a/zig/src/families/deepseek_v41/ced.zig
++++ b/zig/src/families/deepseek_v41/ced.zig
+@@ -38,6 +38,22 @@ pub fn tailOf(end: u64) Tail {
+     return .{ .r0 = end - m, .m = m };
+ }
+ 
++/// 0177: 128-row CED first-token fold: prompt length guard (n >= 65 guarantees snapshotPoint < n and n - S in 1..16).
++pub const fold_min_len: u64 = 65;
++
++/// 0177: decoder replay over full prompt end `end` (= n): up to `ring` (128) rows [end - m, end).
++pub fn tailOfFull(end: u64) Tail {
++    const m: u32 = @intCast(@min(end, ring));
++    return .{ .r0 = end - m, .m = m };
++}
++
++/// 0177: toggleable CED 128-row first-token fold (default off; TF_DSV41_CED_FOLD=1 enables).
++pub fn foldEnabled() bool {
++    const raw = std.c.getenv("TF_DSV41_CED_FOLD") orelse return false;
++    const s = std.mem.span(raw);
++    return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "on");
++}
++
+ /// The last grid point strictly before a prompt's end.
+ pub fn snapshotPoint(n: u64) u64 {
+     return if (n > 0) (n - 1) / grid * grid else 0;
+diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
+index 9e2971e355..06299d5f35 100644
+--- a/zig/src/families/deepseek_v41/forward.zig
++++ b/zig/src/families/deepseek_v41/forward.zig
+@@ -376,6 +376,7 @@ pub const Forward = struct {
+     }
+ 
+     pub const greedy = fwd_sample.greedy;
++    pub const greedyAt = fwd_sample.greedyAt;
+     pub const greedyScratch = fwd_sample.greedyScratch;
+ 
+     /// The last window's pick on the device: `out` int64 [n + 3] = picks, then (chain) accepted, bonus, next position.
+@@ -464,7 +465,9 @@ pub const Forward = struct {
+     const op_sess_admit = fwd_follow.op_sess_admit;
+     const op_pf_multi = fwd_follow.op_pf_multi;
+     const op_ced_multi = fwd_follow.op_ced_multi;
++    const op_ced_multi_head = fwd_follow.op_ced_multi_head;
+     pub const replayMulti = fwd_follow.replayMulti;
++    pub const replayMultiHead = fwd_follow.replayMultiHead;
+ 
+     /// A slot's views made current on this rank (slots.zig SlotSet.view), for a multi-segment run's segments.
+     pub const PfSwitch = struct { ctx: *anyopaque, run: *const fn (ctx: *anyopaque, slot: u32) anyerror!void };
+@@ -472,6 +475,7 @@ pub const Forward = struct {
+ 
+     pub const prefillMulti = fwd_follow.prefillMulti;
+     pub const finishPrompt = fwd_follow.finishPrompt;
++    pub const finishPromptHead = fwd_follow.finishPromptHead;
+     pub const op_grammar = fwd_follow.op_grammar;
+ 
+     /// Structured output's side of the forward: `apply` before a pick reads "w.logits", `follow` an op_grammar message.
+diff --git a/zig/src/families/deepseek_v41/forward_follow.zig b/zig/src/families/deepseek_v41/forward_follow.zig
+index 3f75be5e85..39b7b91372 100644
+--- a/zig/src/families/deepseek_v41/forward_follow.zig
++++ b/zig/src/families/deepseek_v41/forward_follow.zig
+@@ -40,6 +40,7 @@ pub const op_sess_admit: i64 = 48;
+ /// 52: [op, segments, (slot, start, rows) a segment, ids...]; 53: [op, n, slots...] (ops 52-55: prefill runs)
+ pub const op_pf_multi: i64 = 52;
+ pub const op_ced_multi: i64 = 53;
++pub const op_ced_multi_head: i64 = 54;
+ 
+ /// Several slots' CED decoder replays in one run (TF_DSV41_REPLAY_RUNS), every rank; `out`: tails, taps.
+ pub fn replayMulti(f: *Forward, slots: []const u32, out: []ft.Replayed) !void {
+@@ -54,6 +55,19 @@ pub fn replayMulti(f: *Forward, slots: []const u32, out: []ft.Replayed) !void {
+     return (try hooks.prefill()).finishMulti(f, slots, out);
+ }
+ 
++/// 0179: Several slots' folded CED decoder replays + batched head in one run, every rank.
++pub fn replayMultiHead(f: *Forward, slots: []const u32, out: []ft.Replayed) !void {
++    if (f.leads()) {
++        var msg: [2 + 16]i64 = undefined;
++        if (slots.len > 16) return error.BadWindow;
++        msg[0] = op_ced_multi_head;
++        msg[1] = @intCast(slots.len);
++        for (slots, msg[2 .. 2 + slots.len]) |s, *y| y.* = s;
++        try f.link.?.send(msg[0 .. 2 + slots.len]);
++    }
++    return (try hooks.prefill()).finishMultiHead(f, slots, out);
++}
++
+ /// Several slots' prompt segments in one run (TF_DSV41_PIECE_RUNS); the leader sends the run first.
+ pub fn prefillMulti(f: *Forward, segs: []const ft.MultiSeg) !void {
+     if (segs.len == 0) return;
+@@ -81,6 +95,14 @@ pub fn finishPrompt(f: *Forward) !void {
+     if (f.leads()) try f.link.?.send(&.{ op_ced_finish, @intCast(f.slot.pos) });
+     return h.finish(f);
+ }
++
++/// 0177: CED 128-row decoder replay with 1-row final norm + head on row n - 1 -> w.logits [1, V].
++pub fn finishPromptHead(f: *Forward) !void {
++    const h = try hooks.prefill();
++    if (!h.replaying(f)) return;
++    if (f.leads()) try f.link.?.send(&.{ op_ced_finish, @intCast(f.slot.pos), 1 });
++    return h.finishHead(f);
++}
+ /// 28: [op, rows, words, row ids..., bits two to a word] the next picks' masked rows (grammar_gpu.zig)
+ pub const op_grammar: i64 = 28;
+ 
+@@ -254,7 +276,7 @@ fn followOp(f: *Forward, msg: []const i64, ids: *std.ArrayList(u32), prompt: *st
+         },
+         op_greedy => {
+             try picks.resize(f.gpa, @intCast(msg[1]));
+-            try f.greedy(picks.items);
++            if (msg.len >= 3) try f.greedyAt(@intCast(msg[2]), picks.items) else try f.greedy(picks.items);
+         },
+         op_prefill => {
+             const total: usize = @intCast(msg[1]);
+@@ -328,11 +350,23 @@ fn followOp(f: *Forward, msg: []const i64, ids: *std.ArrayList(u32), prompt: *st
+             var out: [16]ft.Replayed = undefined;
+             try f.replayMulti(slots[0..ns], &out);
+         },
++        op_ced_multi_head => {
++            const ns: usize = @intCast(msg[1]);
++            if (ns < 2 or ns > 16 or msg.len != 2 + ns) return error.BadPlan;
++            var slots: [16]u32 = undefined;
++            for (msg[2..], slots[0..ns]) |x, *y| y.* = @intCast(x);
++            var out: [16]ft.Replayed = undefined;
++            try f.replayMultiHead(slots[0..ns], &out);
++        },
+         op_ced_finish => {
+             // the leader's slot ends where this one does, and both run replay (the same TF_DSV41_PREFILL)
+             const h = try hooks.prefill();
+             if (!h.replaying(f) or msg.len < 2 or msg[1] != f.slot.pos) return error.BadPlan;
+-            try h.finish(f);
++            if (msg.len >= 3 and msg[2] == 1) {
++                try h.finishHead(f);
++            } else {
++                try h.finish(f);
++            }
+         },
+         op_ds_ingest => {
+             const d = f.drafter orelse return error.BadPlan;
+diff --git a/zig/src/families/deepseek_v41/forward_hooks.zig b/zig/src/families/deepseek_v41/forward_hooks.zig
+index 7742013989..43aa3fcd57 100644
+--- a/zig/src/families/deepseek_v41/forward_hooks.zig
++++ b/zig/src/families/deepseek_v41/forward_hooks.zig
+@@ -14,7 +14,9 @@ pub const Prefill = struct {
+     prompt: *const fn (f: *Forward, ids: []const u32) anyerror!void,
+     promptMulti: *const fn (f: *Forward, segs: []const ft.MultiSeg) anyerror!void,
+     finish: *const fn (f: *Forward) anyerror!void,
++    finishHead: *const fn (f: *Forward) anyerror!void,
+     finishMulti: *const fn (f: *Forward, slots: []const u32, out: []ft.Replayed) anyerror!void,
++    finishMultiHead: *const fn (f: *Forward, slots: []const u32, out: []ft.Replayed) anyerror!void,
+     ahead: *const fn (f: *Forward) ?*std.ArrayList(u32), // the read-ahead ids' list; null: TF_DSV41_PREFETCH_AHEAD off
+     replaying: *const fn (f: *const Forward) bool, // TF_DSV41_PREFILL=replay
+     deinit: *const fn (f: *Forward) void,
+diff --git a/zig/src/families/deepseek_v41/forward_prefill.zig b/zig/src/families/deepseek_v41/forward_prefill.zig
+index 78f06c7835..5b8dc6e2a4 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill.zig
+@@ -56,7 +56,7 @@ pub const State = struct {
+     /// TF_DSV41_PREFILL: `.replay` = CED (segments are encoder passes, `finish` runs the decoder); `.full`: every layer
+     mode: serve_knobs.PrefillMode = .full,
+     /// the decoder replay's ids (the glue reads them through Forward.ids while it runs)
+-    tail_ids: [ced.keep]u32 = undefined,
++    tail_ids: [ced.ring]u32 = undefined,
+     /// what "w.taps" holds after the prompt: positions [taps_at, taps_at + taps_rows) at rows 0 ..: the DSpark hand-off
+     taps_at: u64 = 0,
+     taps_rows: u32 = 0,
+@@ -121,11 +121,19 @@ fn finishFn(f: *Forward) anyerror!void {
+     return finish(f);
+ }
+ 
++fn finishHeadFn(f: *Forward) anyerror!void {
++    return finishHead(f);
++}
++
+ fn finishMultiFn(f: *Forward, slots: []const u32, out: []Replayed) anyerror!void {
+     return finishMulti(f, slots, out);
+ }
+ 
+-pub const hooks_table: @import("forward_hooks.zig").Prefill = .{ .plan = planFn, .prompt = promptFn, .promptMulti = promptMultiFn, .finish = finishFn, .finishMulti = finishMultiFn, .ahead = aheadFn, .replaying = replayingFn, .deinit = deinitFn };
++fn finishMultiHeadFn(f: *Forward, slots: []const u32, out: []Replayed) anyerror!void {
++    return finishMultiHead(f, slots, out);
++}
++
++pub const hooks_table: @import("forward_hooks.zig").Prefill = .{ .plan = planFn, .prompt = promptFn, .promptMulti = promptMultiFn, .finish = finishFn, .finishHead = finishHeadFn, .finishMulti = finishMultiFn, .finishMultiHead = finishMultiHeadFn, .ahead = aheadFn, .replaying = replayingFn, .deinit = deinitFn };
+ 
+ /// Adds the prefill program's roles at `rows` (the largest segment) to `p`, at every start and segment size it uses.
+ pub fn plan(f: *Forward, p: *buffers.Plan, rows: u32) !void {
+@@ -197,7 +205,7 @@ fn planReplay(f: *Forward, p: *buffers.Plan, rows: u32, layers: []const u32) !vo
+     var ea = std.heap.ArenaAllocator.init(f.gpa);
+     defer ea.deinit();
+     try p.add(try block_prefill.emitReplay(ea.allocator(), f.cfg, f.widths, image_opts.planOptions(f), enc, rows, 0, .encoder));
+-    for ([_]u32{ 16, 17, 32, 33, 64, 65, ced.keep }) |m| {
++    for ([_]u32{ 16, 17, 32, 33, 64, 65, ced.keep, ced.ring }) |m| {
+         if (m > rows) continue;
+         const top = try lastStart(f, dec, m, .decoder);
+         for ([_]i64{ 0, top }) |start| {
+@@ -206,6 +214,15 @@ fn planReplay(f: *Forward, p: *buffers.Plan, rows: u32, layers: []const u32) !vo
+             try p.add(try block_prefill.emitReplay(da.allocator(), f.cfg, f.widths, image_opts.planOptions(f), dec, m, start, .decoder));
+         }
+     }
++    // 0177: plan 128-row folded CED decoder replay with 1-row final norm + head (w.logits [1, V]).
++    if (ced.foldEnabled() and !f.front_stage and ced.ring <= rows) {
++        const top_h: i64 = @max(0, f.opts.limit - @as(i64, ced.ring));
++        for ([_]i64{ 0, top_h }) |start| {
++            var ha = std.heap.ArenaAllocator.init(f.gpa);
++            defer ha.deinit();
++            try p.add(try block_prefill.emitReplayHead(ha.allocator(), f.cfg, f.widths, image_opts.planOptions(f), dec, ced.ring, start));
++        }
++    }
+ }
+ 
+ /// The encoder pass's layers: the forward's up to the decoder's first (ced.decoderStart), inclusive.
+@@ -499,11 +516,14 @@ pub const promptMulti = pf_finish.promptMulti;
+ pub const runnable = pf_finish.runnable;
+ pub const Replayed = pf_finish.Replayed;
+ pub const replayRunnable = pf_finish.replayRunnable;
++pub const replayHeadRunnable = pf_finish.replayHeadRunnable;
+ pub const finishMulti = pf_finish.finishMulti;
++pub const finishMultiHead = pf_finish.finishMultiHead;
+ const enterRun = pf_finish.enterRun;
+ const segGlue = pf_glue.segGlue;
+ const runPositions = pf_glue.runPositions;
+ pub const finish = pf_finish.finish;
++pub const finishHead = pf_finish.finishHead;
+ const stashCopy = pf_glue.stashCopy;
+ const commit = pf_finish.commit;
+ const commitAt = pf_finish.commitAt;
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_finish.zig b/zig/src/families/deepseek_v41/forward_prefill_finish.zig
+index a2f308a264..497f33742c 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_finish.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_finish.zig
+@@ -127,8 +127,37 @@ pub fn replayRunnable(f: *Forward, segs: []const MultiSeg) !bool {
+     return true;
+ }
+ 
++/// 0179: Whether a batched folded CED decoder replay + head takes `segs`, checked before the leader sends it.
++pub fn replayHeadRunnable(f: *Forward, segs: []const MultiSeg) !bool {
++    if (f.pf_switch == null or pf.state(f).mode != .replay or segs.len < 2 or segs.len > 16) return false;
++    var sa = std.heap.ArenaAllocator.init(f.gpa);
++    defer sa.deinit();
++    const a = sa.allocator();
++    const spans = try a.alloc(block_prefill.Span, segs.len);
++    var all: std.ArrayList(u32) = .empty;
++    for (segs, spans) |sg, *sp| {
++        sp.* = .{ .slot = sg.slot, .start = @intCast(sg.start), .n = @intCast(sg.ids.len) };
++        try all.appendSlice(a, sg.ids);
++    }
++    if (!image_opts.textOnly(image_opts.segmentOptions(f, all.items))) return false;
++    _ = block_prefill.emitMultiHead(a, f.cfg, f.widths, f.opts, try decoderLayers(f, try f.backbone(a)), spans) catch |e| switch (e) {
++        error.Unsupported => return false,
++        else => return e,
++    };
++    return true;
++}
++
+ /// Several slots' CED decoder replays in one run; nothing is committed, each tail as its one-slot replay row for row.
+ pub fn finishMulti(f: *Forward, slots: []const u32, out: []Replayed) !void {
++    return finishMultiWith(f, slots, out, false);
++}
++
++/// 0179: Batched folded CED decoder replays with per-slot final norm + batched head -> w.logits [slots.len, V].
++pub fn finishMultiHead(f: *Forward, slots: []const u32, out: []Replayed) !void {
++    return finishMultiWith(f, slots, out, true);
++}
++
++fn finishMultiWith(f: *Forward, slots: []const u32, out: []Replayed, head: bool) !void {
+     const st = pf.state(f);
+     const sw = f.pf_switch orelse return error.Unsupported;
+     if (st.mode != .replay or slots.len < 2 or slots.len > 16 or out.len < slots.len) return error.BadWindow;
+@@ -145,10 +174,11 @@ pub fn finishMulti(f: *Forward, slots: []const u32, out: []Replayed) !void {
+         try sw.run(sw.ctx, slot);
+         if (f.slot.pending != null) return error.BadWindow;
+         const end = f.slot.pos;
+-        const tl = ced.tailOf(end);
++        const tl = if (head) ced.tailOfFull(end) else ced.tailOf(end);
+         if (tl.m == 0) return error.BadWindow;
+-        if (!f.slot.ced.covers(tl.r0, end)) {
+-            log.err("CED replay of [{d}, {d}), but the stash holds [{d}, {d})", .{ tl.r0, end, f.slot.ced.lo(), f.slot.ced.hi });
++        const ok = if (head) f.slot.ced.coversFull(tl.r0, end) else f.slot.ced.covers(tl.r0, end);
++        if (!ok) {
++            log.err("CED replay of [{d}, {d}), but the stash holds [{d}, {d})", .{ tl.r0, end, if (head) f.slot.ced.loFull() else f.slot.ced.lo(), f.slot.ced.hi });
+             return error.StashGap;
+         }
+         const ids = try a.alloc(u32, tl.m);
+@@ -160,7 +190,10 @@ pub fn finishMulti(f: *Forward, slots: []const u32, out: []Replayed) !void {
+         @memcpy(t.ids[0..t.len], f.slot.tail[0..t.len]);
+         try all.appendSlice(a, ids);
+     }
+-    const cs = try block_prefill.emitMulti(a, f.cfg, f.widths, image_opts.segmentOptions(f, all.items), layers, spans, .decoder);
++    const cs = if (head)
++        try block_prefill.emitMultiHead(a, f.cfg, f.widths, image_opts.segmentOptions(f, all.items), layers, spans)
++    else
++        try block_prefill.emitMulti(a, f.cfg, f.widths, image_opts.segmentOptions(f, all.items), layers, spans, .decoder);
+     try ready(f);
+     var m: Multi = .{ .segs = segs, .row0 = row0, .tails = tails, .ids = all.items };
+     f.multi = &m;
+@@ -234,6 +267,41 @@ pub fn finish(f: *Forward) !void {
+     st.taps_rows = t.m;
+ }
+ 
++/// 0177: CED 128-row folded decoder replay: layers D..39 over [end - m, end) + 1-row final norm & head on row m - 1.
++pub fn finishHead(f: *Forward) !void {
++    const st = pf.state(f);
++    if (st.mode != .replay) return;
++    if (f.slot.pending != null) return error.BadWindow;
++    const end = f.slot.pos;
++    const t = ced.tailOfFull(end);
++    if (t.m == 0) return;
++    if (!f.slot.ced.coversFull(t.r0, end)) {
++        log.err("CED folded replay of [{d}, {d}), but the stash holds [{d}, {d})", .{ t.r0, end, f.slot.ced.loFull(), f.slot.ced.hi });
++        return error.StashGap;
++    }
++    try ready(f);
++    var sa = std.heap.ArenaAllocator.init(f.gpa);
++    defer sa.deinit();
++    const a = sa.allocator();
++    const layers = try decoderLayers(f, try f.backbone(a));
++    const ids = st.tail_ids[0..t.m];
++    f.slot.ced.tail(t.r0, end, ids);
++    const cs = try block_prefill.emitReplayHead(a, f.cfg, f.widths, image_opts.segmentOptions(f, ids), layers, t.m, @intCast(t.r0));
++    f.ids = ids;
++    f.slot.pending = .{ .start = t.r0, .n = t.m };
++    defer f.slot.pending = null;
++    st.layers = layers;
++    st.moe = 0;
++    f.runner.glue = .{ .ctx = f, .run = glueFn };
++    try longpf.window(&st.long, f.gpa, f.runner, f.kv, t.r0, cs);
++    if (f.runner.prof) |pr| pr.prefillRows(@intCast(t.m), true);
++    f.last_rows = 0;
++    try k4Release(f);
++    try longpf.release(&st.long, f.runner);
++    st.taps_at = t.r0;
++    st.taps_rows = t.m;
++}
++
+ /// Keep of all the pending segment's rows: the ratio-2 carries, the Engram tail, the position.
+ pub fn commit(f: *Forward, n: u32) !void {
+     return commitAt(f, n, 0);
+diff --git a/zig/src/families/deepseek_v41/forward_sample.zig b/zig/src/families/deepseek_v41/forward_sample.zig
+index 44e1cded82..d07ca6d9de 100644
+--- a/zig/src/families/deepseek_v41/forward_sample.zig
++++ b/zig/src/families/deepseek_v41/forward_sample.zig
+@@ -13,7 +13,17 @@ const op_greedy = fwd_follow.op_greedy;
+ 
+ /// Greedy choices of the last window's rows: each rank's max (lowest column), all-gathered (lower rank wins).
+ pub fn greedy(f: *Forward, out: []u32) !void {
+-    if (f.leads()) try f.link.?.send(&.{ op_greedy, @intCast(out.len) });
++    return greedyAt(f, 0, out);
++}
++
++/// 0163 (2x 0179): Greedy choices starting at row `row0` of `w.logits` (row0 == 0 preserves 2-word wire format).
++pub fn greedyAt(f: *Forward, row0: u32, out: []u32) !void {
++    if (f.leads()) {
++        if (row0 == 0)
++            try f.link.?.send(&.{ op_greedy, @intCast(out.len) })
++        else
++            try f.link.?.send(&.{ op_greedy, @intCast(out.len), @intCast(row0) });
++    }
+     const tc = ph.start(f.phases, .candidates);
+     defer tc.stop();
+     const r = f.runner;
+@@ -36,8 +46,8 @@ pub fn greedy(f: *Forward, out: []u32) !void {
+     const host: []f32 = @alignCast(std.mem.bytesAsSlice(f32, hb[0 .. 4 * n * V]));
+     const pairs: []f64 = @alignCast(std.mem.bytesAsSlice(f64, hb[lb..need]));
+     const dev = f.pick_dev.?;
+-    const logits = r.addressOf("w.logits") orelse return error.Unbound;
+-    if (f.grammar) |g| try g.apply(g.ptr, 0, @intCast(n));
++    const logits = (r.addressOf("w.logits") orelse return error.Unbound) + @as(u64, row0) * @as(u64, V) * 4;
++    if (f.grammar) |g| try g.apply(g.ptr, row0, @intCast(n));
+     if (f.greedy_gpu == null) f.greedy_gpu = try @import("sys").environment.read(bool, "TF_DSV41_GREEDY_GPU", false);
+     if (f.greedy_gpu.? and V <= 1 << 18) {
+         // the device pick: topk_keys' best column a row, [n] fp32 values + [n] int64 columns back, not logits
+diff --git a/zig/src/families/deepseek_v41/forward_types.zig b/zig/src/families/deepseek_v41/forward_types.zig
+index 0f9b3cc860..10cc3ae363 100644
+--- a/zig/src/families/deepseek_v41/forward_types.zig
++++ b/zig/src/families/deepseek_v41/forward_types.zig
+@@ -34,6 +34,15 @@ pub fn StashOf(comptime ring_rows: u32) type {
+             return s.hi == end and s.lo() <= r0 and end - r0 <= keep;
+         }
+ 
++        /// Full-ring stash bounds (up to `ring_rows` = 128) for CED 128-row first-token fold.
++        pub fn loFull(s: *const @This()) u64 {
++            return @max(s.from, s.hi -| ring_rows);
++        }
++
++        pub fn coversFull(s: *const @This(), r0: u64, end: u64) bool {
++            return s.hi == end and s.loFull() <= r0 and end - r0 <= ring_rows;
++        }
++
+         /// The ids of positions [r0, end) (`covers` first).
+         pub fn tail(s: *const @This(), r0: u64, end: u64, out: []u32) void {
+             for (out[0..@intCast(end - r0)], 0..) |*o, i| o.* = s.ids[@intCast((r0 + i) % ring_rows)];
+diff --git a/zig/src/families/deepseek_v41/kv/sched.zig b/zig/src/families/deepseek_v41/kv/sched.zig
+index deb1512910..c419940e4e 100644
+--- a/zig/src/families/deepseek_v41/kv/sched.zig
++++ b/zig/src/families/deepseek_v41/kv/sched.zig
+@@ -190,6 +190,7 @@ pub const Settings = struct {
+     concurrent: u64 = 1,
+     session_min: u64 = 64, // shorter prompts are not snapshotted
+     sessions: bool = true, // a session store is open (prompt snapshots at the replay point)
++    ced_fold: bool = false, // 0163 (2x 0177): fold final token into encoder + 128-row CED decoder replay (n >= 65)
+     adapt: ?Adapt = null, // adaptive rows (on whenever the floor is): null = the fixed rows
+     floor: ?Floor = null, // the memory floor (null: no memory source)
+     price: PriceKnobs = .{},
+@@ -247,7 +248,7 @@ fn envFloat(name: [:0]const u8) !?f64 {
+ }
+ 
+ /// A queued request as the planner sees it (`key`: the host's handle for it).
+-pub const Job = struct { key: usize, n: u64, max_new: u64, submitted: f64, images: []const ImageSpan = &.{} };
++pub const Job = struct { key: usize, n: u64, max_new: u64, submitted: f64, images: []const ImageSpan = &.{}, fold_eligible: bool = false };
+ 
+ /// The session store's side of an admission (sessions_gpu.zig on the GPU path; the host gate's store in the test).
+ pub const Store = struct {
+@@ -291,12 +292,17 @@ pub const Seq = struct {
+     cached: u64 = 0, // the tokens its saved prefix gave it at admission
+     save_at: ?u64, // the replay point still to snapshot at
+     decoding: bool = false,
++    fold: bool = false, // 0163 (2x 0177): encoder runs through n (instead of n - 1) for 128-row CED first-token fold
+     long: bool = false,
+     price: ?Price = null,
+     /// its NVMe entry failed to restore: this round's plan stands, its pieces do not run, it starts over after it
+     damaged: bool = false,
+     /// prompt image spans (owned; freed in ended)
+     images: []const ImageSpan = &.{},
++
++    fn endTarget(x: *const Seq) u64 {
++        return if (x.fold) x.n else x.n - 1;
++    }
+ };
+ 
+ /// Rows [start, end) of `key`'s prompt; `save`: snapshot after; `run`: false for a damaged entry's planned piece.
+@@ -439,7 +445,7 @@ pub const Planner = struct {
+         r.admitted += 1;
+         const imgs = try p.gpa.dupe(ImageSpan, job.images);
+         errdefer p.gpa.free(imgs);
+-        try p.seqs.append(p.gpa, .{ .key = job.key, .n = job.n, .submitted = job.submitted, .done = cached, .cached = cached, .save_at = p.savePoint(job.n, cached, job.images), .long = long, .price = price, .images = imgs });
++        try p.seqs.append(p.gpa, .{ .key = job.key, .n = job.n, .submitted = job.submitted, .done = cached, .cached = cached, .save_at = p.savePoint(job.n, cached, job.images), .fold = p.s.ced_fold and job.fold_eligible and job.images.len == 0 and job.n >= 65, .long = long, .price = price, .images = imgs });
+         return .{ .admit = .{ .need = pp.need, .hit = hit, .miss = look.miss } };
+     }
+ 
+@@ -491,13 +497,13 @@ pub const Planner = struct {
+         const allow = p.fair.allow(decoding);
+         var waiting: std.ArrayList(*Seq) = .empty;
+         defer waiting.deinit(p.gpa);
+-        for (p.seqs.items) |*x| if (!x.decoding and x.done < x.n - 1) try waiting.append(p.gpa, x);
++        for (p.seqs.items) |*x| if (!x.decoding and x.done < x.endTarget()) try waiting.append(p.gpa, x);
+         var budget: u64 = if (waiting.items.len > 0) try p.roundRows(waiting.items, mem) else p.s.rows;
+         if (decoding and p.s.decode_rows > 0) budget = @min(budget, p.s.decode_rows);
+         std.mem.sort(*Seq, waiting.items, {}, struct {
+             fn less(_: void, a: *Seq, b: *Seq) bool {
+-                const la = a.n - 1 - a.done;
+-                const lb = b.n - 1 - b.done;
++                const la = a.endTarget() - a.done;
++                const lb = b.endTarget() - b.done;
+                 return la < lb or (la == lb and a.submitted < b.submitted);
+             }
+         }.less);
+@@ -510,26 +516,28 @@ pub const Planner = struct {
+             for (waiting.items[1..]) |candidate| {
+                 if (candidate.submitted < first.submitted) first = candidate;
+             }
+-            if (first != waiting.items[0] and (allow or first.n - 1 - first.done <= p.s.short)) {
++            const first_fin = first.endTarget();
++            if (first != waiting.items[0] and (allow or first_fin - first.done <= p.s.short)) {
+                 const fraction: u64 = @intCast(@as(u128, budget) * p.s.oldest_pct / 100);
+                 const share = @min(budget, @max(grid, fraction / grid * grid));
+-                const first_target = if (first.save_at) |s| (if (first.done < s) s else first.n - 1) else first.n - 1;
+-                const first_end = @min(first.n - 1, spanEnd(first.images, pieceEnd(first.done, first_target, share, grid)));
++                const first_target = if (first.save_at) |s| (if (first.done < s) s else first_fin) else first_fin;
++                const first_end = @min(first_fin, spanEnd(first.images, pieceEnd(first.done, first_target, share, grid)));
+                 reserved = first_end - first.done;
+                 oldest = first;
+             }
+         }
+         for (waiting.items) |x| {
+-            const left = x.n - 1 - x.done;
++            const fin = x.endTarget();
++            const left = fin - x.done;
+             if (budget == 0) break;
+             if (decoding and p.fair.rounds == 0) continue;
+             if (left > p.s.short and !allow) continue;
+             if (x == oldest) reserved = 0;
+             const spend = budget -| reserved;
+             if (spend == 0) continue;
+-            const target = if (x.save_at) |s| (if (x.done < s) s else x.n - 1) else x.n - 1;
++            const target = if (x.save_at) |s| (if (x.done < s) s else fin) else fin;
+             // spanEnd may pass a save point that landed inside an image; never cut the span back.
+-            const end = @min(x.n - 1, spanEnd(x.images, pieceEnd(x.done, target, spend, grid)));
++            const end = @min(fin, spanEnd(x.images, pieceEnd(x.done, target, spend, grid)));
+             // pieceEnd normally guarantees one grid step, even if it would
+             // consume the rows that this round has set aside for the oldest.
+             if (reserved != 0 and end - x.done > spend) continue;
+@@ -540,7 +548,7 @@ pub const Planner = struct {
+             x.done = end;
+             if (save) x.save_at = null;
+         }
+-        for (p.seqs.items) |*x| if (!x.decoding and x.done == x.n - 1) {
++        for (p.seqs.items) |*x| if (!x.decoding and x.done == x.endTarget()) {
+             if (!x.damaged) try finals.append(p.gpa, x.key);
+             x.decoding = true;
+         };
+diff --git a/zig/src/families/deepseek_v41/multi_test.zig b/zig/src/families/deepseek_v41/multi_test.zig
+index 2ef94f4aa9..2e135e836a 100644
+--- a/zig/src/families/deepseek_v41/multi_test.zig
++++ b/zig/src/families/deepseek_v41/multi_test.zig
+@@ -362,4 +362,19 @@ test "every tensor a piece run or replay run hands Triton is 16-byte aligned (Tr
+             return error.TestMisaligned;
+         }
+     }
++    // 0179: single-slot folded CED L39 1-row tail & batched folded CED replays must also keep every Triton tensor 16-byte aligned.
++    for ([_]i64{ 127, 128 }) |n_fold| {
++        const cs = try bp.emitReplayHead(a, &cfg, &w, o, l.dec, n_fold, 1024);
++        if (misaligned(cs)) |m| {
++            std.debug.print("emitReplayHead({d}) {s} {s}: offset {d} is not 16-byte aligned\n", .{ n_fold, m.call, m.arg, m.offset });
++            return error.TestMisaligned;
++        }
++    }
++    {
++        const cs = try bp.emitMultiHead(a, &cfg, &w, o, l.dec, &.{ .{ .slot = 0, .start = 1024, .n = 128 }, .{ .slot = 1, .start = 2048, .n = 128 } });
++        if (misaligned(cs)) |m| {
++            std.debug.print("emitMultiHead {s} {s}: offset {d} is not 16-byte aligned\n", .{ m.call, m.arg, m.offset });
++            return error.TestMisaligned;
++        }
++    }
+ }
+diff --git a/zig/src/families/deepseek_v41/sched_host.zig b/zig/src/families/deepseek_v41/sched_host.zig
+index 7c0e5157a0..c46e1f9f71 100644
+--- a/zig/src/families/deepseek_v41/sched_host.zig
++++ b/zig/src/families/deepseek_v41/sched_host.zig
+@@ -53,6 +53,7 @@ pub const SchedHost = struct {
+         // TF_DSV41_PF_TBO: a round's piece holds a pair of segments (forward_prefill.prompt runs them on two streams)
+         if (gt.f.opts.pf_tbo) s.rows *= 2;
+         s.sessions = gt.sessions != null;
++        s.ced_fold = @import("ced.zig").foldEnabled() and @import("forward_prefill.zig").state(gt.f).mode == .replay;
+         if (try flag("TF_DSV41_PIECES_FLOOR")) try s.withFloorFromEnv();
+         return s;
+     }
+@@ -100,7 +101,7 @@ pub const SchedHost = struct {
+         const n_spans = @min(ask.images.len, spans_buf.len);
+         for (ask.images[0..n_spans], spans_buf[0..n_spans]) |im, *sp| sp.* = .{ .at = im.at, .tokens = im.tokens };
+         // Planner copies these spans into the admitted sequence.
+-        const v = h.p.admit(&h.round, .{ .key = ask.key, .n = ask.prompt.len, .max_new = ask.max_tokens, .submitted = ask.submitted_s, .images = spans_buf[0..n_spans] }, store, h.now(), h.memory()) catch |e| {
++        const v = h.p.admit(&h.round, .{ .key = ask.key, .n = ask.prompt.len, .max_new = ask.max_tokens, .submitted = ask.submitted_s, .images = spans_buf[0..n_spans], .fold_eligible = ask.images.len == 0 }, store, h.now(), h.memory()) catch |e| {
+             words.* = @errorName(e);
+             return .refuse;
+         };
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index 15d809de21..72f8466ea6 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -68,6 +68,8 @@ pub const GpuTarget = struct {
+     piece_runs: u64 = 0,
+     /// TF_DSV41_REPLAY_RUNS: slots whose decoder replay a batched run did (`finish` / `tail` skip it), and the runs
+     replayed: [16]bool = @splat(false),
++    /// 0163 (2x 0179): batched folded CED replay logit row per slot (-1 = not batched; >= 0 = row index in w.logits)
++    folded_row: [16]i8 = @splat(-1),
+     replay_runs: u64 = 0,
+     /// Per-slot images staged by `setImages` for the next prompt (borrowed until prefill finishes; 0074).
+     slot_images: [16][]const lanes.stream.Image = @splat(&.{}),
+@@ -452,9 +454,10 @@ pub const GpuTarget = struct {
+             return;
+         }
+         if (start == end) return;
+-        if (t.f.slot.pos != start or start >= end or end + 1 > eff_ids.len) return error.NotAChain;
++        const max_end: u64 = if (ced.foldEnabled()) eff_ids.len else eff_ids.len - 1;
++        if (t.f.slot.pos != start or start >= end or end > max_end) return error.NotAChain;
+         // the next round's piece of this prompt read ahead behind this one, up to the prompt's last token
+-        const last = eff_ids.len - 1;
++        const last = max_end;
+         if (end < last) try t.f.prefillAhead(eff_ids[end..@min(last, end + (end - start))]);
+         t.f.prefill(eff_ids[start..end]) catch |err| {
+             if (err == error.PoolExhausted) t.abandon(slot);
+@@ -479,6 +482,29 @@ pub const GpuTarget = struct {
+         };
+     }
+ 
++    /// 0163 (2x 0177/0179): Complete a folded prompt (f.slot.pos == eff_ids.len) via 128-row CED decoder replay + head.
++    fn finishFolded(t: *GpuTarget, slot: u32, sampling: ?lanes.Sampling, draw: u64, bits: []const u32) !u32 {
++        const keyed = try t.keyedOf(sampling);
++        const lrow: u32 = if (t.takeFoldedRow(slot)) |r| r else blk: {
++            pf.state(t.f).taps_rows = 0;
++            try t.f.finishPromptHead();
++            try t.handTaps(slot);
++            break :blk 0;
++        };
++        // Prevent lanes.finished() from double-ingesting taps via target.taps(slot).
++        t.f.ids = &.{};
++        try t.stageLast(lrow, bits);
++        var one: [1]u32 = undefined;
++        if (t.prompt_row != null) try lp.capture(t.f, lrow, 1);
++        if (keyed) |smp| {
++            try t.sampler.?.choose(lrow, 1, smp, &.{draw}, &one);
++        } else {
++            try t.f.greedyAt(lrow, &one);
++        }
++        if (t.prompt_row) |v| try lp.rows(t.f, lrow, &one, t.prompt_k, @as([*]LogRow, @ptrCast(v))[0..1]);
++        return one[0];
++    }
++
+     fn finish(p: *anyopaque, slot: u32, ids: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!u32 {
+         const t = self_(p);
+         defer t.clearSlotVision(slot);
+@@ -490,7 +516,11 @@ pub const GpuTarget = struct {
+         const eff_ids: []const u32 = if (slot < t.slot_vision.len) if (t.slot_vision[slot]) |sv| sv.vid_ids else ids else ids;
+         const bits = t.takeFirst(slot);
+         try t.onSlot(slot);
+-        if (eff_ids.len == 0 or t.f.slot.pos != eff_ids.len - 1) return error.NotAChain;
++        if (eff_ids.len == 0) return error.NotAChain;
++        if (t.f.slot.pos == eff_ids.len and pf.state(t.f).mode == .replay and ced.foldEnabled()) {
++            return t.finishFolded(slot, sampling, draw, bits);
++        }
++        if (t.f.slot.pos != eff_ids.len - 1) return error.NotAChain;
+         if (pf.state(t.f).mode == .replay and !t.takeReplayed(slot)) {
+             // the decoder replay over the prompt's tail, its taps the drafter's context
+             pf.state(t.f).taps_rows = 0;
+@@ -514,7 +544,8 @@ pub const GpuTarget = struct {
+         if (!has_vision and list.len > 1 and list.len <= 16 and pf.state(t.f).mode == .replay and t.f.pf_switch != null) {
+             var segs: [16]pf.MultiSeg = undefined;
+             for (list, segs[0..list.len]) |q, *seg| {
+-                if (q.start >= q.end or q.end + 1 > q.ids.len) return error.NotAChain;
++                const max_end: u64 = if (ced.foldEnabled()) q.ids.len else q.ids.len - 1;
++                if (q.start >= q.end or q.end > max_end) return error.NotAChain;
+                 seg.* = .{ .slot = q.slot, .start = q.start, .ids = q.ids[q.start..q.end] };
+             }
+             if (try pf.runnable(t.f, segs[0..list.len])) {
+@@ -551,7 +582,6 @@ pub const GpuTarget = struct {
+ 
+     /// `finish` up to the last token (TF_DSV41_TAIL_JOIN): the decoder replay and its taps, no window pending.
+     fn tail(p: *anyopaque, slot: u32, ids: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!?u32 {
+-        _ = draw;
+         const t = self_(p);
+         // CED finishPrompt needs this slot's vision rows, as `finish` does.
+         if (slot < t.slot_vision.len) if (t.slot_vision[slot]) |*sv| if (sv.vrows) |*vr| {
+@@ -559,9 +589,13 @@ pub const GpuTarget = struct {
+         };
+         defer t.f.vision = null;
+         const eff_ids: []const u32 = if (slot < t.slot_vision.len) if (t.slot_vision[slot]) |sv| sv.vid_ids else ids else ids;
+-        _ = t.takeFirst(slot); // the first token comes from the round's window, its bits the lane core's
++        const bits = t.takeFirst(slot); // the first token comes from the round's window (or folded CED replay)
+         try t.onSlot(slot);
+-        if (eff_ids.len == 0 or t.f.slot.pos != eff_ids.len - 1) return error.NotAChain;
++        if (eff_ids.len == 0) return error.NotAChain;
++        if (t.f.slot.pos == eff_ids.len and pf.state(t.f).mode == .replay and ced.foldEnabled()) {
++            return try t.finishFolded(slot, sampling, draw, bits);
++        }
++        if (t.f.slot.pos != eff_ids.len - 1) return error.NotAChain;
+         _ = try t.keyedOf(sampling); // refused here as `finish` would, not in the round
+         if (pf.state(t.f).mode == .replay and !t.takeReplayed(slot)) {
+             pf.state(t.f).taps_rows = 0;
+@@ -650,33 +684,67 @@ pub const GpuTarget = struct {
+         return true;
+     }
+ 
++    /// 0163 (2x 0179): Batched folded replay row for `slot` (cleared on read); null if not batched.
++    fn takeFoldedRow(t: *GpuTarget, slot: u32) ?u32 {
++        if (slot >= t.folded_row.len or t.folded_row[slot] < 0) return null;
++        const r: u32 = @intCast(t.folded_row[slot]);
++        t.folded_row[slot] = -1;
++        return r;
++    }
++
+     /// TF_DSV41_REPLAY_RUNS: the round's finished prompts' decoder replays in one run, before their `finish` / `tail`.
+     fn replays(p: *anyopaque, list: []const iface.Target.Final) anyerror!void {
+         const t = self_(p);
+         if (list.len < 2 or pf.state(t.f).mode != .replay or t.f.pf_switch == null) return;
+         var segs: [16]pf.MultiSeg = undefined;
+         var n: usize = 0;
++        var fold_segs: [16]pf.MultiSeg = undefined;
++        var nf: usize = 0;
+         for (list) |q| {
+             if (q.slot < t.slot_vision.len and t.slot_vision[q.slot] != null) continue;
+-            if (q.ids.len < 2 or n == segs.len) continue;
++            if (q.ids.len < 2) continue;
++            if (ced.foldEnabled() and q.ids.len >= ced.fold_min_len) {
++                if (nf == fold_segs.len) continue;
++                const end: u64 = q.ids.len;
++                const tl = ced.tailOfFull(end);
++                if (tl.m <= 32) continue;
++                fold_segs[nf] = .{ .slot = q.slot, .start = tl.r0, .ids = q.ids[tl.r0..end] };
++                nf += 1;
++                continue;
++            }
++            if (n == segs.len) continue;
+             const end: u64 = q.ids.len - 1;
+             const tl = ced.tailOf(end);
+             if (tl.m <= 32) continue;
+             segs[n] = .{ .slot = q.slot, .start = tl.r0, .ids = q.ids[tl.r0..end] };
+             n += 1;
+         }
+-        if (n < 2 or !try pf.replayRunnable(t.f, segs[0..n])) return;
+-        try t.onSlot(segs[0].slot); // the slots' pending windows kept (every rank), as each `finish` does
+-        var slots: [16]u32 = undefined;
+-        for (segs[0..n], slots[0..n]) |seg, *x| x.* = seg.slot;
+-        var out: [16]pf.Replayed = undefined;
+-        try t.f.replayMulti(slots[0..n], &out);
+-        for (out[0..n]) |o| {
+-            t.replayed[o.slot] = true;
+-            try t.handTapsAt(o.slot, o.at, o.rows, o.row0);
++        if (n >= 2 and try pf.replayRunnable(t.f, segs[0..n])) {
++            try t.onSlot(segs[0].slot); // the slots' pending windows kept (every rank), as each `finish` does
++            var slots: [16]u32 = undefined;
++            for (segs[0..n], slots[0..n]) |seg, *x| x.* = seg.slot;
++            var out: [16]pf.Replayed = undefined;
++            try t.f.replayMulti(slots[0..n], &out);
++            for (out[0..n]) |o| {
++                t.replayed[o.slot] = true;
++                try t.handTapsAt(o.slot, o.at, o.rows, o.row0);
++            }
++            t.replay_runs += 1;
++            if (t.replay_runs == 1 or t.replay_runs % 256 == 0) std.log.scoped(.dsv41).info("replay runs: {d} (this one {d} slots' tails in one run)", .{ t.replay_runs, n });
++        }
++        if (nf >= 2 and try pf.replayHeadRunnable(t.f, fold_segs[0..nf])) {
++            try t.onSlot(fold_segs[0].slot);
++            var slots: [16]u32 = undefined;
++            for (fold_segs[0..nf], slots[0..nf]) |seg, *x| x.* = seg.slot;
++            var out: [16]pf.Replayed = undefined;
++            try t.f.replayMultiHead(slots[0..nf], &out);
++            for (out[0..nf], 0..) |o, idx| {
++                t.folded_row[o.slot] = @intCast(idx);
++                try t.handTapsAt(o.slot, o.at, o.rows, o.row0);
++            }
++            t.replay_runs += 1;
++            if (t.replay_runs == 1 or t.replay_runs % 256 == 0) std.log.scoped(.dsv41).info("replay runs: {d} (this one {d} folded slots in one run)", .{ t.replay_runs, nf });
+         }
+-        t.replay_runs += 1;
+-        if (t.replay_runs == 1 or t.replay_runs % 256 == 0) std.log.scoped(.dsv41).info("replay runs: {d} (this one {d} slots' tails in one run)", .{ t.replay_runs, n });
+     }
+ 
+     /// T > 0: the sampling the sampler keys (null: greedy); refused without a sampler.
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 1d1b37c509..833db4de5e 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -101,6 +101,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_TOOL_NONE_GRAMMAR", .scope = .dsv41, .kind = .flag, .trim = " ", .alias_of = "TENSORFOLD_TOOL_NONE_GRAMMAR", .forms = "0 or 1 (ignored while TENSORFOLD_TOOL_NONE_GRAMMAR is set)" },
+     .{ .name = "TF_DSV41_PIECE_RUNS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_REPLAY_RUNS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_L39_PRUNE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 prunes unused Layer-39 CED decoder replay work; default 1)" },
++    .{ .name = "TF_DSV41_CED_FOLD", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 folds final prompt token into 128-row CED decoder replay for text prompts n>=65; default 0)" },
+     .{ .name = "TF_DSV41_JOIN_DRAFTS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_TAIL_JOIN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PF_WS_SHARE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },

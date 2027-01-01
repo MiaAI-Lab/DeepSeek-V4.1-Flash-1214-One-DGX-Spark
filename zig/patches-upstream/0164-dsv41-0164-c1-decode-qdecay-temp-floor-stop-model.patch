@@ -1,0 +1,534 @@
+From 989c7bf26a46b96b9fe74c9e69b6ff23fb5a79f7 Mon Sep 17 00:00:00 2001
+From: perf-porter <perf-porter@local>
+Date: Fri, 1 Jan 2027 00:45:24 +0200
+Subject: [PATCH] dsv41: 0164 C=1 decode stack: Q_DECAY, DRAFT_TEMP_FLOOR/TOPK,
+ and opt-in STOP_MODEL (2x 0185+0186+0189)
+
+
+diff --git a/zig/src/families/deepseek_v41/draft/acclog.zig b/zig/src/families/deepseek_v41/draft/acclog.zig
+index 8b31ffaf..5c77672d 100644
+--- a/zig/src/families/deepseek_v41/draft/acclog.zig
++++ b/zig/src/families/deepseek_v41/draft/acclog.zig
+@@ -33,7 +33,20 @@ fn put(s: []const u8) void {
+     }
+ }
+ 
+-pub const Ask = struct { slot: u32, start: u64, most: usize, k: usize, conf: []const f64, q: []const f64 };
++pub const Ask = struct {
++    slot: u32,
++    start: u64,
++    most: usize,
++    k: usize,
++    conf: []const f64,
++    q: []const f64,
++    margin: []const f64 = &.{},
++    q_ema: []const f64 = &.{},
++    temp: f64 = 0.0,
++    top_k: u32 = 0,
++    top_p: f64 = 1.0,
++    probe: bool = false,
++};
+ 
+ pub fn choose(windows: usize, rows: u64, others: u64, asks: []const Ask) void {
+     if (!on()) return;
+@@ -41,10 +54,14 @@ pub fn choose(windows: usize, rows: u64, others: u64, asks: []const Ask) void {
+     var w = std.Io.Writer.fixed(&buf);
+     w.print("{{\"ev\":\"choose\",\"r\":{d},\"t\":{d},\"windows\":{d},\"rows\":{d},\"others\":{d},\"asks\":[", .{ round, nowNs(), windows, rows, others }) catch return;
+     for (asks, 0..) |a, i| {
+-        w.print("{s}{{\"slot\":{d},\"start\":{d},\"most\":{d},\"k\":{d},\"conf\":[", .{ if (i > 0) "," else "", a.slot, a.start, a.most, a.k }) catch return;
++        w.print("{s}{{\"slot\":{d},\"start\":{d},\"most\":{d},\"k\":{d},\"temp\":{d:.3},\"top_k\":{d},\"top_p\":{d:.3},\"probe\":{},\"conf\":[", .{ if (i > 0) "," else "", a.slot, a.start, a.most, a.k, a.temp, a.top_k, a.top_p, a.probe }) catch return;
+         for (a.conf, 0..) |v, j| w.print("{s}{d:.5}", .{ if (j > 0) "," else "", v }) catch return;
+         w.writeAll("],\"q\":[") catch return;
+         for (a.q, 0..) |v, j| w.print("{s}{d:.5}", .{ if (j > 0) "," else "", v }) catch return;
++        w.writeAll("],\"margin\":[") catch return;
++        for (a.margin, 0..) |v, j| w.print("{s}{d:.5}", .{ if (j > 0) "," else "", v }) catch return;
++        w.writeAll("],\"q_ema\":[") catch return;
++        for (a.q_ema, 0..) |v, j| w.print("{s}{d:.5}", .{ if (j > 0) "," else "", v }) catch return;
+         w.writeAll("]}") catch return;
+     }
+     w.writeAll("]}\n") catch return;
+diff --git a/zig/src/families/deepseek_v41/draft/calib_env.zig b/zig/src/families/deepseek_v41/draft/calib_env.zig
+index 82055537..5ef81f14 100644
+--- a/zig/src/families/deepseek_v41/draft/calib_env.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_env.zig
+@@ -248,6 +248,7 @@ pub fn depthSettings(get: *const fn ([*:0]const u8) ?[]const u8) !depth.Settings
+     s.emit_j = try @import("sys").environment.value(u32, "TF_DSV41_DSPARK_EMIT_J", get("TF_DSV41_DSPARK_EMIT_J"), 0);
+     s.ds_compact = try @import("sys").environment.value(bool, "TF_DSV41_DS_COMPACT", get("TF_DSV41_DS_COMPACT"), true);
+     s.ds_compact_adapt = try @import("sys").environment.value(bool, "TF_DSV41_DS_COMPACT_ADAPT", get("TF_DSV41_DS_COMPACT_ADAPT"), false);
++    s.q_decay = try @import("sys").environment.value(bool, "TF_DSV41_Q_DECAY", get("TF_DSV41_Q_DECAY"), false);
+     return s;
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/draft/depth.zig b/zig/src/families/deepseek_v41/draft/depth.zig
+index a04a5a04..6a1098c8 100644
+--- a/zig/src/families/deepseek_v41/draft/depth.zig
++++ b/zig/src/families/deepseek_v41/draft/depth.zig
+@@ -33,6 +33,7 @@ pub const Settings = struct {
+     emit_j: u32 = 0, // TF_DSV41_DSPARK_EMIT_J: decoupled FULL emission depth J (0 => J==W, else min(J,W))
+     ds_compact: bool = true, // TF_DSV41_DS_COMPACT: post-final-attention W=3->J=2 compaction at S>=3
+     ds_compact_adapt: bool = false, // TF_DSV41_DS_COMPACT_ADAPT: per-round adaptive J=2/J=3 on W=3 S>=3
++    q_decay: bool = false, // TF_DSV41_Q_DECAY: relax stale unobserved tail q_ema entries toward live extrapolation
+ };
+ 
+ /// [E(0) .. E(len)]: tokens a round verifying k drafts commits on average, into `out` (len + 1).
+@@ -91,6 +92,100 @@ pub const Ring = struct {
+ 
+ const First = struct { pos: usize = 0, token: u32, p: f64, m: f64 = -1.0 };
+ 
++pub const StopModel = struct {
++    pub const n_feat = 12;
++    pub const max_pos = 5;
++    weights: [max_pos][n_feat]f64 = @splat(@splat(0.0)),
++    bias: [max_pos]f64 = @splat(0.0),
++    blend: f64 = 1.0,
++
++    fn logit(p: f64) f64 {
++        const c = @min(@max(p, 1e-4), 1.0 - 1e-4);
++        return @log(c / (1.0 - c));
++    }
++
++    fn sigmoid(z: f64) f64 {
++        const c = @min(@max(z, -20.0), 20.0);
++        return 1.0 / (1.0 + @exp(-c));
++    }
++
++    pub fn parseJson(gpa: Allocator, bytes: []const u8) !StopModel {
++        const File = struct {
++            weights: [max_pos][n_feat]f64,
++            bias: [max_pos]f64,
++            blend: f64 = 1.0,
++        };
++        const parsed = try std.json.parseFromSlice(File, gpa, bytes, .{ .ignore_unknown_fields = true });
++        defer parsed.deinit();
++        return .{ .weights = parsed.value.weights, .bias = parsed.value.bias, .blend = @min(@max(parsed.value.blend, 0.0), 1.0) };
++    }
++
++    pub fn loadEnv(gpa: Allocator) ?StopModel {
++        const raw = std.c.getenv("TF_DSV41_STOP_MODEL") orelse return null;
++        const path = std.mem.span(raw);
++        if (path.len == 0) return null;
++        const fd = std.c.open(raw, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
++        if (fd < 0) {
++            if (!@import("builtin").is_test) std.log.warn("TF_DSV41_STOP_MODEL: cannot open {s}", .{path});
++            return null;
++        }
++        defer _ = std.c.close(fd);
++        var buf: [16384]u8 = undefined;
++        var total: usize = 0;
++        while (total < buf.len) {
++            const n = std.c.read(fd, buf[total..].ptr, buf.len - total);
++            if (n <= 0) break;
++            total += @intCast(n);
++        }
++        const m = parseJson(gpa, buf[0..total]) catch |e| {
++            if (!@import("builtin").is_test) std.log.warn("TF_DSV41_STOP_MODEL: invalid JSON in {s} ({t})", .{ path, e });
++            return null;
++        };
++        if (!@import("builtin").is_test) std.log.scoped(.dsv41).info("dsv41 stop model: loaded {s} (blend={d:.2})", .{ path, m.blend });
++        return m;
++    }
++
++    /// Conditional survival probability P(accept_j | accept_<j, causal features) for step j.
++    pub fn predict(m: *const StopModel, j: usize, conf: []const f64, margins: []const f64, q_ema: []const f64, q_base: f64, temp: f64, top_k: u32, top_p: f64) f64 {
++        const pos = @min(j, max_pos - 1);
++        const mj: f64 = if (j < margins.len and std.math.isFinite(margins[j]) and margins[j] >= 0.0) margins[j] else -1.0;
++        var min_m: f64 = if (mj >= 0.0) mj else 0.0;
++        var have_m = mj >= 0.0;
++        var cum_log_c: f64 = 0.0;
++        for (0..j + 1) |i| {
++            const ci = @min(@max(conf[i], 1e-4), 1.0);
++            cum_log_c += @log(ci);
++            if (i < margins.len and std.math.isFinite(margins[i]) and margins[i] >= 0.0) {
++                min_m = if (have_m) @min(min_m, margins[i]) else margins[i];
++                have_m = true;
++            }
++        }
++        const prev_c: f64 = if (j > 0) logit(conf[j - 1]) else 0.0;
++        const prev_m: f64 = if (j > 0 and (j - 1) < margins.len and std.math.isFinite(margins[j - 1]) and margins[j - 1] >= 0.0) @log(1.0 + margins[j - 1]) else 0.0;
++        const qe: f64 = if (j < q_ema.len) q_ema[j] else q_base;
++        const eff_p: f64 = if (top_p > 0.0 and top_p < 0.999) top_p else 1.0;
++        const feat = [n_feat]f64{
++            logit(conf[j]),
++            if (mj >= 0.0) @log(1.0 + mj) else 0.0,
++            if (mj >= 0.0 and mj < 0.05) 1.0 else 0.0,
++            if (have_m) @log(1.0 + min_m) else 0.0,
++            cum_log_c,
++            prev_c,
++            prev_m,
++            if (top_k > 0) 1.0 else 0.0,
++            temp,
++            eff_p,
++            logit(@min(@max(qe, 0.05), 0.95)),
++            logit(q_base),
++        };
++        var z: f64 = m.bias[pos];
++        for (0..n_feat) |fi| z += m.weights[pos][fi] * feat[fi];
++        const p_log = sigmoid(z);
++        const p_out = m.blend * p_log + (1.0 - m.blend) * q_base;
++        return @min(@max(p_out, 0.001), calib.q_max);
++    }
++};
++
+ pub const Slot = struct {
+     rounds: Ring = .{},
+     used: [slot_rows]f64 = undefined, // this window's confidences
+@@ -100,6 +195,7 @@ pub const Slot = struct {
+     draft_wide: bool = false,
+     draft_width: u32 = 0,
+     sampled: bool = false,
++    last_probe: bool = false,
+     first: ?First = null, // a zero-depth round's first draft, until its bonus
+     q1: ?f64 = null,
+     rows: usize = 0,
+@@ -108,6 +204,7 @@ pub const Slot = struct {
+     /// Causal per-position calibrated acceptance EMA for aggregate width economics U(W).
+     q_ema: [5]f64 = .{ 0.65, 0.55, 0.48, 0.42, 0.38 },
+     q_seen: [5]bool = @splat(false),
++    q_age: [5]u32 = @splat(0),
+ 
+     fn noteQs(st: *Slot, qs: []const f64) void {
+         const lim = @min(qs.len, st.q_ema.len);
+@@ -115,6 +212,10 @@ pub const Slot = struct {
+             const q = @min(@max(qs[j], 0.0), calib.q_max);
+             st.q_ema[j] = if (st.q_seen[j]) 0.70 * st.q_ema[j] + 0.30 * q else q;
+             st.q_seen[j] = true;
++            st.q_age[j] = 0;
++        }
++        for (lim..st.q_ema.len) |j| {
++            if (st.q_seen[j] and st.q_age[j] < 32) st.q_age[j] += 1;
+         }
+     }
+ 
+@@ -162,6 +263,8 @@ pub const Depth = struct {
+     diag_w_picks: [6]u64 = @splat(0),
+     last_round_width: u32 = 0,
+     diag_zero_depth: u64 = 0,
++    stop_model: ?StopModel = null,
++    probe_full_pct: u32 = 0,
+ 
+     const costs_rows = 64;
+ 
+@@ -171,7 +274,14 @@ pub const Depth = struct {
+         errdefer cal.deinit(gpa);
+         var sampled_cal: ?calib.Calibration = if (set.sampled_cal) try calib.Calibration.init(gpa, block) else null;
+         errdefer if (sampled_cal) |*sc| sc.deinit(gpa);
+-        return .{ .gpa = gpa, .set = set, .costs = try costs.clone(gpa), .cal = cal, .sampled_cal = sampled_cal, .stats = .{ .positions = block } };
++        const probe_pct: u32 = blk: {
++            const raw = std.c.getenv("TF_DSV41_DEPTH_PROBE_PCT") orelse break :blk 0;
++            const s = std.mem.span(raw);
++            if (s.len == 0) break :blk 0;
++            break :blk @min(std.fmt.parseInt(u32, s, 10) catch 0, 100);
++        };
++        const sm = StopModel.loadEnv(gpa);
++        return .{ .gpa = gpa, .set = set, .costs = try costs.clone(gpa), .cal = cal, .sampled_cal = sampled_cal, .stats = .{ .positions = block }, .stop_model = sm, .probe_full_pct = probe_pct };
+     }
+ 
+     pub fn deinit(d: *Depth) void {
+@@ -233,12 +343,24 @@ pub const Depth = struct {
+     }
+ 
+     pub fn chooseForTokens(d: *Depth, slot: u32, conf: []const f64, margins: []const f64, tokens: []const u32, most: usize, alone: bool, first: ?u32, is_sampled: bool) !usize {
++        return d.chooseForAsk(.{ .slot = slot, .conf = conf, .margin = margins, .tokens = tokens, .most = most, .first = first, .sampled = is_sampled }, alone);
++    }
++
++    pub fn chooseForAsk(d: *Depth, a: Ask, alone: bool) !usize {
++        const slot = a.slot;
++        const conf = a.conf;
++        const margins = a.margin;
++        const tokens = a.tokens;
++        const most = a.most;
++        const first = a.first;
++        const is_sampled = a.sampled;
+         const top = @min(@min(most, conf.len), d.set.cap);
+         const st = try d.state(slot);
+         st.first = null;
+         st.q1 = null;
+         st.ms = null;
+         st.sampled = is_sampled;
++        st.last_probe = false;
+         if (top == 0) {
+             st.used_len = 0;
+             st.drafted = false;
+@@ -250,7 +372,16 @@ pub const Depth = struct {
+             var qs: [slot_rows]f64 = undefined;
+             for (conf[0..top], qs[0..top], 0..) |p, *q, j| {
+                 const m: f64 = if (is_sampled and j < margins.len) margins[j] else -1.0;
+-                q.* = cal.qWithMargin(j, p, m);
++                const q_base = cal.qWithMargin(j, p, m);
++                if (is_sampled) {
++                    if (d.stop_model) |*sm| {
++                        q.* = sm.predict(j, conf[0..top], margins, &st.q_ema, q_base, a.sampling_temp, a.sampling_top_k, a.sampling_top_p);
++                    } else {
++                        q.* = q_base;
++                    }
++                } else {
++                    q.* = q_base;
++                }
+             }
+             st.noteQs(qs[0..top]);
+             const lo = d.least(alone, first);
+@@ -260,6 +391,13 @@ pub const Depth = struct {
+                 const vn = @min(d.costs.verify.len, slot_rows);
+                 for (0..vn) |vi| v_solo[vi] = d.costs.verifyMs(1, @intCast(vi + 1));
+                 k = @max(lo, @min(bestK(qs[0..top], v_solo[0..vn], r, lo).k, top));
++                if (d.probe_full_pct > 0 and top > 1) {
++                    const h = (@as(u64, slot) *% 2654435761) ^ (a.position *% 40503);
++                    if (h % 100 < d.probe_full_pct) {
++                        k = top;
++                        st.last_probe = true;
++                    }
++                }
+             } else {
+                 k = @max(lo, @min(bestK(qs[0..top], d.costs.verify, r, lo).k, top));
+             }
+@@ -375,12 +513,19 @@ pub const Depth = struct {
+             const cal = d.calForConst(sm);
+             for (0..cap_w) |j| {
+                 if (st_opt) |st| {
+-                    if (st.q_seen[j]) {
++                    if (st.q_seen[j] and (!d.set.q_decay or j == 0 or st.q_age[j] == 0)) {
+                         qmat[si][j] = st.q_ema[j];
+                     } else if (j > 0) {
+                         const f_prev = @max(cal.factor(j - 1), 0.1);
+                         const f_cur = cal.factor(j);
+-                        qmat[si][j] = @min(@max(qmat[si][j - 1] * @min(f_cur / f_prev, tail_cap), 0.05), calib.q_max);
++                        const ratio = if (d.set.q_decay) @min(@max(f_cur / f_prev, 0.85), tail_cap) else @min(f_cur / f_prev, tail_cap);
++                        const extrap = @min(@max(qmat[si][j - 1] * ratio, 0.05), calib.q_max);
++                        if (st.q_seen[j] and d.set.q_decay) {
++                            const w_fresh = std.math.pow(f64, 0.70, @as(f64, @floatFromInt(st.q_age[j])));
++                            qmat[si][j] = w_fresh * st.q_ema[j] + (1.0 - w_fresh) * extrap;
++                        } else {
++                            qmat[si][j] = extrap;
++                        }
+                     } else {
+                         qmat[si][j] = if (sm) 0.62 else 0.78;
+                     }
+@@ -583,7 +728,7 @@ pub const Depth = struct {
+         return st.rounds.sums().tokens / @as(f64, @floatFromInt(st.rounds.len));
+     }
+ 
+-    pub const Ask = struct { slot: u32, conf: []const f64, margin: []const f64 = &.{}, tokens: []const u32 = &.{}, most: usize, first: ?u32 = null, position: u64 = std.math.maxInt(u64), sampled: bool = false };
++    pub const Ask = struct { slot: u32, conf: []const f64, margin: []const f64 = &.{}, tokens: []const u32 = &.{}, most: usize, first: ?u32 = null, position: u64 = std.math.maxInt(u64), sampled: bool = false, sampling_temp: f64 = 0.0, sampling_top_k: u32 = 0, sampling_top_p: f64 = 1.0 };
+ 
+     fn eligible(d: *Depth, a: Ask) !bool {
+         const st = try d.state(a.slot);
+@@ -655,7 +800,7 @@ pub const Depth = struct {
+         d.close();
+         const alone = (alone_in orelse (asks.len == 1 and other_windows == 0)) and asks.len == 1 and other_windows == 0;
+         if (d.set.joint == 0 or d.set.mode == .static or alone or asks.len + other_windows <= 1) {
+-            for (asks, ks) |a, *k| k.* = try d.chooseForTokens(a.slot, a.conf, a.margin, a.tokens, a.most, alone, a.first, a.sampled);
++            for (asks, ks) |a, *k| k.* = try d.chooseForAsk(a, alone);
+             // Exact-row single windows have no paid padding to spend.
+             return;
+         }
+@@ -906,3 +1051,45 @@ test "generalized bonus counterfactual teaches omitted pos k>=1 only on full-pre
+     try std.testing.expect(d.calForConst(true).kept[1] == 1.0);
+     try std.testing.expect(d.calForConst(true).prob[1] == 0.10);
+ }
++
++test "q_decay unfreezes stale tail q_ema so trapped W=3 streams escape to W=5" {
++    const gpa = std.testing.allocator;
++    var verify = [_]f64{ 23.75, 26.84, 29.69, 33.57, 35.81, 38.91 };
++    var c: Costs = .{ .verify = &verify, .draft = 3.208 };
++    c.draft_by_w[3][0] = 3.208;
++    c.draft_by_w[5][0] = 3.683;
++    var d_off = try Depth.init(gpa, c, 5, .{ .narrow_width = 3, .q_decay = false });
++    defer d_off.deinit();
++    var d_on = try Depth.init(gpa, c, 5, .{ .narrow_width = 3, .q_decay = true });
++    defer d_on.deinit();
++    const st_off = try d_off.state(0);
++    const st_on = try d_on.state(0);
++    st_off.noteQs(&.{ 0.30, 0.28, 0.26, 0.25, 0.20 });
++    st_on.noteQs(&.{ 0.30, 0.28, 0.26, 0.25, 0.20 });
++    for (0..8) |_| {
++        st_off.noteQs(&.{ 0.90, 0.88, 0.86 });
++        st_on.noteQs(&.{ 0.90, 0.88, 0.86 });
++    }
++    const w_off = d_off.chooseDraftWidth(&.{0}, &.{true}, 3, 5, 3);
++    const w_on = d_on.chooseDraftWidth(&.{0}, &.{true}, 3, 5, 3);
++    try std.testing.expectEqual(@as(u32, 3), w_off);
++    try std.testing.expectEqual(@as(u32, 5), w_on);
++}
++
++test "StopModel parseJson and identity recovery on q_base" {
++    const gpa = std.testing.allocator;
++    const raw =
++        \\{"blend":1.0,"bias":[0,0,0,0,0],"weights":[
++        \\[0,0,0,0,0,0,0,0,0,0,0,1.0],
++        \\[0,0,0,0,0,0,0,0,0,0,0,1.0],
++        \\[0,0,0,0,0,0,0,0,0,0,0,1.0],
++        \\[0,0,0,0,0,0,0,0,0,0,0,1.0],
++        \\[0,0,0,0,0,0,0,0,0,0,0,1.0]]}
++    ;
++    const sm = try StopModel.parseJson(gpa, raw);
++    const conf = [_]f64{ 0.72, 0.55, 0.41 };
++    const marg = [_]f64{ 1.4, 0.3, 0.1 };
++    const qema = [_]f64{ 0.65, 0.50, 0.40 };
++    try std.testing.expectApproxEqAbs(@as(f64, 0.63), sm.predict(0, &conf, &marg, &qema, 0.63, 1.0, 20, 1.0), 1e-9);
++    try std.testing.expectApproxEqAbs(@as(f64, 0.42), sm.predict(2, &conf, &marg, &qema, 0.42, 0.7, 0, 0.95), 1e-9);
++}
+diff --git a/zig/src/families/deepseek_v41/draft/dspark.zig b/zig/src/families/deepseek_v41/draft/dspark.zig
+index 56fe9f99..a7045bac 100644
+--- a/zig/src/families/deepseek_v41/draft/dspark.zig
++++ b/zig/src/families/deepseek_v41/draft/dspark.zig
+@@ -67,12 +67,13 @@ pub const Params = struct {
+         return .{ .seed = s.seed & ((@as(u64, 1) << 63) - 1), .pos0 = p + 1, .top_k = s.top_k, .sampled = true, .temperature = s.temperature, .top_p = s.top_p, .min_p = s.min_p };
+     }
+ 
+-    /// Like `of`, scaling draft proposal temperature by `scale` (1.0 = unchanged, 0.0 = greedy draft).
++    /// Like `of`, scaling draft proposal temperature by `scale` (1.0 = unchanged, 0.0 = greedy draft),
++    /// applying optional regime-aware top_k scale override and temperature floor.
+     pub fn ofScaled(smp: ?Sampling, p: u64, scale: f64) Params {
+-        if (scale == 1.0) return of(smp, p);
+         const s = smp orelse return .{ .pos0 = p + 1 };
+         if (s.temperature <= 0.0 or scale <= 0.0) return .{ .pos0 = p + 1 };
+-        return .{ .seed = s.seed & ((@as(u64, 1) << 63) - 1), .pos0 = p + 1, .top_k = s.top_k, .sampled = true, .temperature = s.temperature * scale, .top_p = s.top_p, .min_p = s.min_p };
++        const t = draftTemperature(s.temperature, s.top_k, scale);
++        return .{ .seed = s.seed & ((@as(u64, 1) << 63) - 1), .pos0 = p + 1, .top_k = s.top_k, .sampled = true, .temperature = t, .top_p = s.top_p, .min_p = s.min_p };
+     }
+ 
+     pub fn sampling(p: Params) ?Sampling {
+@@ -452,6 +453,37 @@ test "the context ring and the block's ids" {
+     try std.testing.expectEqual(@as(usize, 2), accept(&.{ 1, 5, 6, 9 }, &.{ 5, 6, 7, 8 }));
+ }
+ 
++var draft_temp_topk_cached: ?f64 = null;
++var draft_temp_floor_cached: ?f64 = null;
++
++pub fn draftTempScaleTopK() f64 {
++    if (draft_temp_topk_cached) |v| return v;
++    const v = @import("sys").environment.read(f64, "TF_DSV41_DRAFT_TEMP_SCALE_TOPK", 0.0) catch 0.0;
++    const clean = if (std.math.isFinite(v) and v > 0.0) v else 0.0;
++    draft_temp_topk_cached = clean;
++    return clean;
++}
++
++pub fn draftTempFloor() f64 {
++    if (draft_temp_floor_cached) |v| return v;
++    const v = @import("sys").environment.read(f64, "TF_DSV41_DRAFT_TEMP_FLOOR", 0.0) catch 0.0;
++    const clean = if (std.math.isFinite(v) and v > 0.0) v else 0.0;
++    draft_temp_floor_cached = clean;
++    return clean;
++}
++
++/// Pure regime-aware proposal temperature shared bit-identically by Params.ofScaled and device tryLaunch.
++pub fn draftTemperatureWith(temp: f64, top_k: u32, base_scale: f64, topk_scale: f64, floor: f64) f64 {
++    const sc = if (top_k > 0 and top_k <= 64 and topk_scale > 0.0) topk_scale else base_scale;
++    const scaled = temp * sc;
++    if (floor > 0.0 and scaled < temp) return @min(temp, @max(floor, scaled));
++    return scaled;
++}
++
++pub fn draftTemperature(temp: f64, top_k: u32, base_scale: f64) f64 {
++    return draftTemperatureWith(temp, top_k, base_scale, draftTempScaleTopK(), draftTempFloor());
++}
++
+ /// Read TF_DSV41_DRAFT_TEMP_SCALE (default 1.0 = unchanged, 0.0 = greedy draft).
+ pub fn draftTempScale() !f64 {
+     return @import("sys").environment.read(f64, "TF_DSV41_DRAFT_TEMP_SCALE", 1.0);
+@@ -495,6 +527,14 @@ test "adaptiveScale relaxes high-confidence streams toward 1.0 and preserves low
+     try std.testing.expectEqual(@as(f64, 1.0), adaptiveScale(1.0, true, 0.40));
+ }
+ 
++test "draftTemperatureWith applies top_k scale override and prevents low-T double sharpening" {
++    try std.testing.expectApproxEqAbs(@as(f64, 0.88), draftTemperatureWith(1.0, 20, 0.70, 0.88, 0.70), 1e-12);
++    try std.testing.expectApproxEqAbs(@as(f64, 0.70), draftTemperatureWith(1.0, 0, 0.70, 0.88, 0.70), 1e-12);
++    try std.testing.expectApproxEqAbs(@as(f64, 0.70), draftTemperatureWith(0.7, 0, 0.70, 0.88, 0.70), 1e-12);
++    try std.testing.expectApproxEqAbs(@as(f64, 0.30), draftTemperatureWith(0.3, 0, 0.70, 0.88, 0.70), 1e-12);
++    try std.testing.expectApproxEqAbs(@as(f64, 0.70), draftTemperatureWith(1.0, 20, 0.70, 0.0, 0.0), 1e-12);
++}
++
+ test "confidence EMA initializes, preserves empty input and follows the exact recurrence" {
+     try std.testing.expectEqual(@as(?f64, null), updateConfEma(null, &.{}));
+     const initial = updateConfEma(null, &.{ 0.25, 0.75 });
+diff --git a/zig/src/families/deepseek_v41/draft/policy.zig b/zig/src/families/deepseek_v41/draft/policy.zig
+index 5e4f3ab2..c79aae2e 100644
+--- a/zig/src/families/deepseek_v41/draft/policy.zig
++++ b/zig/src/families/deepseek_v41/draft/policy.zig
+@@ -67,11 +67,31 @@ pub const Policy = struct {
+             const q = try arena.alloc(f64, main);
+             const is_sampled = streamSampled(w.stream.sampling);
+             const cal = p.depth.calForConst(is_sampled);
++            const temp: f64 = if (w.stream.sampling) |smp| smp.temperature else 0.0;
++            const top_k: u32 = if (w.stream.sampling) |smp| smp.top_k else 0;
++            const top_p: f64 = if (w.stream.sampling) |smp| smp.top_p else 1.0;
++            const dslot = if (s.slot < p.depth.slots.items.len) p.depth.slots.items[s.slot] else null;
++            const q_ema_slice: []const f64 = if (dslot) |*ds| ds.q_ema[0..@min(main, ds.q_ema.len)] else &.{};
++            const probed = if (dslot) |ds| ds.last_probe else false;
+             for (s.conf[0..main], q, 0..) |c, *v, j| {
+                 const m: f64 = if (is_sampled and j < s.margin.len) s.margin[j] else -1.0;
+                 v.* = cal.qWithMargin(j, c, m);
+             }
+-            try la.append(arena, .{ .slot = s.slot, .start = s.start, .most = main, .k = k, .conf = s.conf[0..main], .q = q });
++            const m_len = @min(main, s.margin.len);
++            try la.append(arena, .{
++                .slot = s.slot,
++                .start = s.start,
++                .most = main,
++                .k = k,
++                .conf = s.conf[0..main],
++                .q = q,
++                .margin = s.margin[0..m_len],
++                .q_ema = q_ema_slice,
++                .temp = temp,
++                .top_k = top_k,
++                .top_p = top_p,
++                .probe = probed,
++            });
+         }
+         acclog.choose(windows.len, total, others, la.items);
+     }
+@@ -94,7 +114,20 @@ pub const Policy = struct {
+             const conf = try arena.dupe(f64, st.?.conf[0..main]);
+             const margin = try arena.dupe(f64, st.?.margin[0..main]);
+             const toks = try arena.dupe(u32, st.?.held[0..main]);
+-            try asks.append(arena, .{ .slot = st.?.slot, .conf = conf, .margin = margin, .tokens = toks, .most = main, .first = st.?.held[0], .position = st.?.start, .sampled = streamSampled(w.stream.sampling) });
++            const smp = w.stream.sampling;
++            try asks.append(arena, .{
++                .slot = st.?.slot,
++                .conf = conf,
++                .margin = margin,
++                .tokens = toks,
++                .most = main,
++                .first = st.?.held[0],
++                .position = st.?.start,
++                .sampled = streamSampled(smp),
++                .sampling_temp = if (smp) |sm| sm.temperature else 0.0,
++                .sampling_top_k = if (smp) |sm| sm.top_k else 0,
++                .sampling_top_p = if (smp) |sm| sm.top_p else 1.0,
++            });
+             try at.append(arena, i);
+         }
+         if ((p.depth.set.plain_streams > 0 and windows.len >= p.depth.set.plain_streams) or p.depth.shouldBypass(windows.len)) {
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_device.zig b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+index 37d7071e..70114e2b 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+@@ -223,7 +223,7 @@ pub fn tryLaunch(x: *SlotPass) !void {
+             }
+             fparams[j] = .{
+                 .seed = si.seed & ((@as(u64, 1) << 63) - 1),
+-                .temp = si.temperature * x.draft_temp_scale,
++                .temp = dspark.draftTemperature(si.temperature, si.top_k, x.draft_temp_scale),
+                 .top_p = resolveTopP(true, si.top_p),
+                 .sampled = 1,
+                 .top_k = @intCast(si.top_k),
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 77a14f91..dc9bc4f9 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -181,6 +181,11 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_DS_NUC_GAMMA", .scope = .dsv41, .kind = .real, .forms = "a finite number >= 0 (0066 soft nucleus survival penalty gamma for uncertified K=64 draft fallback; default 0)" },
+     .{ .name = "TF_DSV41_DS_COMPACT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 enables bit-exact post-final-attention W=3->J=2 row compaction at S>=3; default 1)" },
+     .{ .name = "TF_DSV41_DS_COMPACT_ADAPT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (per-round adaptive J=2/J=3 on W=3 S>=3 when acceptance clears +2% margin; default 0)" },
++    .{ .name = "TF_DSV41_Q_DECAY", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (relax stale unobserved tail q_ema entries in chooseDraftWidth toward live extrapolated acceptance; default 0)" },
++    .{ .name = "TF_DSV41_DRAFT_TEMP_SCALE_TOPK", .scope = .dsv41, .kind = .real, .forms = "a finite number >= 0 (proposal temperature scale override for exact top_k<=64 streams; 0 = use TF_DSV41_DRAFT_TEMP_SCALE)" },
++    .{ .name = "TF_DSV41_DRAFT_TEMP_FLOOR", .scope = .dsv41, .kind = .real, .forms = "a finite number >= 0 (floor on scaled draft proposal temperature min(T, max(floor, T*scale)); 0 = off)" },
++    .{ .name = "TF_DSV41_STOP_MODEL", .scope = .dsv41, .kind = .path, .forms = "optional JSON path to 12-feature conditional-survival logistic stop model (unset = off)" },
++    .{ .name = "TF_DSV41_DEPTH_PROBE_PCT", .scope = .dsv41, .kind = .u32, .max = 100, .forms = "0..100 percentage of solo rounds probing full draft depth for uncensored accept logging (default 0)" },
+     .{ .name = "TF_DSV41_BUCKET_VERIFY", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 measures padded verify buckets V[*,9]/V[*,11] directly and uses bucket-aware interpolation; default 1)" },
+     .{ .name = "TF_DSV41_MHC_PROJ_DEFER", .scope = .dsv41, .kind = .u32, .only = &.{ 0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15 }, .forms = "0 (off), 1..5 (all), or 11..15 (backbone-only) for 0059 ALL4 boundary + fused deferred proj_coef" },
+     .{ .name = "TF_DSV41_MHC_PROJ_MIN_ROWS", .scope = .dsv41, .kind = .u32, .max = 64, .forms = "0..64 (0059 minimum window rows n to activate deferred proj_coef; default 0)" },
+-- 
+2.53.0
+

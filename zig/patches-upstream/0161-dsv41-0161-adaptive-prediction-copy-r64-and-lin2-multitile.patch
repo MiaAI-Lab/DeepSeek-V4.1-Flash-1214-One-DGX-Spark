@@ -1,0 +1,677 @@
+From ae51bbe83839f26cf5b68bf3285eec3f3d02646a Mon Sep 17 00:00:00 2001
+From: perf-porter <perf-porter@local>
+Date: Fri, 1 Jan 2027 00:42:48 +0200
+Subject: [PATCH] dsv41: 0161 adaptive C=1 OpenAI prediction copy-drafting up
+ to R=64 and bit-exact lin2 multi-tile M=17..64 (2x 0172+0188+0194)
+
+
+diff --git a/zig/kernels/cuda/exl3_block/lin2.cu b/zig/kernels/cuda/exl3_block/lin2.cu
+index de0a5b4f..6bbf6d87 100644
+--- a/zig/kernels/cuda/exl3_block/lin2.cu
++++ b/zig/kernels/cuda/exl3_block/lin2.cu
+@@ -39,144 +39,153 @@ __global__ void __launch_bounds__(WK * 32, MINB) lanes2_kernel(const dsv41_x3seg
+     const size_t gstride = (size_t)G * s.stride_k;
+     const int col0 = nb * 128;
+ 
+-    float acc[2][8][2][4];
++    // Handle M=17..64 in 32-row passes (1 pass for 17..32, 2 passes for 33..64 — cuts DRAM weight reads 33-50% at R=48/64).
++    for (int base_m = 0; base_m < M; base_m += 32) {
++        const int npass = (M - base_m > 16) ? 2 : 1;
++        float acc[2][8][2][4];
+ #pragma unroll
+-    for (int u = 0; u < 2; ++u)
++        for (int u = 0; u < 2; ++u)
+ #pragma unroll
+-        for (int i = 0; i < 8; ++i)
++            for (int i = 0; i < 8; ++i)
+ #pragma unroll
+-            for (int h = 0; h < 2; ++h)
++                for (int h = 0; h < 2; ++h)
+ #pragma unroll
+-                for (int c = 0; c < 4; ++c) acc[u][i][h][c] = 0.f;
++                    for (int c = 0; c < 4; ++c) acc[u][i][h][c] = 0.f;
+ 
+-    // each tile's walk rows (pass u: rows 16 u ..), clamped as the original's
+-    const half* x0[2];
+-    const half* x1[2];
++        // each tile's walk rows (pass u: rows base_m + 16*u ..), clamped as the original's
++        const half* x0[2];
++        const half* x1[2];
+ #pragma unroll
+-    for (int u = 0; u < 2; ++u) {
+-        const int m0 = 16 * u, R = min(16, M - m0);
+-        const int r0 = m0 + (g < R ? g : R - 1), r1 = m0 + (g + 8 < R ? g + 8 : R - 1);
+-        x0[u] = xh + (size_t)r0 * K;
+-        x1[u] = xh + (size_t)r1 * K;
+-    }
+-    uint32_t cur[GW], nxt[GW];
+-    if (groups > 0) load_group(base, cur);
+-    pdl_wait();                                               // weights above, xh / Z / counters below
+-    uint32_t a[2][4], an[2][4];
+-    if (steps > 0) {
+-        load_a(x0[0], x1[0], kt0, t, a[0]);
+-        load_a(x0[1], x1[1], kt0, t, a[1]);
+-    }
++        for (int u = 0; u < 2; ++u) {
++            const int m0 = (u < npass) ? (base_m + 16 * u) : base_m;
++            const int R = min(16, M - m0);
++            const int r0 = m0 + (g < R ? g : R - 1), r1 = m0 + (g + 8 < R ? g + 8 : R - 1);
++            x0[u] = xh + (size_t)r0 * K;
++            x1[u] = xh + (size_t)r1 * K;
++        }
++        uint32_t cur[GW], nxt[GW];
++        if (groups > 0) load_group(base, cur);
++        if (base_m == 0) pdl_wait();                          // weights above, xh / Z / counters below
++        uint32_t a[2][4], an[2][4];
++        if (steps > 0) {
++            load_a(x0[0], x1[0], kt0, t, a[0]);
++            if (npass == 2) load_a(x0[1], x1[1], kt0, t, a[1]);
++        }
+ #pragma unroll 1
+-    for (int gi = 0; gi < groups; ++gi) {
+-        if (gi + 1 < groups) load_group(base + (size_t)(gi + 1) * gstride, nxt);
++        for (int gi = 0; gi < groups; ++gi) {
++            if (gi + 1 < groups) load_group(base + (size_t)(gi + 1) * gstride, nxt);
++#pragma unroll
++            for (int st = 0; st < G; ++st) {
++                const int i = gi * G + st;
++                if (i + 1 < steps) {
++                    load_a(x0[0], x1[0], kt0 + i + 1, t, an[0]);
++                    if (npass == 2) load_a(x0[1], x1[1], kt0 + i + 1, t, an[1]);
++                }
+ #pragma unroll
+-        for (int st = 0; st < G; ++st) {
+-            const int i = gi * G + st;
+-            if (i + 1 < steps) {
+-                load_a(x0[0], x1[0], kt0 + i + 1, t, an[0]);
+-                load_a(x0[1], x1[1], kt0 + i + 1, t, an[1]);
+-            }
++                for (int j = 0; j < 8; j += 2) {
++                    uint32_t b[2][2][2];
++                    pair_frags<K2, CB>(cur, st, j, lane, b);
++                    mma16816(acc[0][j][0], a[0], b[0][0]);
++                    mma16816(acc[0][j][1], a[0], b[0][1]);
++                    mma16816(acc[0][j + 1][0], a[0], b[1][0]);
++                    mma16816(acc[0][j + 1][1], a[0], b[1][1]);
++                    if (npass == 2) {
++                        mma16816(acc[1][j][0], a[1], b[0][0]);
++                        mma16816(acc[1][j][1], a[1], b[0][1]);
++                        mma16816(acc[1][j + 1][0], a[1], b[1][0]);
++                        mma16816(acc[1][j + 1][1], a[1], b[1][1]);
++                    }
++                }
+ #pragma unroll
+-            for (int j = 0; j < 8; j += 2) {
+-                uint32_t b[2][2][2];
+-                pair_frags<K2, CB>(cur, st, j, lane, b);
++                for (int c = 0; c < 4; ++c) a[0][c] = an[0][c];
++                if (npass == 2) {
+ #pragma unroll
+-                for (int u = 0; u < 2; ++u) {
+-                    mma16816(acc[u][j][0], a[u], b[0][0]);
+-                    mma16816(acc[u][j][1], a[u], b[0][1]);
+-                    mma16816(acc[u][j + 1][0], a[u], b[1][0]);
+-                    mma16816(acc[u][j + 1][1], a[u], b[1][1]);
++                    for (int c = 0; c < 4; ++c) a[1][c] = an[1][c];
+                 }
+             }
+ #pragma unroll
+-            for (int u = 0; u < 2; ++u)
+-#pragma unroll
+-                for (int c = 0; c < 4; ++c) a[u][c] = an[u][c];
++            for (int c = 0; c < GW; ++c) cur[c] = nxt[c];
+         }
+-#pragma unroll
+-        for (int c = 0; c < GW; ++c) cur[c] = nxt[c];
+-    }
+-
+-    pdl_trigger();                                            // every weight is read
+ 
+-    // -- per tile, the original's statements after its k loop (its pass: m0 16 u, its counters) -----------------
+-#pragma unroll
+-    for (int pass = 0; pass < 2; ++pass) {
+-        const int m0 = 16 * pass, R = min(16, M - m0);
+-        for (int rlo = 0; rlo < R; rlo += 8) {
+-            const int rn = min(R - rlo, 8);
+-            __syncthreads();
+-            if (on && g < RH) {
+-#pragma unroll
+-                for (int i = 0; i < 8; ++i)
+-#pragma unroll
+-                    for (int h = 0; h < 2; ++h) {
+-                        const int col = i * 16 + h * 8 + 2 * t;
+-                        *reinterpret_cast<float2*>(red + (warp * RH + g) * 128 + col) =
+-                            rlo ? make_float2(acc[pass][i][h][2], acc[pass][i][h][3])
+-                                : make_float2(acc[pass][i][h][0], acc[pass][i][h][1]);
+-                    }
+-            }
+-            __syncthreads();
++        // -- per tile, the original's statements after its k loop (its pass: m0 = base_m + 16*pass, its counters) ----
++        for (int pass = 0; pass < npass; ++pass) {
++            const int m0 = base_m + 16 * pass, R = min(16, M - m0);
++            const int pass_idx = (base_m >> 4) + pass;
++            for (int rlo = 0; rlo < R; rlo += 8) {
++                const int rn = min(R - rlo, 8);
++                __syncthreads();
++                if (on && g < RH) {
++#pragma unroll
++                    for (int i = 0; i < 8; ++i)
++#pragma unroll
++                        for (int h = 0; h < 2; ++h) {
++                            const int col = i * 16 + h * 8 + 2 * t;
++                            *reinterpret_cast<float2*>(red + (warp * RH + g) * 128 + col) =
++                                rlo ? make_float2(acc[pass][i][h][2], acc[pass][i][h][3])
++                                    : make_float2(acc[pass][i][h][0], acc[pass][i][h][1]);
++                        }
++                }
++                __syncthreads();
+ 
+-            if (SK == 1) {
+-                for (int r = warp; r < rn; r += WK) {
+-                    float v[4];
+-                    const float4 u = *reinterpret_cast<const float4*>(red + r * 128 + 4 * lane);
+-                    v[0] = u.x; v[1] = u.y; v[2] = u.z; v[3] = u.w;
+-                    for (int w = 1; w < wk; ++w) {
+-                        const float4 qv = *reinterpret_cast<const float4*>(red + (w * RH + r) * 128 + 4 * lane);
+-                        v[0] += qv.x; v[1] += qv.y; v[2] += qv.z; v[3] += qv.w;
++                if (SK == 1) {
++                    for (int r = warp; r < rn; r += WK) {
++                        float v[4];
++                        const float4 u = *reinterpret_cast<const float4*>(red + r * 128 + 4 * lane);
++                        v[0] = u.x; v[1] = u.y; v[2] = u.z; v[3] = u.w;
++                        for (int w = 1; w < wk; ++w) {
++                            const float4 qv = *reinterpret_cast<const float4*>(red + (w * RH + r) * 128 + 4 * lane);
++                            v[0] += qv.x; v[1] += qv.y; v[2] += qv.z; v[3] += qv.w;
++                        }
++                        dsv41_x3seg::finish(v, lane, svh, nullptr, col0 + 4 * lane);
++                        dsv41_x3seg::store_or_rot(v, lane, y, y_dtype, (size_t)(m0 + rlo + r) * ld + col0 + 4 * lane, s.rot_suh, col0 + 4 * lane);
+                     }
+-                    dsv41_x3seg::finish(v, lane, svh, nullptr, col0 + 4 * lane);
+-                    dsv41_x3seg::store_or_rot(v, lane, y, y_dtype, (size_t)(m0 + rlo + r) * ld + col0 + 4 * lane, s.rot_suh, col0 + 4 * lane);
+-                }
+-            } else {
+-                for (int idx = threadIdx.x; idx < rn * 32; idx += WK * 32) {
+-                    const int r = idx >> 5, c = 4 * (idx & 31);
+-                    float4 sm = *reinterpret_cast<const float4*>(red + r * 128 + c);
+-                    for (int w = 1; w < wk; ++w) {
+-                        const float4 qv = *reinterpret_cast<const float4*>(red + (w * RH + r) * 128 + c);
+-                        sm.x += qv.x; sm.y += qv.y; sm.z += qv.z; sm.w += qv.w;
++                } else {
++                    for (int idx = threadIdx.x; idx < rn * 32; idx += WK * 32) {
++                        const int r = idx >> 5, c = 4 * (idx & 31);
++                        float4 sm = *reinterpret_cast<const float4*>(red + r * 128 + c);
++                        for (int w = 1; w < wk; ++w) {
++                            const float4 qv = *reinterpret_cast<const float4*>(red + (w * RH + r) * 128 + c);
++                            sm.x += qv.x; sm.y += qv.y; sm.z += qv.z; sm.w += qv.w;
++                        }
++                        *reinterpret_cast<float4*>(Z + ((size_t)split * M + m0 + rlo + r) * N + col0 + c) = sm;
+                     }
+-                    *reinterpret_cast<float4*>(Z + ((size_t)split * M + m0 + rlo + r) * N + col0 + c) = sm;
+                 }
+             }
+-        }
+-        if (SK > 1) {
+-            __threadfence();
+-            __syncthreads();
+-            if (threadIdx.x == 0) last = atomicAdd(counters + pass * NB + nb, 1) == SK - 1;
+-            __syncthreads();
+-            if (last) {
++            if (SK > 1) {
+                 __threadfence();
+-                for (int r = warp; r < R; r += WK) {
+-                    const size_t at = ((size_t)m0 + r) * N + col0 + 4 * lane;
+-                    float4 sm = __ldcg(reinterpret_cast<const float4*>(Z + at));
+-                    for (int qq = 1; qq < SK; ++qq) {
+-                        const float4 u = __ldcg(reinterpret_cast<const float4*>(Z + (size_t)qq * M * N + at));
+-                        sm.x += u.x; sm.y += u.y; sm.z += u.z; sm.w += u.w;
+-                    }
+-                    float v[4] = {sm.x, sm.y, sm.z, sm.w};
+-                    dsv41_x3seg::finish(v, lane, svh, nullptr, col0 + 4 * lane);
+-                    dsv41_x3seg::store_or_rot(v, lane, y, y_dtype, (size_t)(m0 + r) * ld + col0 + 4 * lane, s.rot_suh, col0 + 4 * lane);
++                __syncthreads();
++                if (threadIdx.x == 0) last = atomicAdd(counters + pass_idx * NB + nb, 1) == SK - 1;
++                __syncthreads();
++                if (last) {
++                    __threadfence();
++                    for (int r = warp; r < R; r += WK) {
++                        const size_t at = ((size_t)m0 + r) * N + col0 + 4 * lane;
++                        float4 sm = __ldcg(reinterpret_cast<const float4*>(Z + at));
++                        for (int qq = 1; qq < SK; ++qq) {
++                            const float4 u = __ldcg(reinterpret_cast<const float4*>(Z + (size_t)qq * M * N + at));
++                            sm.x += u.x; sm.y += u.y; sm.z += u.z; sm.w += u.w;
++                        }
++                        float v[4] = {sm.x, sm.y, sm.z, sm.w};
++                        dsv41_x3seg::finish(v, lane, svh, nullptr, col0 + 4 * lane);
++                        dsv41_x3seg::store_or_rot(v, lane, y, y_dtype, (size_t)(m0 + r) * ld + col0 + 4 * lane, s.rot_suh, col0 + 4 * lane);
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+-                    __syncwarp();
+-                    if ((reinterpret_cast<uintptr_t>(Z) & 127u) == 0u) {
+-                        for (int ci = lane; ci < 4 * SK; ci += 32) {
+-                            const int qq = ci >> 2, cl = ci & 3;
+-                            const float* zp = Z + ((size_t)qq * M + (m0 + r)) * N + col0 + cl * 32;
+-                            asm volatile("discard.global.L2 [%0], 128;" :: "l"(zp) : "memory");
++                        __syncwarp();
++                        if ((reinterpret_cast<uintptr_t>(Z) & 127u) == 0u) {
++                            for (int ci = lane; ci < 4 * SK; ci += 32) {
++                                const int qq = ci >> 2, cl = ci & 3;
++                                const float* zp = Z + ((size_t)qq * M + (m0 + r)) * N + col0 + cl * 32;
++                                asm volatile("discard.global.L2 [%0], 128;" :: "l"(zp) : "memory");
++                            }
+                         }
+-                    }
+ #endif
++                    }
++                    if (threadIdx.x == 0) counters[pass_idx * NB + nb] = 0;
+                 }
+-                if (threadIdx.x == 0) counters[pass * NB + nb] = 0;
+             }
++            __syncthreads();
+         }
+-        __syncthreads();
+     }
++    pdl_trigger();                                            // after epilogue / split-K reduction
+ }
+ 
+ // -- linear.cu's linear_kernel (the head, the drafter's projections), two row tiles a pass (M 17-32) -------------
+diff --git a/zig/src/cuda/exl3_block_dense.zig b/zig/src/cuda/exl3_block_dense.zig
+index 46bf6c7e..c5e8c906 100644
+--- a/zig/src/cuda/exl3_block_dense.zig
++++ b/zig/src/cuda/exl3_block_dense.zig
+@@ -461,8 +461,8 @@ pub const Ops = struct {
+             }
+         };
+         var use_lin2 = false;
+-        if (o.f.lin2) |l2| if (l2.mode.lanes and twoTile(M) and width_ok) {
+-            f = l2.lanes[ki][if (wk == 8) 1 else 0]; // TF_DSV41_LIN2: the same programs, one pass over the weights
++        if (o.f.lin2) |l2| if (l2.mode.lanes and lin2.multiTile(M) and width_ok) {
++            f = l2.lanes[ki][if (wk == 8) 1 else 0]; // TF_DSV41_LIN2: one weight pass per 32 rows (M=17..64)
+             use_lin2 = true;
+         };
+         try o.tableLaunchSmem(f, tab, y_dtype, M, programs, wk, if (use_lin2) redSmem(wk, M) else lanesRedSmem(wk, M), pdl);
+@@ -663,6 +663,13 @@ test "TF_DSV41_LIN2: only the original's two-pass launches (17-32 rows) take the
+     for (33..129) |m| try t.expect(!twoTile(m));
+ }
+ 
++test "TF_DSV41_LIN2: multiTile covers 17-64 rows for lanes2_kernel" {
++    const t = std.testing;
++    for (1..17) |m| try t.expect(!lin2.multiTile(m));
++    for (17..65) |m| try t.expect(lin2.multiTile(m));
++    for (65..129) |m| try t.expect(!lin2.multiTile(m));
++}
++
+ test "TF_DSV41_LIN2_CLUSTER: the reader, and the launches the cluster variant takes" {
+     const t = std.testing;
+     for ([_]?[]const u8{ null, "", "0" }) |v| try t.expect(!try lin2Cluster(v));
+diff --git a/zig/src/cuda/exl3_block_lin2.zig b/zig/src/cuda/exl3_block_lin2.zig
+index e08fd11f..7e0e4107 100644
+--- a/zig/src/cuda/exl3_block_lin2.zig
++++ b/zig/src/cuda/exl3_block_lin2.zig
+@@ -59,6 +59,11 @@ pub fn twoTile(m: usize) bool {
+     return m > 16 and m <= 32;
+ }
+ 
++/// lanes2_kernel handles rows 17-64 in 32-row passes (cuts DRAM weight reads 33-50% at R=48/64).
++pub fn multiTile(m: usize) bool {
++    return m > 16 and m <= 64;
++}
++
+ /// lin2.cu's instances: lanes2 at dense3's widths (4- and 8-warp CTAs); linear2 with or without k-step prefetch.
+ pub const Lin2 = struct {
+     module: cuda.Module,
+diff --git a/zig/src/families/deepseek_v41/calib_gpu.zig b/zig/src/families/deepseek_v41/calib_gpu.zig
+index 9c386d0f..65374cfc 100644
+--- a/zig/src/families/deepseek_v41/calib_gpu.zig
++++ b/zig/src/families/deepseek_v41/calib_gpu.zig
+@@ -63,7 +63,7 @@ pub fn measure(gpa: Allocator, m: *model.Model, ids: []const u32, how: cm.Method
+     const f = &m.f;
+     const tgt = gt.target();
+     const pass = m.draftPass();
+-    const rows: u32 = @min(cm.max_rows, if (gt.rows != null) rowtab.seg_max else gt.max_rows);
++    const rows: u32 = @min(cm.max_rows, if (gt.rows != null) costs_mod.slot_rows else gt.max_rows);
+     var plan = try cm.Plan.init(gpa, m.slots, rows_cap, rows, how, pass != null);
+     defer plan.deinit(gpa);
+     if (ids.len < 2) return error.CalibPrompt;
+diff --git a/zig/src/families/deepseek_v41/draft/costs.zig b/zig/src/families/deepseek_v41/draft/costs.zig
+index 04e67cd2..118e4c5a 100644
+--- a/zig/src/families/deepseek_v41/draft/costs.zig
++++ b/zig/src/families/deepseek_v41/draft/costs.zig
+@@ -3,7 +3,9 @@ const std = @import("std");
+ const Allocator = std.mem.Allocator;
+ 
+ pub const max_rows = 64; // the widest row-graph bucket (TF_DSV41_GRAPH_ROWS_MAX)
+-pub const slot_rows = 16; // a slot's window at most (MAX_ROWS)
++pub const slot_rows = 16; // a slot's ordinary decode window / verify_multi calib width (MAX_ROWS)
++pub const copy_rows = 48; // 0188: default C=1 prediction copy-drafting window cap (reuses R=48 row bucket)
++pub const copy_rows_max = 64; // 0188: maximum opt-in C=1 prediction copy-drafting window cap (R=64 bucket)
+ pub const max_draft_slots = 4; // reachable D[S, W] draft table width (S = 1..4)
+ pub const max_draft_widths = 6; // indexed by width W = 1..5
+ pub const wide = [_]u32{ 24, 32, 48, 64 }; // the shared buckets calib.py times on several slots
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+index 822bc624..e031987b 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -136,16 +136,17 @@ pub const Lanes = struct {
+     pub fn attach(x: *Lanes, e: *lanes.Engine) void {
+         if (!x.opts.lane_alloc) e.trim = x.policy.rows();
+     }
+-    /// What the engine's Config reads of this model: 16 rows a slot, `batch_rows` a shared forward, the table's costs.
++    /// What the engine's Config reads of this model: 16 (or 32 for 0173 copy) rows a slot, `batch_rows` a shared forward, the table's costs.
+     pub fn model(x: *Lanes, arena: Allocator, batch_rows: u32) !lanes.Model {
+         x.policy.depth.forward_rows = batch_rows;
+         const v = x.policy.depth.costs.verify;
+-        const window = try arena.alloc(lanes.config.Cost, @min(v.len, costs_mod.slot_rows));
++        const win_max: u32 = @import("lookup.zig").copyMaxRows();
++        const window = try arena.alloc(lanes.config.Cost, @min(v.len, win_max));
+         for (window, 0..) |*w, i| w.* = .{ .width = @intCast(i + 1), .ms = v[i] };
+         const shared = try arena.alloc(lanes.config.Cost, @min(v.len, batch_rows));
+         for (shared, 0..) |*w, i| w.* = .{ .width = @intCast(i + 1), .ms = v[i] };
+         const alloc = x.opts.lane_alloc;
+-        return .{ .fixed_draft_block = alloc, .learn_row_costs = alloc, .allocate_shared_drafts = alloc, .root_copies = alloc, .own_copy_rates = alloc, .lone_cost_tile = if (alloc) 4 else 0, .plain_guard = alloc, .copy_first = x.opts.copy_first, .exact_width = costs_mod.slot_rows, .mtp = true, .speculate = true, .speculate_early = false, .drafts = x.opts.shape.block, .window_costs = window, .mtp_step_ms = 0.0, .hidden_rows = true, .batch_rows = batch_rows, .max_streams = x.opts.slots, .shared_costs = shared, .draft_probabilities = true, .draft_streams = true, .plain_streams = @intCast(x.opts.depth.plain_streams), .join_tail = x.target.vtable.tail != null and try joinTail(), .piece_runs = try envOn("TF_DSV41_PIECE_RUNS"), .join_drafts = try envOn("TF_DSV41_JOIN_DRAFTS"), .replay_runs = try envOn("TF_DSV41_REPLAY_RUNS") };
++        return .{ .fixed_draft_block = alloc, .learn_row_costs = alloc, .allocate_shared_drafts = alloc, .root_copies = alloc, .own_copy_rates = alloc, .lone_cost_tile = if (alloc) 4 else 0, .plain_guard = alloc, .copy_first = x.opts.copy_first, .exact_width = win_max, .mtp = true, .speculate = true, .speculate_early = false, .drafts = x.opts.shape.block, .window_costs = window, .mtp_step_ms = 0.0, .hidden_rows = true, .batch_rows = batch_rows, .max_streams = x.opts.slots, .shared_costs = shared, .draft_probabilities = true, .draft_streams = true, .plain_streams = @intCast(x.opts.depth.plain_streams), .join_tail = x.target.vtable.tail != null and try joinTail(), .piece_runs = try envOn("TF_DSV41_PIECE_RUNS"), .join_drafts = try envOn("TF_DSV41_JOIN_DRAFTS"), .replay_runs = try envOn("TF_DSV41_REPLAY_RUNS") };
+     }
+ 
+     /// TF_DSV41_TAIL_JOIN=1: a prompt in pieces leaves its last token to its first round's shared window (default off).
+diff --git a/zig/src/families/deepseek_v41/draft/lookup.zig b/zig/src/families/deepseek_v41/draft/lookup.zig
+index 17e9af01..5ca2d262 100644
+--- a/zig/src/families/deepseek_v41/draft/lookup.zig
++++ b/zig/src/families/deepseek_v41/draft/lookup.zig
+@@ -26,6 +26,28 @@ pub const vbase: u32 = 1 << 24;
+ /// OpenAI `prediction` boundary sentinel (>= vbase, so proposeRanked stops cleanly before it; 0072).
+ pub const pred_sep: u32 = vbase + 1;
+ pub const max_rows = depth.slot_rows; // 16
++pub const copy_max_rows = costs_mod.copy_rows_max; // 64 (0188: max stack cap for prediction copy windows)
++
++/// 0173/0188: toggleable >16 prediction copy windows (default on; TF_DSV41_COPY_R32=0 reverts to R=16).
++pub fn copyR32Enabled() bool {
++    const raw = std.c.getenv("TF_DSV41_COPY_R32") orelse return true;
++    const s = std.mem.span(raw);
++    if (s.len == 0) return true;
++    return !(std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "off"));
++}
++
++/// 0188: C=1 prediction copy window cap (default 48; TF_DSV41_COPY_MAX_ROWS=16|32|48|64, TF_DSV41_COPY_R32=0 -> 16).
++pub fn copyMaxRows() u32 {
++    if (!copyR32Enabled()) return costs_mod.slot_rows;
++    const raw = std.c.getenv("TF_DSV41_COPY_MAX_ROWS") orelse return costs_mod.copy_rows;
++    const s = std.mem.span(raw);
++    if (s.len == 0) return costs_mod.copy_rows;
++    const parsed = std.fmt.parseInt(u32, s, 10) catch return costs_mod.copy_rows;
++    if (parsed <= costs_mod.slot_rows) return costs_mod.slot_rows;
++    if (parsed <= 32) return 32;
++    if (parsed <= 48) return 48;
++    return costs_mod.copy_rows_max;
++}
+ 
+ pub fn bandOf(length: i64) usize {
+     var b: usize = 0;
+@@ -291,6 +313,7 @@ pub const Request = struct {
+     alt_len: usize = 0,
+     alt_head: usize = 0,
+     doubled: bool = false,
++    copy_streak: u8 = 0,
+     kind: Kind = .serial,
+     band: usize = 0,
+     out: std.ArrayList(u32) = .empty,
+@@ -383,7 +406,11 @@ pub const Planner = struct {
+         r.out.clearRetainingCapacity();
+         if (!drafts or room <= 0) return &.{};
+         if (p.set.lookup) {
+-            const cap: usize = @intCast(@min(p.set.max_rows - 1, room));
++            const cfg_copy_max = copyMaxRows();
++            const streak_cap: u32 = if (r.copy_streak >= 3) cfg_copy_max else @min(32, cfg_copy_max);
++            const allow_wide = cfg_copy_max > costs_mod.slot_rows and p.set.copy_drafter and r.prompt_offset > 0 and r.copy_streak >= 2 and p.costs.verify.len >= streak_cap;
++            const eff_max: i64 = if (allow_wide) @intCast(streak_cap) else p.set.max_rows;
++            const cap: usize = @intCast(@min(eff_max - 1, room));
+             const count: usize = if (p.set.copy_drafter and !r.doubled) @min(cap, initial_offer) else cap;
+             var length = if (p.set.copy_drafter)
+                 try r.index.proposeRanked(count, p.set.min_match, &r.out)
+@@ -420,7 +447,7 @@ pub const Planner = struct {
+             };
+             if (ds.len > 0) {
+                 const b = bandOf(length);
+-                var qs: [max_rows]f64 = undefined;
++                var qs: [copy_max_rows]f64 = undefined;
+                 const q = @min(pOf(r, b), 0.995);
+                 const probe = if (p.set.copy_drafter)
+                     b >= 1 and r.skipped[b] + 1 >= copy_probe_every
+@@ -432,7 +459,37 @@ pub const Planner = struct {
+                     q;
+                 for (qs[0..ds.len]) |*x| x.* = q_eff;
+                 const rate = p.altRate(r);
+-                const best = depth.bestK(qs[0..ds.len], p.costs.verify, rate, 1);
++                var best = depth.bestK(qs[0..@min(ds.len, @as(usize, @intCast(p.set.max_rows - 1)))], p.costs.verify, rate, 1);
++                // 0173/0188: when prediction copy streak unlocked >15 drafts, pick k maximizing measured copy tok/s E(k)/(verify[k]+fixed).
++                if (allow_wide and b >= 2 and ds.len > @as(usize, @intCast(p.set.max_rows - 1))) {
++                    const fixed_ms: f64 = 8.0;
++                    var best_k_r32: usize = best.k;
++                    var best_tps: f64 = 0.0;
++                    var exp_tok: f64 = 1.0;
++                    var prod: f64 = 1.0;
++                    const lim_k = @min(ds.len, p.costs.verify.len - 1);
++                    for (1..lim_k + 1) |kk| {
++                        prod *= qs[kk - 1];
++                        exp_tok += prod;
++                        const tps = exp_tok / (p.costs.verify[kk] + fixed_ms);
++                        if (tps > best_tps) {
++                            best_tps = tps;
++                            best_k_r32 = kk;
++                        }
++                    }
++                    if (best_k_r32 > best.k) {
++                        var exp_sel: f64 = 1.0;
++                        var p_sel: f64 = 1.0;
++                        for (0..best_k_r32) |jj| {
++                            p_sel *= qs[jj];
++                            exp_sel += p_sel;
++                        }
++                        const sur = exp_sel - rate * p.costs.verify[best_k_r32];
++                        if (sur > 0.0) {
++                            best = .{ .k = best_k_r32, .surplus = sur };
++                        }
++                    }
++                }
+                 const copy_yield = best.surplus + rate * p.costs.verify[best.k] - 1.0;
+                 const yield_ok = !p.set.copy_drafter or (copy_yield >= p.altYield(r));
+                 var go = best.k > 0 and best.surplus > 0.0 and yield_ok;
+@@ -448,6 +505,7 @@ pub const Planner = struct {
+                     return ds[0..best.k];
+                 }
+                 r.doubled = false;
++                r.copy_streak = 0;
+             }
+         }
+         if (p.dspark) r.kind = .dspark;
+@@ -462,13 +520,16 @@ pub const Planner = struct {
+             const b = r.band;
+             r.acc[b] = r.acc[b] * decay + k;
+             r.tri[b] = r.tri[b] * decay + k + @as(f64, if (kept < drafts) 1.0 else 0.0);
+-            r.doubled = p.set.copy_drafter and drafts > 0 and kept >= drafts;
++            const full_hit = p.set.copy_drafter and drafts > 0 and kept >= drafts;
++            r.doubled = full_hit;
++            r.copy_streak = if (full_hit) @min(r.copy_streak +| 1, 8) else 0;
+             if (r.last_json) {
+                 r.json.observe(@intCast(drafts), @intCast(kept), 4, 16);
+                 r.last_json = false;
+             }
+         } else {
+             r.doubled = false;
++            r.copy_streak = 0;
+             const ms = p.costs.windowMs(@intCast(rows)) + (if (r.kind == .dspark) p.costs.draft else 0.0);
+             r.pushAlt(k + 1.0, ms);
+         }
+@@ -618,3 +679,43 @@ test "lookup plan: wired JsonCopy drafts across JSON-escape splits and beats sho
+     try pl.observe(&r, ds.len + 1, ds.len, expected[0..ds.len]);
+     try std.testing.expect(!r.last_json);
+ }
++
++test "lookup plan: 0188 prediction streak ramps 8 -> 16 -> 32 -> 48 and demotes on divergence" {
++    const gpa = std.testing.allocator;
++    var verify: [64]f64 = undefined;
++    for (&verify, 0..) |*v, i| v.* = 22.0 + 3.0 * @as(f64, @floatFromInt(i));
++    const c: costs_mod.Costs = .{ .verify = &verify, .draft = 3.0 };
++    const pl = Planner.init(.{ .plan = true, .copy_drafter = true, .min_match = 4 }, &c, true);
++    var pred: [256]u32 = undefined;
++    for (&pred, 0..) |*x, i| x.* = @intCast(1000 + i);
++    const prompt = pred[0..20];
++    var r = try pl.startWithPrediction(gpa, prompt, &pred);
++    defer r.deinit();
++
++    // Streak 0 -> initial_offer (8)
++    const d0 = try pl.window(&r, 200, true, &.{});
++    try std.testing.expectEqual(@as(usize, 8), d0.len);
++    try pl.observe(&r, d0.len + 1, d0.len, pred[20 .. 20 + d0.len]);
++    try std.testing.expectEqual(@as(u8, 1), r.copy_streak);
++
++    // Streak 1 -> 15 drafts (R=16)
++    const d1 = try pl.window(&r, 200, true, &.{});
++    try std.testing.expectEqual(@as(usize, 15), d1.len);
++    try pl.observe(&r, d1.len + 1, d1.len, pred[28 .. 28 + d1.len]);
++    try std.testing.expectEqual(@as(u8, 2), r.copy_streak);
++
++    // Streak 2 -> up to 31 drafts (R=32)
++    const d2 = try pl.window(&r, 200, true, &.{});
++    try std.testing.expect(d2.len > 15 and d2.len <= 31);
++    try pl.observe(&r, d2.len + 1, d2.len, pred[43 .. 43 + d2.len]);
++    try std.testing.expectEqual(@as(u8, 3), r.copy_streak);
++
++    // Streak 3 -> up to 47 drafts (R=48)
++    const d3 = try pl.window(&r, 200, true, &.{});
++    try std.testing.expect(d3.len > 31 and d3.len <= 47);
++
++    // Divergence demotes immediately back to streak 0 (<= 8)
++    try pl.observe(&r, d3.len + 1, 2, &.{ 99999, 99998, 99997 });
++    try std.testing.expectEqual(@as(u8, 0), r.copy_streak);
++    try std.testing.expect(!r.doubled);
++}
+diff --git a/zig/src/families/deepseek_v41/dspark_slots.zig b/zig/src/families/deepseek_v41/dspark_slots.zig
+index b848d807..57475a98 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots.zig
+@@ -149,9 +149,9 @@ pub const SlotPass = struct {
+             const cg = @min(@min(nslots, 4), narrowGroup(nslots, 3));
+             for (1..cg + 1) |k| try p.add(try emit.emitPassSlotsCompact(a, f.cfg, f.widths, f.opts, 3, 2, @intCast(k), nslots));
+         }
+-        // the overlapped ingests' own scratch, at a row window's most rows a slot
++        // the overlapped ingests' own scratch, at DSpark's per-slot ingest cap (32)
+         const ovl = try overlapFromEnv();
+-        if (ovl) try p.add(try emit.sideRoles(a, try emit.emitIngestAt(a, f.cfg, f.widths, f.opts, rowtab.seg_max, 0, .{ .ring_slots = nslots })));
++        if (ovl) try p.add(try emit.sideRoles(a, try emit.emitIngestAt(a, f.cfg, f.widths, f.opts, rowtab.dspark_ingest_max, 0, .{ .ring_slots = nslots })));
+         // the batched projection at a row window's most rows; the check's one-slot projections on their own roles
+         const bp = try batchProjFromEnv();
+         if (bp != .off) {
+@@ -159,7 +159,7 @@ pub const SlotPass = struct {
+             try p.add(pj);
+             if (ovl) try p.add(try emit.sideRoles(a, pj));
+         }
+-        if (bp == .check) try p.add(try emit.renameRoles(a, try emit.emitIngestProj(a, f.cfg, f.widths, f.opts, rowtab.seg_max, 0, "w.taps"), "w.chk."));
++        if (bp == .check) try p.add(try emit.renameRoles(a, try emit.emitIngestProj(a, f.cfg, f.widths, f.opts, rowtab.dspark_ingest_max, 0, "w.taps"), "w.chk."));
+     }
+ 
+     /// On every rank after the one-slot pass and the row windows (`prev`: the forward's extension so far, slots').
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_ingest.zig b/zig/src/families/deepseek_v41/dspark_slots_ingest.zig
+index 94fd0f6e..a88f670a 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_ingest.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_ingest.zig
+@@ -92,8 +92,8 @@ pub fn projCheck(x: *SlotPass, a: std.mem.Allocator, slots: []const u32, st: cud
+     const D: usize = x.f.cfg.hidden;
+     const mx = r.addressOf(if (prefix != null) "w.ovl.w.ds.mx" else "w.ds.mx") orelse return error.Unbound;
+     const chk = r.addressOf("w.chk.w.ds.mx") orelse return error.Unbound;
+-    const got = try a.alloc(u16, rowtab.seg_max * D);
+-    const want = try a.alloc(u16, rowtab.seg_max * D);
++    const got = try a.alloc(u16, rowtab.dspark_ingest_max * D);
++    const want = try a.alloc(u16, rowtab.dspark_ingest_max * D);
+     var ok = true;
+     for (slots) |sl| {
+         const pd = b.pend[sl].?;
+@@ -143,11 +143,16 @@ pub fn ingest(p: *anyopaque, slot: u32, start: u64, taps: iface.Taps, rws: []con
+     if (taps.map != null) return error.NotAPrefix; // trees are refused with several slots (batch.zig)
+     // a device-launched round already ingested this slot's window rows (afterPick): the same rows, positions
+     if (x.dl) |dl| if (rws[0] == 0 and std.mem.indexOfScalar(u32, dl.slots[0..dl.k], slot) != null) if (x.bat.?.pend[slot]) |pd| if (pd.start == start and rws.len <= pd.n) return;
+-    const n: u32 = @intCast(rws.len);
+     const r = x.f.runner;
+-    const at = try rows.locate(taps.address, taps.rows, 2 * @as(u64, taps.stride), rws[0], n, x.one.ingest_rows, r.addressOf("w.taps") orelse return error.Unbound, x.stash);
+-    try x.sendOp(&.{ rows.op_ingest, slot, @intCast(start), at.src, at.skip, n });
+-    try x.doIngest(slot, start, at, n);
++    const taps_base = r.addressOf("w.taps") orelse return error.Unbound;
++    var off: usize = 0;
++    while (off < rws.len) {
++        const chunk: u32 = @intCast(@min(rws.len - off, x.one.ingest_rows));
++        const at = try rows.locate(taps.address, taps.rows, 2 * @as(u64, taps.stride), rws[off], chunk, x.one.ingest_rows, taps_base, x.stash);
++        try x.sendOp(&.{ rows.op_ingest, slot, @intCast(start + off), at.src, at.skip, chunk });
++        try x.doIngest(slot, start + off, at, chunk);
++        off += chunk;
++    }
+ }
+ 
+ pub fn doIngest(x: *SlotPass, slot: u32, start: u64, at: rows.TapsAt, n: u32) !void {
+diff --git a/zig/src/families/deepseek_v41/rowtab.zig b/zig/src/families/deepseek_v41/rowtab.zig
+index 8d37b417..37308114 100644
+--- a/zig/src/families/deepseek_v41/rowtab.zig
++++ b/zig/src/families/deepseek_v41/rowtab.zig
+@@ -3,8 +3,10 @@
+ const std = @import("std");
+ 
+ pub const buckets = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 24, 32, 48, 64 };
+-/// rows a slot's window holds at most (graphs.MAX_ROWS)
+-pub const seg_max = 16;
++/// rows a slot's window holds at most (0188: widened to 64 for C=1 prediction copy windows; calib slot_rows stays 16)
++pub const seg_max = 64;
++/// max rows for DSpark overlapped ingest scratch (keeps DSpark side-stream buffers at 32 rows; wider windows chunk ingest)
++pub const dspark_ingest_max = 32;
+ pub const Col = enum(u32) { ids, pos, rslot, wslot, prev, src };
+ pub const ncol = 6;
+ 
+@@ -184,7 +186,7 @@ test "rowtab: the plan of a mix as Python's plan_rows (padding mirrors the last
+ test "rowtab: checks (a slot twice, rows a window, the limit, the slots)" {
+     try check(&.{ .{ .slot = 0, .start = 0, .rows = 1 }, .{ .slot = 3, .start = 5, .rows = 16 } }, 4, 4096);
+     try testing.expectError(error.SlotTwice, check(&.{ .{ .slot = 1, .start = 0, .rows = 1 }, .{ .slot = 1, .start = 5, .rows = 1 } }, 4, 4096));
+-    try testing.expectError(error.SegmentRows, check(&.{.{ .slot = 0, .start = 0, .rows = 17 }}, 4, 4096));
++    try testing.expectError(error.SegmentRows, check(&.{.{ .slot = 0, .start = 0, .rows = seg_max + 1 }}, 4, 4096));
+     try testing.expectError(error.PastLimit, check(&.{.{ .slot = 0, .start = 4095, .rows = 2 }}, 4, 4096));
+     try testing.expectError(error.SlotRange, check(&.{.{ .slot = 4, .start = 0, .rows = 1 }}, 4, 4096));
+     try testing.expectError(error.NoWindow, check(&.{}, 4, 4096));
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 2c3d1a98..71728504 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -153,7 +153,9 @@ pub const Served = struct {
+         const copy_first = copy_first_env and ls.plan and ls.lookup;
+         s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = gate_lanes.shapeOf(&m.f), .slots = m.slots, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = try calib_env.depthSettings(&calib_env.env), .lane_alloc = lane_alloc, .copy_first = copy_first, .spec = if (m.pass != null) try spec.Settings.fromEnv() else .{} });
+         s.arena = std.heap.ArenaAllocator.init(gpa);
+-        s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), 64), 16, 15);
++        const batch_cap: u32 = if (m.rows) |b| b.cap else costs_mod.slot_rows;
++        const win_max: u32 = @min(lookup.copyMaxRows(), @max(batch_cap, costs_mod.slot_rows));
++        s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), 64), win_max, win_max - 1);
+         s.x.policy.depth.forward_rows = if (m.rows) |b| b.cap else 16;
+         // Table pricing keeps HTTP == CLI replay; lane allocation and TF_DSV41_DRAFT_TIMED enable live timing.
+         s.cfg.timed = lane_alloc or try @import("sys").environment.read(bool, "TF_DSV41_DRAFT_TIMED", false);
+diff --git a/zig/src/families/deepseek_v41/serve_lanes.zig b/zig/src/families/deepseek_v41/serve_lanes.zig
+index d135a6ce..2ed2d647 100644
+--- a/zig/src/families/deepseek_v41/serve_lanes.zig
++++ b/zig/src/families/deepseek_v41/serve_lanes.zig
+@@ -166,7 +166,8 @@ pub const Served = struct {
+         const trees = if (dspark_on) backend.trees orelse try tree.Settings.fromEnv() else tree.Settings{};
+         s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = backend.shape, .slots = backend.slots, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = try calib_env.depthSettingsFor(&calib_env.env, backend.shape.block), .spec = if (dspark_on) try spec.Settings.fromEnvOr2(backend.spec_default, backend.spec_nucleus_default) else .{}, .plain_streams_default = 3, .steps = backend.steps, .step_rows = backend.prefill_step });
+         s.arena = std.heap.ArenaAllocator.init(gpa);
+-        s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), 64), 16, 15);
++        const win_max: u32 = lookup.copyMaxRows();
++        s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), 64), win_max, win_max - 1);
+         s.x.policy.depth.forward_rows = backend.forward_rows;
+         // drafts sized from cost tables, not the wall clock, so HTTP == CLI replay (TF_DSV41_DRAFT_TIMED=1: measured)
+         s.cfg.timed = try @import("sys").environment.read(bool, "TF_DSV41_DRAFT_TIMED", false);
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 40e65e98..c19c1e57 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -169,6 +169,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_COPY_FIRST", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 skips DSpark draft pass when a priced copy hit is ready; requires TF_DSV41_LOOKUP_PLAN=1 or TF_DSV41_COPY_DRAFTER=1; default 0)" },
+     .{ .name = "TF_DSV41_PREDICTION", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 enables OpenAI `prediction` field copy-drafting; requires TF_DSV41_COPY_DRAFTER=1 or TF_DSV41_LOOKUP_PLAN=1; default 0)" },
+     .{ .name = "TF_DSV41_PREDICTION_MAX", .scope = .dsv41, .kind = .u32, .max = 262144, .forms = "0..262144 max tokenized prediction tokens per request (default 65536)" },
++    .{ .name = "TF_DSV41_COPY_R32", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 enables >16-row prediction copy windows; 0 reverts to R=16; default 1)" },
++    .{ .name = "TF_DSV41_COPY_MAX_ROWS", .scope = .dsv41, .kind = .u32, .only = &.{ 16, 32, 48, 64 }, .forms = "16, 32, 48 or 64 (C=1 prediction copy-drafting window cap; default 48)" },
+     .{ .name = "TF_DSV41_VISION_ADDR", .scope = .dsv41, .kind = .path, .forms = "host:port of the DeepSeek-V4.1 vision/video encoder sidecar (e.g. 127.0.0.1:18950)" },
+     .{ .name = "TF_DSV41_VISION_MAX_IMAGES", .scope = .dsv41, .kind = .u32, .min = 1, .max = 100, .forms = "1..100 max images/video-frames per request (default 50)" },
+     .{ .name = "TF_DSV41_VISION_MAX_ROWS", .scope = .dsv41, .kind = .u32, .min = 1024, .max = 110000, .forms = "1024..110000 max total visual tokens per request (default 40000)" },
+-- 
+2.53.0
+

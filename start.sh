@@ -20,6 +20,55 @@ case "${1:-}" in
 esac
 
 DRY=0; [[ "${DRY_RUN:-0}" == 1 ]] && DRY=1
+[[ "$SESSION_DISK" =~ ^[01]$ ]] || die "SESSION_DISK must be 0 or 1, not $SESSION_DISK"
+[[ -z "$SESSION_ASYNC" || "$SESSION_ASYNC" =~ ^[01]$ ]] || die "SESSION_ASYNC must be 0 or 1, not $SESSION_ASYNC"
+[[ -z "$SESSION_DISK_FLOOR_GIB" || "$SESSION_DISK_FLOOR_GIB" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "SESSION_DISK_FLOOR_GIB must be a non-negative number, not $SESSION_DISK_FLOOR_GIB"
+[[ -z "$PREFILL_OWE_ALONE" || "$PREFILL_OWE_ALONE" =~ ^[01]$ ]] || die "PREFILL_OWE_ALONE must be 0 or 1, not $PREFILL_OWE_ALONE"
+[[ -z "$PREFILL_OLDEST_PCT" || ( "$PREFILL_OLDEST_PCT" =~ ^(0|[1-9][0-9]{0,2})$ && PREFILL_OLDEST_PCT -le 100 ) ]] || die "PREFILL_OLDEST_PCT must be an integer from 0 to 100, not $PREFILL_OLDEST_PCT"
+[[ "$PREPARED_ONLY" =~ ^[01]$ ]] || die "PREPARED_ONLY must be 0 or 1, not $PREPARED_ONLY"
+[[ -z "$PREPARED_KEY" || "$PREPARED_KEY" =~ ^[0-9a-fA-F]{64}$ ]] || die "PREPARED_KEY must be a 64-character hex digest, not $PREPARED_KEY"
+_prep_readers="${PREPARED_READERS:-${TF_DSV41_PREPARED_READERS:-}}"
+[[ -z "$_prep_readers" || "$_prep_readers" =~ ^(1|2|4|8|16)$ ]] || die "PREPARED_READERS must be 1, 2, 4, 8 or 16, not $_prep_readers"
+_engram_async="${ENGRAM_ASYNC:-${TF_DSV41_ENGRAM_ASYNC:-}}"
+[[ -z "$_engram_async" || "$_engram_async" =~ ^[01]$ ]] || die "ENGRAM_ASYNC must be 0 or 1, not $_engram_async"
+_engram_lanes="${ENGRAM_IO_LANES:-${TF_DSV41_ENGRAM_IO_LANES:-}}"
+[[ -z "$_engram_lanes" || "$_engram_lanes" =~ ^[1-8]$ ]] || die "ENGRAM_IO_LANES must be 1 to 8, not $_engram_lanes"
+_engram_depth="${ENGRAM_IO_DEPTH:-${TF_DSV41_ENGRAM_IO_DEPTH:-}}"
+[[ -z "$_engram_depth" || "$_engram_depth" =~ ^(128|256|512|1024|2048|4096)$ ]] || die "ENGRAM_IO_DEPTH must be 128, 256, 512, 1024, 2048 or 4096, not $_engram_depth"
+_engram_trace="${ENGRAM_TRACE:-${TF_DSV41_ENGRAM_TRACE:-}}"
+[[ -z "$_engram_trace" || "$_engram_trace" =~ ^[01]$ ]] || die "ENGRAM_TRACE must be 0 or 1, not $_engram_trace"
+unset _prep_readers _engram_async _engram_lanes _engram_depth _engram_trace
+[[ "$ENGINE_MALLOC_TUNING" =~ ^[01]$ ]] || die "ENGINE_MALLOC_TUNING must be 0 or 1, not $ENGINE_MALLOC_TUNING"
+[[ "$STREAM_LAZY" =~ ^[01]$ ]] || die "STREAM_LAZY must be 0 or 1, not $STREAM_LAZY"
+[[ "$DROP_CACHES" =~ ^(auto|0|1)$ ]] || die "DROP_CACHES must be auto, 0 or 1, not $DROP_CACHES"
+[[ "$TOOL_GRAMMAR" =~ ^[01]$ ]] || die "TOOL_GRAMMAR must be 0 or 1, not $TOOL_GRAMMAR"
+[[ "$TOOL_NONE_GRAMMAR" =~ ^[01]$ ]] || die "TOOL_NONE_GRAMMAR must be 0 or 1, not $TOOL_NONE_GRAMMAR"
+[[ "$TOOL_NAME_ALIAS" =~ ^[01]$ ]] || die "TOOL_NAME_ALIAS must be 0 or 1, not $TOOL_NAME_ALIAS"
+for _v in THINKING_BUDGET_LOW THINKING_BUDGET_MEDIUM; do
+  [[ "${!_v}" =~ ^(0|[1-9][0-9]{0,9})$ ]] && (( ${!_v} <= 4294967295 )) || die "$_v must be an integer from 0 to 4294967295, not ${!_v}"
+done
+unset _v
+_kv_fp4="${KV_FP4:-${TF_DSV41_KV_FP4:-}}"
+[[ -z "$_kv_fp4" || "$_kv_fp4" =~ ^[01]$ ]] || die "KV_FP4 must be 0 or 1, not $_kv_fp4"
+unset _kv_fp4
+check_prefill_fast
+_copy_max="${COPY_MAX_ROWS:-${TF_DSV41_COPY_MAX_ROWS:-}}"
+[[ -z "$_copy_max" || "$_copy_max" =~ ^(16|32|48|64)$ ]] || die "COPY_MAX_ROWS must be 16, 32, 48 or 64, not $_copy_max"
+unset _copy_max
+_pf_ix="${PF_IX:-${TF_DSV41_PF_IX:-}}"
+[[ -z "$_pf_ix" || "$_pf_ix" =~ ^[01]$ ]] || die "PF_IX must be 0 or 1, not $_pf_ix"
+[[ "$_pf_ix" != 1 || "$STREAM_RB" == 2 ]] || die "PF_IX=1 requires STREAM_RB=2"
+unset _pf_ix
+for _v in DRAFT_TOPK COPY_R32 L39_PRUNE CED_FOLD DS_COMPACT_ADAPT Q_DECAY; do
+  _tf="TF_DSV41_${_v}"
+  _val="${!_v:-${!_tf:-}}"
+  [[ -z "$_val" || "$_val" =~ ^[01]$ ]] || die "$_v must be 0 or 1, not $_val"
+done
+unset _v _tf _val
+[[ -z "$TEMPERATURE" || "$TEMPERATURE" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "TEMPERATURE must be a non-negative number, not $TEMPERATURE"
+[[ -z "$TOP_P" || "$TOP_P" =~ ^(0\.[0-9]*[1-9][0-9]*|1(\.0+)?)$ ]] || die "TOP_P must be a decimal above 0 and at most 1, not $TOP_P"
+[[ -z "$TOP_K" || "$TOP_K" =~ ^(0|[1-9][0-9]{0,6})$ ]] || die "TOP_K must be a non-negative integer, not $TOP_K"
+[[ -z "$MIN_P" || "$MIN_P" =~ ^(0(\.[0-9]+)?|1(\.0+)?)$ ]] || die "MIN_P must be a decimal from 0 to 1, not $MIN_P"
 for v in CONTEXT POOL_TOKENS PARALLEL MAX_TOKENS; do
   [[ "${!v}" =~ ^[1-9][0-9]*$ ]] || die "$v must be a positive integer, not ${!v}"
 done
@@ -33,11 +82,17 @@ SERVE=(tensorfold-dsv41 serve /model --host "$HOST" --port "$PORT" --name "$SERV
 [[ "$THINKING" != 0 ]] || SERVE+=(--no-thinking)
 [[ "$DRAFTS" != 0 ]] || SERVE+=(--no-drafts)
 [[ -z "$REASONING_EFFORT" ]] || SERVE+=(--reasoning-effort "$REASONING_EFFORT")
+[[ "${THINKING_BUDGET_LOW:-0}" == 0 ]] || SERVE+=(--thinking-budget-low "$THINKING_BUDGET_LOW")
+[[ "${THINKING_BUDGET_MEDIUM:-0}" == 0 ]] || SERVE+=(--thinking-budget-medium "$THINKING_BUDGET_MEDIUM")
 if [[ "${LOOP_GUARD_STOP:-0}" == 1 ]]; then
   SERVE+=(--loop-guard-stop)
 elif [[ "${LOOP_GUARD:-0}" == 1 ]]; then
   SERVE+=(--loop-guard)
 fi
+[[ -z "$TEMPERATURE" ]] || SERVE+=(--temperature "$TEMPERATURE")
+[[ -z "$TOP_P" ]] || SERVE+=(--top-p "$TOP_P")
+[[ -z "$TOP_K" ]] || SERVE+=(--top-k "$TOP_K")
+[[ -z "$MIN_P" ]] || SERVE+=(--min-p "$MIN_P")
 [[ "$API_KEY" != 1 ]] || SERVE+=(--api-key-file "$API_KEY_IN_CONTAINER")
 SERVE+=("$@")
 
@@ -54,7 +109,8 @@ STEPS=5
 step() { printf '%s[%s/%s]%s %s%s%s\n' "$M" "$1" "$STEPS" "$R" "$B" "$2" "$R"; }
 
 command -v docker >/dev/null || die "docker is not installed"
-mkdir -p "$STATE_DIR" "$LOG_DIR" "$PREPARED_DIR" "$SESSIONS_DIR" "$RUNTIME_CACHE_DIR"
+mkdir -p "$STATE_DIR" "$LOG_DIR" "$PREPARED_DIR" "$RUNTIME_CACHE_DIR" "$RUNTIME_CACHE_DIR/file-digests"
+[[ "$SESSION_DISK" != 1 ]] || mkdir -p "$SESSIONS_DIR"
 exec 8>"$STATE_DIR/start.lock"
 flock -n 8 || die "another start script is already running; wait for it to finish"
 (( DRY )) && log "DRY_RUN=1: printing docker commands; nothing is stopped, started or prepared"
@@ -123,11 +179,56 @@ docker image inspect "$IMAGE" >/dev/null 2>&1 || (( DRY )) || die "image $IMAGE 
 
 # ---------------------------------------------------------------- 2. checks
 step 2 "Checks: previous server, port, memory (local only)"
+_kv_fmt="fp8"
+[[ "${KV_FP4:-${TF_DSV41_KV_FP4:-0}}" != 1 ]] || _kv_fmt="fp4"
+_kv_gib=$(kv_pool_gib)
+log "Memory guardrails: pool=$POOL_TOKENS tokens (${_kv_fmt}, ~${_kv_gib} GiB, context=$CONTEXT, parallel=$PARALLEL), floors hard=${FLOOR_HARD_GIB} / graph=${GRAPH_FLOOR_GIB} GiB, caches graphs_max=${GRAPHS_MAX} draft_graphs_max=${DRAFT_GRAPHS_MAX} programs_max=${PROGRAMS_MAX}, memguard=${MEMGUARD_GIB} GiB"
+if [[ "$_kv_fmt" == fp4 ]] && (( POOL_TOKENS > 1572864 )); then
+  warn "POOL_TOKENS=$POOL_TOKENS with KV_FP4=1 (~${_kv_gib} GiB) may exhaust single-Spark headroom; <=1572864 (~1.89 GiB) fits comfortably in the 2,044 MiB spark-attic carveout."
+fi
+if (( _POOL_TOKENS_DEFAULTED && CONTEXT < 1048576 )); then
+  _suggested_pool=$(( ((CONTEXT + 511) / 512) * 512 * PARALLEL ))
+  warn "CONTEXT=$CONTEXT limits each stream, but the shared KV pool is still POOL_TOKENS=$POOL_TOKENS."
+  if (( _suggested_pool < POOL_TOKENS )); then
+    warn "Set POOL_TOKENS=$_suggested_pool (or lower) as well to reclaim KV RAM."
+  fi
+fi
+unset _kv_fmt _kv_gib _suggested_pool
+
+gb10_prelaunch_mem_hygiene() {
+  local before after sw dropped=0
+  before=$(awk '/^MemAvailable:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo "?")
+  sw=$(cat /proc/sys/vm/swappiness 2>/dev/null || echo "?")
+  if [[ "$DROP_CACHES" != 0 ]]; then
+    sync 2>/dev/null || true
+    if [[ -w /proc/sys/vm/drop_caches ]]; then
+      if echo 3 > /proc/sys/vm/drop_caches 2>/dev/null; then dropped=1; fi
+    elif command -v sudo >/dev/null 2>&1; then
+      if sudo -n sh -c 'echo 3 > /proc/sys/vm/drop_caches' 2>/dev/null; then dropped=1; fi
+    fi
+  fi
+  after=$(awk '/^MemAvailable:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo "?")
+  echo "$dropped $before $after $sw"
+}
+
 if (( ! DRY )); then
   if exists_here; then stop_local; fi
   docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
   if ss -ltn "sport = :$PORT" 2>/dev/null | grep -q LISTEN; then
     die "port $PORT is already in use: $(ss -ltnp "sport = :$PORT" 2>/dev/null | tail -n +2)"
+  fi
+  if [[ "$DROP_CACHES" != 0 ]]; then
+    _mres=$(gb10_prelaunch_mem_hygiene 2>/dev/null) || _mres="0 ? ? ?"
+    read -r _mdrop _mbef _maft _msw <<< "$_mres"
+    if [[ "$_mdrop" == 1 ]]; then
+      log "GB10 page-cache flush: MemAvailable ${_mbef} -> ${_maft} MiB (swappiness=${_msw})"
+    elif [[ "$DROP_CACHES" == 1 ]]; then
+      warn "GB10 page-cache flush skipped (needs passwordless sudo for /proc/sys/vm/drop_caches; MemAvailable=${_maft} MiB, swappiness=${_msw})"
+    fi
+    if [[ "$_msw" =~ ^[0-9]+$ ]] && (( _msw > 10 )); then
+      warn "GB10 unified memory: vm.swappiness=$_msw (>10); set vm.swappiness=1 to prevent swap thrashing"
+    fi
+    unset _mres _mdrop _mbef _maft _msw
   fi
   if (( MIN_AVAIL_GIB > 0 )); then
     await_local_memory || true
@@ -230,8 +331,8 @@ here=(docker run -d --name "$CONTAINER_NAME" $RUN_ARGS $SECCOMP_ARG_LOCAL
       -v "$HEAD_ENGRAM_DIR:/engram:ro"
       -v "$ASSETS_DIR:/assets:ro"
       -v "$PREPARED_DIR:/prepared"
-      -v "$SESSIONS_DIR:/sessions"
       -v "$RUNTIME_CACHE_DIR:/cache")
+if [[ "$SESSION_DISK" == 1 ]]; then here+=(-v "$SESSIONS_DIR:/sessions"); fi
 if [[ "$API_KEY" == 1 ]]; then here+=(-v "$API_KEY_FILE:$API_KEY_IN_CONTAINER:ro"); fi
 if (( ATTIC_ENABLED )); then
   log "Display carveout (spark-attic): enabled (${ATTIC_MIB} MiB via $ATTIC_SOCKET)"

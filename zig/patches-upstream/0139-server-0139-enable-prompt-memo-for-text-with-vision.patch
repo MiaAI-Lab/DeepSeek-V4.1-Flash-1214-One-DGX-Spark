@@ -1,0 +1,96 @@
+From 04f6e724e8d8a6f1d050a89088e13c22c19daec3 Mon Sep 17 00:00:00 2001
+From: tool-porter <tool-porter@local>
+Date: Fri, 1 Jan 2027 00:39:25 +0200
+Subject: [PATCH] server: 0139 enable prompt_memo for text-only requests when
+ vision is enabled (2x 0154)
+
+---
+ zig/src/server/prompt.zig           | 25 +++++++++++++++++++-
+ zig/src/server/prompt_memo_test.zig | 36 +++++++++++++++++++++++++++++
+ 2 files changed, 60 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/server/prompt.zig b/zig/src/server/prompt.zig
+index 77f6f4d6..7558f988 100644
+--- a/zig/src/server/prompt.zig
++++ b/zig/src/server/prompt.zig
+@@ -279,9 +279,32 @@ pub fn prepare(srv: *Server, cx: *Cx, input: chat.Input, thinking: bool, effort:
+     return out;
+ }
+ 
++/// True if any normalized message contains a media or file content part (image/video/file).
++pub fn messagesHaveMedia(messages: json.Value, image_type: []const u8) bool {
++    if (messages != .array) return false;
++    for (messages.array) |m| {
++        const content = m.get("content") orelse continue;
++        if (content != .array) continue;
++        for (content.array) |p| {
++            const kind = p.get("type") orelse continue;
++            if (kind != .string) continue;
++            if (std.mem.eql(u8, kind.string, "image_url") or
++                std.mem.eql(u8, kind.string, image_type) or
++                std.mem.eql(u8, kind.string, "video_url") or
++                std.mem.eql(u8, kind.string, "file") or
++                std.mem.eql(u8, kind.string, "input_file"))
++            {
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
+ /// Every input a text-only preparation reads, as key bytes; null where the memo must not serve (media, prefill, time).
+ fn memoKey(srv: *Server, cx: *Cx, input: chat.Input, thinking: bool, effort: ?[]const u8) std.mem.Allocator.Error!?[]const u8 {
+-    if (!srv.prompt_memo.enabled or input.prefill or srv.info.vision != null or srv.info.audio != null) return null;
++    if (!srv.prompt_memo.enabled or input.prefill or srv.info.audio != null) return null;
++    if (input.prompt == null and messagesHaveMedia(input.messages, srv.media().image_type)) return null;
+     const salt = if (input.cache_salt != 0) input.cache_salt else cx.cache_salt; // states under one salt serve only it
+     var k: @import("prompt_memo.zig").Key = .{ .a = cx.a };
+     try k.bytes('v', "tf-prompt-memo-1");
+diff --git a/zig/src/server/prompt_memo_test.zig b/zig/src/server/prompt_memo_test.zig
+index d543ad90..e9de34c4 100644
+--- a/zig/src/server/prompt_memo_test.zig
++++ b/zig/src/server/prompt_memo_test.zig
+@@ -420,3 +420,39 @@ test "prompt memo: a hit whose second copy fails frees the first" {
+     try t.expectError(error.OutOfMemory, m.get(t.io, failing.allocator(), "x"));
+     try t.expect(failing.has_induced_failure);
+ }
++
++test "prompt memo: text-only requests cache when vision is enabled, while media/file parts bypass" {
++    const prompt_mod = @import("prompt.zig");
++    const DummyVision = struct {
++        fn prep(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: u32) anyerror!api.PreparedImage {
++            return error.Unsupported;
++        }
++    };
++    var arena = std.heap.ArenaAllocator.init(a);
++    defer arena.deinit();
++    const alloc = arena.allocator();
++    var p = try Pair.init(alloc, 0, null);
++    defer p.deinit();
++    // Simulate VISION=1 server capability on the memo server.
++    var dummy: u8 = 0;
++    p.memo.info.vision = .{
++        .ctx = &dummy,
++        .prepare = DummyVision.prep,
++        .image_token = 99999,
++        .part_type = "image",
++        .image_tokens = 4096,
++        .max_images = 16,
++    };
++    const spec: Spec = .{ .system = "You are terse.", .question = "Summarize." };
++    for (0..2) |_| try expectSame(try prepare(p.fresh, alloc, try body(alloc, spec)), try prepare(p.memo, alloc, try body(alloc, spec)));
++    try t.expectEqual(@as(usize, 1), p.memo.prompt_memo.stores);
++    try t.expectEqual(@as(usize, 1), p.memo.prompt_memo.hits);
++
++    const text_only = (try json.parse(alloc, "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}]")).ok;
++    try t.expect(!prompt_mod.messagesHaveMedia(text_only, "image"));
++    for ([_][]const u8{ "image_url", "image", "video_url", "file", "input_file" }) |kind| {
++        const raw = try std.fmt.allocPrint(alloc, "[{{\"role\":\"user\",\"content\":[{{\"type\":\"{s}\"}}]}}]", .{kind});
++        const msgs = (try json.parse(alloc, raw)).ok;
++        try t.expect(prompt_mod.messagesHaveMedia(msgs, "image"));
++    }
++}
+-- 
+2.53.0
+

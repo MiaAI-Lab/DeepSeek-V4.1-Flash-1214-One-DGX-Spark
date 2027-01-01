@@ -23,8 +23,13 @@ for arg in "$@"; do
   esac
 done
 
+# BUILD_JOBS: native build parallelism forwarded to zig/Dockerfile (default 4).
+BUILD_JOBS="${BUILD_JOBS:-4}"
+[[ "$BUILD_JOBS" =~ ^[1-9][0-9]*$ ]] || \
+  die "BUILD_JOBS must be a positive integer (e.g. 4), not '$BUILD_JOBS'"
+
 # ---------------------------------------------------------------- 1. preflight
-mkdir -p "$STATE_DIR" "$CACHE_ROOT" "$HF_CACHE/hub" "$PREPARED_DIR" "$SESSIONS_DIR" "$RUNTIME_CACHE_DIR"
+mkdir -p "$STATE_DIR" "$CACHE_ROOT" "$HF_CACHE/hub" "$PREPARED_DIR" "$SESSIONS_DIR" "$RUNTIME_CACHE_DIR" "$RUNTIME_CACHE_DIR/file-digests"
 exec 9>"$STATE_DIR/prepare-tp1.lock"
 flock -n 9 || die "another prepare-tp1.sh is already running; wait for it or stop it"
 
@@ -45,13 +50,14 @@ if [[ $REBUILD -eq 1 || "$built" != "$hash" ]]; then
   mkdir -p "$ctx/patches-upstream"
   cp -r zig/patches-upstream/. "$ctx/patches-upstream/" 2>/dev/null || true
   nocache=(); [[ $REBUILD -eq 1 ]] && nocache=(--no-cache)
-  docker build "${nocache[@]}" -t "$IMAGE" -f "$ctx/Dockerfile" \
+  DOCKER_BUILDKIT=1 docker build "${nocache[@]}" -t "$IMAGE" -f "$ctx/Dockerfile" \
     --build-arg BASE_IMAGE="$BASE_IMAGE" \
     --build-arg TF_REPO="$TF_REPO" \
     --build-arg TF_REF="$TF_REF" \
     --build-arg ZIG_VERSION="$ZIG_VERSION" \
     --build-arg ZIG_SHA256="$ZIG_SHA256" \
     --build-arg ZIG_MIRRORS="$ZIG_MIRRORS" \
+    --build-arg BUILD_JOBS="$BUILD_JOBS" \
     --build-arg IMAGE_HASH="$hash" \
     "$ctx"
   rm -rf -- "$ctx"; trap - EXIT
@@ -77,25 +83,31 @@ sys.exit(0 if not missing else 1)
 ' "$MODEL_DIR" 2>/dev/null
 }
 
-if ! model_complete; then
-  if [[ "${AUTO_DOWNLOAD:-1}" == 1 ]]; then
-    command -v hf >/dev/null || die "the Hugging Face CLI ('hf') is not installed: pip install -U huggingface_hub
+if [[ "${PREPARED_ONLY:-0}" == 1 ]]; then
+  for f in config.json tokenizer.json; do
+    [[ -s "$MODEL_DIR/$f" ]] || die "MODEL_DIR $MODEL_DIR is missing $f (needed by the HTTP frontend even with PREPARED_ONLY=1)"
+  done
+else
+  if ! model_complete; then
+    if [[ "${AUTO_DOWNLOAD:-1}" == 1 ]]; then
+      command -v hf >/dev/null || die "the Hugging Face CLI ('hf') is not installed: pip install -U huggingface_hub
   (Needed to download $MODEL_REPO into $MODEL_DIR; or download manually / set MODEL_DIR in scripts/local.sh.)"
-    mkdir -p "$MODEL_DIR"
-    log "Downloading EXL3 checkpoint $MODEL_REPO into $MODEL_DIR (~109 GiB; resumes)"
-    hf download "$MODEL_REPO" --local-dir "$MODEL_DIR" \
-      || die "failed to download $MODEL_REPO into $MODEL_DIR"
-  else
-    die "MODEL_DIR is missing or incomplete: $MODEL_DIR
+      mkdir -p "$MODEL_DIR"
+      log "Downloading EXL3 checkpoint $MODEL_REPO into $MODEL_DIR (~109 GiB; resumes)"
+      hf download "$MODEL_REPO" --local-dir "$MODEL_DIR" \
+        || die "failed to download $MODEL_REPO into $MODEL_DIR"
+    else
+      die "MODEL_DIR is missing or incomplete: $MODEL_DIR
   Download the EXL3 checkpoint first:
     hf download $MODEL_REPO --local-dir $MODEL_DIR
   Or leave AUTO_DOWNLOAD=1 (default) / point MODEL_DIR in scripts/local.sh to your existing checkpoint."
+    fi
   fi
+  for f in config.json tokenizer.json model.safetensors.index.json; do
+    [[ -s "$MODEL_DIR/$f" ]] || die "MODEL_DIR $MODEL_DIR is missing $f"
+  done
+  model_complete || die "MODEL_DIR $MODEL_DIR is missing one or more safetensors shards listed in model.safetensors.index.json"
 fi
-for f in config.json tokenizer.json model.safetensors.index.json; do
-  [[ -s "$MODEL_DIR/$f" ]] || die "MODEL_DIR $MODEL_DIR is missing $f"
-done
-model_complete || die "MODEL_DIR $MODEL_DIR is missing one or more safetensors shards listed in model.safetensors.index.json"
 python3 -c '
 import json, sys
 c = json.load(open(sys.argv[1]))

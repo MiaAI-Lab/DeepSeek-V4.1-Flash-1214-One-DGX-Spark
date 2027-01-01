@@ -1,0 +1,226 @@
+From 59645d22f85946858777e87f8314da270c34811e Mon Sep 17 00:00:00 2001
+From: perf-porter <perf-porter@local>
+Date: Fri, 1 Jan 2027 00:45:01 +0200
+Subject: [PATCH] dsv41: 0163 adaptive J=2/J=3 DSpark compaction and direct
+ R=13..15 calib (2x 0174+0176)
+
+
+diff --git a/zig/src/families/deepseek_v41/calib_gpu.zig b/zig/src/families/deepseek_v41/calib_gpu.zig
+index 65374cfc..2a878abe 100644
+--- a/zig/src/families/deepseek_v41/calib_gpu.zig
++++ b/zig/src/families/deepseek_v41/calib_gpu.zig
+@@ -288,14 +288,14 @@ fn measureSampledMatrices(
+     const bucket_verify = @import("sys").environment.read(bool, "TF_DSV41_BUCKET_VERIFY", true) catch true;
+     const v_spec = [_]VCell{
+         .{ .s = 1, .r = 1 }, .{ .s = 1, .r = 2 }, .{ .s = 1, .r = 3 }, .{ .s = 1, .r = 4 }, .{ .s = 1, .r = 5 }, .{ .s = 1, .r = 6 },
+-        .{ .s = 2, .r = 2 }, .{ .s = 2, .r = 3 }, .{ .s = 2, .r = 4 }, .{ .s = 2, .r = 6 }, .{ .s = 2, .r = 8 }, .{ .s = 2, .r = 9 }, .{ .s = 2, .r = 10 }, .{ .s = 2, .r = 12 },
+-        .{ .s = 3, .r = 3 }, .{ .s = 3, .r = 6 }, .{ .s = 3, .r = 8 }, .{ .s = 3, .r = 9 }, .{ .s = 3, .r = 10 }, .{ .s = 3, .r = 11 }, .{ .s = 3, .r = 12 }, .{ .s = 3, .r = 16 },
+-        .{ .s = 4, .r = 4 }, .{ .s = 4, .r = 6 }, .{ .s = 4, .r = 7 }, .{ .s = 4, .r = 8 }, .{ .s = 4, .r = 9 }, .{ .s = 4, .r = 10 }, .{ .s = 4, .r = 11 }, .{ .s = 4, .r = 12 }, .{ .s = 4, .r = 16 },
++        .{ .s = 2, .r = 2 }, .{ .s = 2, .r = 3 }, .{ .s = 2, .r = 4 }, .{ .s = 2, .r = 6 }, .{ .s = 2, .r = 8 }, .{ .s = 2, .r = 9 }, .{ .s = 2, .r = 10 }, .{ .s = 2, .r = 11 }, .{ .s = 2, .r = 12 },
++        .{ .s = 3, .r = 3 }, .{ .s = 3, .r = 6 }, .{ .s = 3, .r = 8 }, .{ .s = 3, .r = 9 }, .{ .s = 3, .r = 10 }, .{ .s = 3, .r = 11 }, .{ .s = 3, .r = 12 }, .{ .s = 3, .r = 13 }, .{ .s = 3, .r = 14 }, .{ .s = 3, .r = 15 }, .{ .s = 3, .r = 16 },
++        .{ .s = 4, .r = 4 }, .{ .s = 4, .r = 6 }, .{ .s = 4, .r = 7 }, .{ .s = 4, .r = 8 }, .{ .s = 4, .r = 9 }, .{ .s = 4, .r = 10 }, .{ .s = 4, .r = 11 }, .{ .s = 4, .r = 12 }, .{ .s = 4, .r = 13 }, .{ .s = 4, .r = 14 }, .{ .s = 4, .r = 15 }, .{ .s = 4, .r = 16 },
+     };
+     var v_cells: [v_spec.len]VCell = undefined;
+     var n_v: usize = 0;
+     for (v_spec) |c| {
+-        if (!bucket_verify and c.r == 11) continue;
++        if (!bucket_verify and (c.r == 11 or c.r == 13 or c.r == 14 or c.r == 15)) continue;
+         if (c.s <= n_calib and c.r <= max_r and c.r >= c.s) {
+             v_cells[n_v] = c;
+             n_v += 1;
+diff --git a/zig/src/families/deepseek_v41/draft/calib_env.zig b/zig/src/families/deepseek_v41/draft/calib_env.zig
+index f6dae87c..82055537 100644
+--- a/zig/src/families/deepseek_v41/draft/calib_env.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_env.zig
+@@ -247,6 +247,7 @@ pub fn depthSettings(get: *const fn ([*:0]const u8) ?[]const u8) !depth.Settings
+     s.force_w = try @import("sys").environment.value(u32, "TF_DSV41_DSPARK_FORCE_W", get("TF_DSV41_DSPARK_FORCE_W"), 0);
+     s.emit_j = try @import("sys").environment.value(u32, "TF_DSV41_DSPARK_EMIT_J", get("TF_DSV41_DSPARK_EMIT_J"), 0);
+     s.ds_compact = try @import("sys").environment.value(bool, "TF_DSV41_DS_COMPACT", get("TF_DSV41_DS_COMPACT"), true);
++    s.ds_compact_adapt = try @import("sys").environment.value(bool, "TF_DSV41_DS_COMPACT_ADAPT", get("TF_DSV41_DS_COMPACT_ADAPT"), false);
+     return s;
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/draft/depth.zig b/zig/src/families/deepseek_v41/draft/depth.zig
+index 31b518f4..a04a5a04 100644
+--- a/zig/src/families/deepseek_v41/draft/depth.zig
++++ b/zig/src/families/deepseek_v41/draft/depth.zig
+@@ -32,6 +32,7 @@ pub const Settings = struct {
+     force_w: u32 = 0, // TF_DSV41_DSPARK_FORCE_W: force explicit width W (1..block) for controlled ablations
+     emit_j: u32 = 0, // TF_DSV41_DSPARK_EMIT_J: decoupled FULL emission depth J (0 => J==W, else min(J,W))
+     ds_compact: bool = true, // TF_DSV41_DS_COMPACT: post-final-attention W=3->J=2 compaction at S>=3
++    ds_compact_adapt: bool = false, // TF_DSV41_DS_COMPACT_ADAPT: per-round adaptive J=2/J=3 on W=3 S>=3
+ };
+ 
+ /// [E(0) .. E(len)]: tokens a round verifying k drafts commits on average, into `out` (len + 1).
+@@ -354,15 +355,16 @@ pub const Depth = struct {
+             return fb;
+         }
+         std.mem.sort(u32, cands_buf[0..nc], {}, std.sort.asc(u32));
+-        if (nc == 1) {
++        var any_sampled = false;
++        for (is_sampled) |sm| any_sampled = any_sampled or sm;
++        const adapt_j = any_sampled and S >= 3 and d.set.ds_compact and d.set.emit_j == 0 and d.set.ds_compact_adapt;
++        if (nc == 1 and !(adapt_j and cands_buf[0] == 3)) {
+             const only_w = cands_buf[0];
+             d.last_round_width = only_w;
+             if (only_w < d.diag_w_picks.len) d.diag_w_picks[only_w] += 1;
+             if (only_w == wide) d.diag_wide_picks += 1 else d.diag_narrow_picks += 1;
+             return only_w;
+         }
+-        var any_sampled = false;
+-        for (is_sampled) |sm| any_sampled = any_sampled or sm;
+         var qmat: [16][5]f64 = undefined;
+         const cap_w: usize = @min(@as(usize, wide), 5);
+         const tail_cap: f64 = if (S == 1 and any_sampled) 0.97 else 0.92;
+@@ -397,6 +399,20 @@ pub const Depth = struct {
+                 best_u = u;
+             }
+         }
++        // 0176: unified (W2/J2, W3/J2, W3/J3) portfolio scoring so cheaper W=2 never starves W=3 J=3 on code.
++        if (adapt_j and std.mem.indexOfScalar(u32, cands_buf[0..nc], 3) != null) {
++            const u_j3 = d.evalWidthUtilityJ(S, qmat[0..S], 3, 3, true, 0.45);
++            if (u_j3 >= best_u * 1.02) {
++                d.last_round_width = 3;
++                if (3 < d.diag_w_picks.len) d.diag_w_picks[3] += 1;
++                if (3 == wide) d.diag_wide_picks += 1 else d.diag_narrow_picks += 1;
++                return 3 | (@as(u32, 3) << 8);
++            }
++            d.last_round_width = best_w;
++            if (best_w < d.diag_w_picks.len) d.diag_w_picks[best_w] += 1;
++            if (best_w == wide) d.diag_wide_picks += 1 else d.diag_narrow_picks += 1;
++            return if (best_w == 3) (3 | (@as(u32, 2) << 8)) else best_w;
++        }
+         d.last_round_width = best_w;
+         if (best_w < d.diag_w_picks.len) d.diag_w_picks[best_w] += 1;
+         if (best_w == wide) d.diag_wide_picks += 1 else d.diag_narrow_picks += 1;
+@@ -410,9 +426,13 @@ pub const Depth = struct {
+             2
+         else
+             width;
++        return d.evalWidthUtilityJ(S, qmat, width, eff_j, is_sampled, 0.0);
++    }
++
++    fn evalWidthUtilityJ(d: *const Depth, S: usize, qmat: []const [5]f64, width: u32, eff_j: usize, is_sampled: bool, extra_draft_ms: f64) f64 {
+         const top = @min(eff_j, d.set.cap);
+         const host = if (d.set.joint == 2) d.set.host_ms else 0.0;
+-        const d_ms = d.costs.draftMsForWidth(S, width);
++        const d_ms = d.costs.draftMsForWidth(S, width) + extra_draft_ms;
+         const allow_skip = d.set.skip and (S == 1 or d.set.joint == 2);
+         var gains_buf: [80]f64 = undefined;
+         var ng: usize = 0;
+diff --git a/zig/src/families/deepseek_v41/dspark_slots.zig b/zig/src/families/deepseek_v41/dspark_slots.zig
+index 57475a98..66c08f52 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots.zig
+@@ -53,6 +53,8 @@ pub const SlotPass = struct {
+     calib_width_override: ?u32 = null,
+     /// rank-0 aggregate round width set by Lanes before arming / proposing (0 = use legacy chooseWidthSlots)
+     round_width: u32 = 0,
++    /// rank-0 per-round emit_j override (0 = default compact/full policy; 2 or 3 when TF_DSV41_DS_COMPACT_ADAPT=1)
++    round_emit_j: u32 = 0,
+     h64: []i64,
+     h32: []i32,
+     /// the last pass's host results, [rows][W k] / [rows][D]; the host step's scratch
+@@ -404,7 +406,9 @@ pub const SlotPass = struct {
+     const vtable_begin: iface.Pass.VTable = .{ .ingest = ingest, .propose = proposeFold, .reset = reset, .markov = heads, .begin = begin, .collect = collectFold, .arm = arm, .set_width = setWidth };
+ 
+     fn setWidth(p: *anyopaque, width: u32) void {
+-        self(p).round_width = width;
++        const x = self(p);
++        x.round_width = width & 0xFF;
++        x.round_emit_j = (width >> 8) & 0xFF;
+     }
+ 
+     fn proposeFold(p: *anyopaque, asks: []const iface.Ask, out: []iface.Proposal) anyerror!void {
+@@ -481,7 +485,8 @@ pub const SlotPass = struct {
+ 
+     pub fn emitJForWidth(x: *const SlotPass, width: u32) u32 {
+         if (x.emit_j_cfg > 0 and x.emit_j_cfg < width) return x.emit_j_cfg;
+-        return width;
++        if (x.round_emit_j > 0 and x.round_emit_j <= width) return x.round_emit_j;
++        return 0;
+     }
+ 
+     pub fn activeGroup(x: *const SlotPass, width: u32) u32 {
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_device.zig b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+index 893ceb82..37d7071e 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+@@ -73,11 +73,13 @@ const FullShape = struct {
+     key_alg: u8,
+ };
+ 
+-fn resolveFullShape(x: *const SlotPass, d: *const dsd.Dev, width: u32, k: usize, fparams: []const @import("dsv41_kernels").sampling.Functions.FullSlotParam) FullShape {
++fn resolveFullShape(x: *const SlotPass, d: *const dsd.Dev, width: u32, k: usize, req_ej: u32, fparams: []const @import("dsv41_kernels").sampling.Functions.FullSlotParam) FullShape {
+     const alg = fullAlg(d, fparams);
+     const can_compact = d.fullCompactReady() and x.compact_w3j2 != null and k >= 1 and k <= x.compact_w3j2.?.len;
+     const ej: u32 = if (x.emit_j_cfg > 0 and x.emit_j_cfg < width)
+         x.emit_j_cfg
++    else if (req_ej > 0 and req_ej <= width)
++        req_ej
+     else if (can_compact and width == 3 and k >= 3)
+         2
+     else
+@@ -173,15 +175,18 @@ pub fn tryLaunch(x: *SlotPass) !void {
+     const f = x.f;
+     const r = f.runner;
+     var n: u32 = f.cfg.dspark_block;
+-    var ej: u32 = n;
++    var ej: u32 = 0;
+     if (x.hasPortfolio()) {
+         n = x.armed[slots[0]].?.width;
+         ej = x.armed[slots[0]].?.emit_j;
+         for (slots[1..k]) |sl| {
+             const aw = x.armed[sl].?.width;
++            const aej = x.armed[sl].?.emit_j;
+             if (aw < n) {
+                 n = aw;
+-                ej = x.armed[sl].?.emit_j;
++                ej = aej;
++            } else if (aw == n) {
++                if (ej == 0) ej = aej else if (aej > 0 and aej < ej) ej = aej;
+             }
+         }
+         if (!x.hasWidth(n) or k > x.activeGroup(n)) {
+@@ -196,7 +201,7 @@ pub fn tryLaunch(x: *SlotPass) !void {
+             }
+             ej = x.emitJForWidth(n);
+         }
+-        if (ej == 0 or ej > n) ej = n;
++        if (ej > n) ej = 0;
+     }
+     const grp = x.activeGroup(n);
+     var gs0: [16][2]usize = undefined;
+@@ -225,7 +230,7 @@ pub fn tryLaunch(x: *SlotPass) !void {
+             };
+         }
+     }
+-    const fshape: FullShape = if (use_full) resolveFullShape(x, d, n, k, fparams[0..k]) else .{ .width = n, .emit_j = n, .logit_width = n, .compact = false, .alg = 0, .key_alg = 0 };
++    const fshape: FullShape = if (use_full) resolveFullShape(x, d, n, k, ej, fparams[0..k]) else .{ .width = n, .emit_j = n, .logit_width = n, .compact = false, .alg = 0, .key_alg = 0 };
+     const eff_ej: u32 = fshape.emit_j;
+     const alg: u8 = fshape.alg;
+     const key_alg: u8 = fshape.key_alg;
+@@ -436,7 +441,7 @@ pub fn devLaunchRound(x: *SlotPass, asks: []const iface.Ask) !void {
+     b.full = use_full;
+     if (!use_full) b.emit_j = width;
+     if (use_full) {
+-        const fshape = resolveFullShape(x, d, width, asks.len, fp[0..asks.len]);
++        const fshape = resolveFullShape(x, d, width, asks.len, emit_j, fp[0..asks.len]);
+         b.emit_j = fshape.emit_j;
+         var ms: [4]rows.Member = undefined;
+         for (x.order[0..asks.len], ms[0..asks.len]) |i, *m| {
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index a0bbef7d..77a14f91 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -180,6 +180,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_DRAFT_TOPK", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 enables exact top_k<=64 fast path inside graphed FULL passes; default 1)" },
+     .{ .name = "TF_DSV41_DS_NUC_GAMMA", .scope = .dsv41, .kind = .real, .forms = "a finite number >= 0 (0066 soft nucleus survival penalty gamma for uncertified K=64 draft fallback; default 0)" },
+     .{ .name = "TF_DSV41_DS_COMPACT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 enables bit-exact post-final-attention W=3->J=2 row compaction at S>=3; default 1)" },
++    .{ .name = "TF_DSV41_DS_COMPACT_ADAPT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (per-round adaptive J=2/J=3 on W=3 S>=3 when acceptance clears +2% margin; default 0)" },
+     .{ .name = "TF_DSV41_BUCKET_VERIFY", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 measures padded verify buckets V[*,9]/V[*,11] directly and uses bucket-aware interpolation; default 1)" },
+     .{ .name = "TF_DSV41_MHC_PROJ_DEFER", .scope = .dsv41, .kind = .u32, .only = &.{ 0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15 }, .forms = "0 (off), 1..5 (all), or 11..15 (backbone-only) for 0059 ALL4 boundary + fused deferred proj_coef" },
+     .{ .name = "TF_DSV41_MHC_PROJ_MIN_ROWS", .scope = .dsv41, .kind = .u32, .max = 64, .forms = "0..64 (0059 minimum window rows n to activate deferred proj_coef; default 0)" },
+-- 
+2.53.0
+

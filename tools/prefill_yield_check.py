@@ -9,7 +9,8 @@ engine pin, this recipe's PREFILL_YIELD=1) the short request is read after the w
 between two pieces of it, so its seconds drop from about the long prompt's prefill time to a few seconds. The long prompt is byte-identical for the same --salt, so its token sha can be compared
 between a run before and a run after a restart (a restart empties the prompt cache; a second run on the same server is
 not cold and the script says so). The long reply must not depend on the setting: the same sha is the check.
-Stdlib only. API key as tools/exact.py (API_KEY, else API_KEY_FILE).
+The timing notes compare client arrival and completion times. Overlap by itself cannot establish where the
+engine scheduled either request. Stdlib only. API key as tools/exact.py (API_KEY, else API_KEY_FILE).
 """
 import argparse
 import json
@@ -53,27 +54,36 @@ def main():
     long_text = f"[ref {a.salt}]\n" + exact.words(a.long_words, a.seed) + "\n\n" + SUFFIX
     short_text = f"[ref short-{int(time.time())}] What is the capital of France? Answer in one word."
     out = {}
+    started = threading.Event()
+    long_start = long_end = 0.0
 
     def run_long():
+        nonlocal long_start, long_end
+        long_start = time.monotonic()
+        started.set()
         out["long"] = ask(a.url, a.model, long_text, 24, a.seed, a.timeout)
+        long_end = time.monotonic()
 
-    t0 = time.monotonic()
     th = threading.Thread(target=run_long)
     th.start()
+    started.wait()
     time.sleep(a.delay)
-    sent_at = time.monotonic() - t0
+    sent_at = time.monotonic()
     out["short"] = ask(a.url, a.model, short_text, 16, a.seed, a.timeout)
-    out["short"]["sent_after_s"] = round(sent_at, 1)
+    short_end = time.monotonic()
+    out["short"]["sent_after_s"] = round(sent_at - long_start, 1)
     th.join()
-    out["long"]["total_wall_s"] = round(time.monotonic() - t0, 1)
+    out["long"]["total_wall_s"] = round(long_end - long_start, 1)
     print(json.dumps(out, indent=2))
     if "error" in out["long"] or "error" in out["short"]:
         return 1
     if out["long"].get("cached_tokens"):
         print(f"NOTE: the long prompt was not cold (cached_tokens={out['long']['cached_tokens']}): its timing says nothing; "
               "restart the server or use another --salt", file=sys.stderr)
-    if out["short"]["seconds"] > out["long"]["seconds"]:
-        print("NOTE: the short request finished after the long one: it did not run beside it", file=sys.stderr)
+    if sent_at >= long_end:
+        print("NOTE: no overlap, the long request ended before the short request started", file=sys.stderr)
+    elif short_end >= long_end:
+        print("NOTE: the short request did not finish before the long one", file=sys.stderr)
     print(f"short request: {out['short']['seconds']} s (sent {out['short']['sent_after_s']} s in); "
           f"long: {out['long']['seconds']} s, {out['long']['prompt_tokens']} tokens, sha {out['long']['token_sha']}")
     return 0

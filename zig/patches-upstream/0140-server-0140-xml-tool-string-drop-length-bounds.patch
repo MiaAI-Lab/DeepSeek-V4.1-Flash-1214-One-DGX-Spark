@@ -1,0 +1,365 @@
+From e38db5f7dd4c03d2af45992afab01f9ab17c6dff Mon Sep 17 00:00:00 2001
+From: tool-porter <tool-porter@local>
+Date: Fri, 1 Jan 2027 00:39:31 +0200
+Subject: [PATCH] server: 0140 drop top-level XML tool string length bounds and
+ unrecognized formats (2x 0162 + 0191, #332)
+
+---
+ zig/src/server/schema_normalize.zig           | 171 +++++++++++++++++-
+ zig/src/server/tool_grammar_xgrammar_test.zig | 130 +++++++++++++
+ 2 files changed, 298 insertions(+), 3 deletions(-)
+
+diff --git a/zig/src/server/schema_normalize.zig b/zig/src/server/schema_normalize.zig
+index e02ef60d..fe6bfbc6 100644
+--- a/zig/src/server/schema_normalize.zig
++++ b/zig/src/server/schema_normalize.zig
+@@ -21,13 +21,22 @@ fn normalizeNode(a: Allocator, value: Value, depth: usize, xml_root: bool, xml_s
+     if (depth > 64) return value;
+     if (value == .array) {
+         const out = try a.alloc(Value, value.array.len);
+-        for (value.array, out) |item, *dst| dst.* = try normalizeNode(a, item, depth + 1, false, false);
++        for (value.array, out) |item, *dst| dst.* = try normalizeNode(a, item, depth + 1, false, xml_str);
+         return .{ .array = out };
+     }
+     if (value != .object) return value;
++    // xgrammar's XMLToolCallingConverter::GenerateString (nested_object_level_ <= 1,
++    // cpp/json_schema_converter.cc:3856-3885) falls back to Repeat([0..0x10ffff], min, max)
++    // when excludes_ is empty and a top-level XML string has length bounds or an unrecognized
++    // format without pattern (#332). Drop valid length bounds and unrecognized formats so
++    // xgrammar falls through to kXMLString (TagDispatch excluding the closing parameter tag,
++    // matching its own non-empty excludes_ branch at lines 3879-3884) while preserving '<'.
++    const xml_fix = if (xml_str) xmlStringFix(value) else XmlStringFix{};
+     const req = value.get("required");
+     const out = try json.newObject(a);
+     for (value.object.keys(), value.object.values()) |k, v| {
++        if (xml_fix.drop_format and std.mem.eql(u8, k, "format")) continue;
++        if (xml_fix.drop_bounds and (std.mem.eql(u8, k, "minLength") or std.mem.eql(u8, k, "maxLength"))) continue;
+         if (std.mem.eql(u8, k, "properties") and v == .object) {
+             try out.put(a, k, .{ .object = try normalizeProperties(a, v.object, req, depth + 1, xml_root and depth == 0) });
+         } else if (std.mem.eql(u8, k, "pattern") and v == .string) {
+@@ -38,12 +47,13 @@ fn normalizeNode(a: Allocator, value: Value, depth: usize, xml_root: bool, xml_s
+             const map = try json.newObject(a);
+             for (v.object.keys(), v.object.values()) |dk, dv| try map.put(a, dk, try normalizeNode(a, dv, depth + 1, false, false));
+             try out.put(a, k, .{ .object = map });
++        } else if (std.mem.eql(u8, k, "anyOf") or std.mem.eql(u8, k, "oneOf") or std.mem.eql(u8, k, "allOf")) {
++            try out.put(a, k, try normalizeNode(a, v, depth + 1, false, xml_str));
+         } else if (std.mem.eql(u8, k, "items") or std.mem.eql(u8, k, "additionalProperties") or
+             std.mem.eql(u8, k, "additionalItems") or std.mem.eql(u8, k, "contains") or
+             std.mem.eql(u8, k, "propertyNames") or std.mem.eql(u8, k, "not") or
+             std.mem.eql(u8, k, "if") or std.mem.eql(u8, k, "then") or std.mem.eql(u8, k, "else") or
+-            std.mem.eql(u8, k, "prefixItems") or std.mem.eql(u8, k, "anyOf") or
+-            std.mem.eql(u8, k, "oneOf") or std.mem.eql(u8, k, "allOf"))
++            std.mem.eql(u8, k, "prefixItems"))
+         {
+             try out.put(a, k, try normalizeNode(a, v, depth + 1, false, false));
+         } else {
+@@ -53,6 +63,61 @@ fn normalizeNode(a: Allocator, value: Value, depth: usize, xml_root: bool, xml_s
+     return .{ .object = out };
+ }
+ 
++const XmlStringFix = struct {
++    drop_bounds: bool = false,
++    drop_format: bool = false,
++};
++
++/// The 14 string formats xgrammar v0.2.8 converts via JSONFormatToRegexPattern.
++fn isBuiltinXgrammarFormat(fmt: []const u8) bool {
++    const builtins = [_][]const u8{
++        "email", "date", "time", "date-time", "duration",
++        "ipv4", "ipv6", "hostname", "uuid",
++        "uri", "uri-reference", "uri-template",
++        "json-pointer", "relative-json-pointer",
++    };
++    for (builtins) |name| if (std.mem.eql(u8, fmt, name)) return true;
++    return false;
++}
++
++fn isStringSchema(value: Value) bool {
++    const t = value.get("type") orelse return false;
++    if (t == .string) return std.mem.eql(u8, t.string, "string");
++    if (t == .array) {
++        for (t.array) |item| {
++            if (item == .string and std.mem.eql(u8, item.string, "string")) return true;
++        }
++    }
++    return false;
++}
++
++fn xmlStringFix(value: Value) XmlStringFix {
++    if (!isStringSchema(value)) return .{};
++    if (value.get("pattern") != null or value.get("enum") != null or value.get("const") != null) return .{};
++    var drop_format = false;
++    if (value.get("format")) |fmt| {
++        if (fmt == .string) {
++            if (isBuiltinXgrammarFormat(fmt.string)) return .{};
++            drop_format = true;
++        }
++    }
++    var min_len: i64 = 0;
++    var max_len: ?i64 = null;
++    if (value.get("minLength")) |v| {
++        const n = v.int64() orelse return .{};
++        if (n < 0) return .{};
++        min_len = n;
++    }
++    if (value.get("maxLength")) |v| {
++        const n = v.int64() orelse return .{};
++        if (n < 0) return .{};
++        max_len = n;
++    }
++    if (max_len) |mx| if (min_len > mx) return .{};
++    const drop_bounds = min_len > 0 or max_len != null;
++    return .{ .drop_bounds = drop_bounds, .drop_format = drop_format };
++}
++
+ fn isRequired(req: ?Value, key: []const u8) bool {
+     const r = req orelse return false;
+     if (r != .array) return false;
+@@ -187,3 +252,103 @@ test "normalizeSchema puts required properties before optional ones and preserve
+     try std.testing.expectEqualStrings("^.*(?:\\S).*$", props.get("description").?.strField("pattern").?);
+     try std.testing.expectEqualStrings("string", props.get("pattern").?.strField("type").?);
+ }
++
++test "normalizeXmlToolSchema drops top-level XML string length bounds and unrecognized format (#332)" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++
++    // 1. minLength / maxLength combinations + unrecognized format + union types
++    const raw = (try json.parse(a,
++        \\{"type":"object","properties":{
++        \\  "min1":{"type":"string","minLength":1},
++        \\  "min3":{"type":"string","minLength":3},
++        \\  "range":{"type":"string","minLength":2,"maxLength":10},
++        \\  "max5":{"type":"string","maxLength":5},
++        \\  "exact":{"type":"string","minLength":4,"maxLength":4},
++        \\  "zero":{"type":"string","maxLength":0},
++        \\  "min0":{"type":"string","minLength":0},
++        \\  "badfmt":{"type":"string","format":"custom-id"},
++        \\  "badfmt_min":{"type":"string","format":"custom-id","minLength":1},
++        \\  "email":{"type":"string","format":"email","minLength":1},
++        \\  "uuid":{"type":"string","format":"uuid"},
++        \\  "nullable_type":{"type":["string","null"],"minLength":1},
++        \\  "nullable_anyof":{"anyOf":[{"type":"string","minLength":1},{"type":"null"}]},
++        \\  "with_pat":{"type":"string","pattern":"\\S","minLength":1},
++        \\  "invalid_range":{"type":"string","minLength":5,"maxLength":2},
++        \\  "minLength":{"type":"string"},
++        \\  "maxLength":{"type":"string"},
++        \\  "format":{"type":"string"},
++        \\  "nested":{"type":"object","properties":{"note":{"type":"string","minLength":1,"format":"custom-id"}}},
++        \\  "arr":{"type":"array","items":{"type":"string","minLength":1,"format":"custom-id"}}
++        \\}}
++    )).ok;
++    const norm = try normalizeXmlToolSchema(a, raw);
++    const props = norm.get("properties").?.object;
++
++    try std.testing.expect(props.get("min1").?.get("pattern") == null);
++    try std.testing.expect(props.get("min1").?.get("minLength") == null);
++    try std.testing.expect(props.get("min3").?.get("pattern") == null);
++    try std.testing.expect(props.get("min3").?.get("minLength") == null);
++    try std.testing.expect(props.get("range").?.get("pattern") == null);
++    try std.testing.expect(props.get("range").?.get("minLength") == null and props.get("range").?.get("maxLength") == null);
++    try std.testing.expect(props.get("max5").?.get("pattern") == null);
++    try std.testing.expect(props.get("max5").?.get("maxLength") == null);
++    try std.testing.expect(props.get("exact").?.get("pattern") == null);
++    try std.testing.expect(props.get("exact").?.get("minLength") == null and props.get("exact").?.get("maxLength") == null);
++    try std.testing.expect(props.get("zero").?.get("pattern") == null);
++    try std.testing.expect(props.get("zero").?.get("maxLength") == null);
++    try std.testing.expect(props.get("min0").?.get("pattern") == null);
++    try std.testing.expectEqual(@as(i64, 0), props.get("min0").?.get("minLength").?.int64().?);
++
++    // Unrecognized format dropped; combined with minLength drops both and falls through to kXMLString
++    try std.testing.expect(props.get("badfmt").?.get("format") == null);
++    try std.testing.expect(props.get("badfmt").?.get("pattern") == null);
++    try std.testing.expect(props.get("badfmt_min").?.get("format") == null);
++    try std.testing.expect(props.get("badfmt_min").?.get("minLength") == null);
++    try std.testing.expect(props.get("badfmt_min").?.get("pattern") == null);
++
++    // Built-in xgrammar formats preserved untouched
++    try std.testing.expectEqualStrings("email", props.get("email").?.strField("format").?);
++    try std.testing.expectEqual(@as(i64, 1), props.get("email").?.get("minLength").?.int64().?);
++    try std.testing.expect(props.get("email").?.get("pattern") == null);
++    try std.testing.expectEqualStrings("uuid", props.get("uuid").?.strField("format").?);
++
++    // Nullable top-level unions drop length bounds with no pattern synthesized
++    try std.testing.expect(props.get("nullable_type").?.get("pattern") == null);
++    try std.testing.expect(props.get("nullable_type").?.get("minLength") == null);
++    const anyof = props.get("nullable_anyof").?.get("anyOf").?.array;
++    try std.testing.expect(anyof[0].get("pattern") == null);
++    try std.testing.expect(anyof[0].get("minLength") == null);
++
++    // Existing pattern takes precedence over minLength (still rewritten for XML)
++    try std.testing.expectEqualStrings("^[^<]*(?:\\S)[^<]*$", props.get("with_pat").?.strField("pattern").?);
++    try std.testing.expectEqual(@as(i64, 1), props.get("with_pat").?.get("minLength").?.int64().?);
++
++    // Invalid bounds left untouched so xgrammar reports the error
++    try std.testing.expect(props.get("invalid_range").?.get("pattern") == null);
++    try std.testing.expectEqual(@as(i64, 5), props.get("invalid_range").?.get("minLength").?.int64().?);
++    try std.testing.expectEqual(@as(i64, 2), props.get("invalid_range").?.get("maxLength").?.int64().?);
++
++    // Properties literally named minLength / maxLength / format preserved
++    try std.testing.expectEqualStrings("string", props.get("minLength").?.strField("type").?);
++    try std.testing.expectEqualStrings("string", props.get("maxLength").?.strField("type").?);
++    try std.testing.expectEqualStrings("string", props.get("format").?.strField("type").?);
++
++    // Nested object/array strings use JSON representation, untouched
++    const nested_note = props.get("nested").?.get("properties").?.get("note").?;
++    try std.testing.expect(nested_note.get("pattern") == null);
++    try std.testing.expectEqual(@as(i64, 1), nested_note.get("minLength").?.int64().?);
++    try std.testing.expectEqualStrings("custom-id", nested_note.strField("format").?);
++    const arr_item = props.get("arr").?.get("items").?;
++    try std.testing.expect(arr_item.get("pattern") == null);
++    try std.testing.expectEqual(@as(i64, 1), arr_item.get("minLength").?.int64().?);
++    try std.testing.expectEqualStrings("custom-id", arr_item.strField("format").?);
++
++    // normalizeSchema (JSON mode) leaves minLength and format untouched
++    const json_norm = try normalizeSchema(a, raw);
++    const jp = json_norm.get("properties").?.object;
++    try std.testing.expect(jp.get("min1").?.get("pattern") == null);
++    try std.testing.expectEqual(@as(i64, 1), jp.get("min1").?.get("minLength").?.int64().?);
++    try std.testing.expectEqualStrings("custom-id", jp.get("badfmt").?.strField("format").?);
++}
+diff --git a/zig/src/server/tool_grammar_xgrammar_test.zig b/zig/src/server/tool_grammar_xgrammar_test.zig
+index e86389ac..31bb7031 100644
+--- a/zig/src/server/tool_grammar_xgrammar_test.zig
++++ b/zig/src/server/tool_grammar_xgrammar_test.zig
+@@ -323,6 +323,136 @@ test "forced tools through xgrammar: local $defs, unanchored pattern search, and
+     }
+ }
+ 
++test "forced XML tools through xgrammar: top-level minLength, maxLength, unrecognized format, anyOf, and nested JSON (#332)" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const l = try Lib.open(a);
++    defer l.f.close(l.h);
++
++    const compileDs = struct {
++        fn run(al: std.mem.Allocator, lib: Lib, tools_json: []const u8) !*anyopaque {
++            const tools = (try json.parse(al, tools_json)).ok.array;
++            const text = try tool_grammar.build(al, .deepseek, tools, false);
++            var err: [512]u8 = @splat(0);
++            return lib.f.compile(lib.h, @backingInt(lanes.grammar.Kind.structural_tag), text.ptr, text.len, &err, err.len) orelse {
++                std.debug.print("compile #332 schema: {s}\n", .{std.mem.sliceTo(&err, 0)});
++                return error.Grammar;
++            };
++        }
++    }.run;
++
++    // 1. Exact #332 repro: create_task with description minLength: 1 (drops bound -> kXMLString accepts '<', blocks closing-tag escape)
++    {
++        const g = try compileDs(a, l,
++            \\[{"type":"function","function":{"name":"create_task","description":"Create a task.","parameters":{"type":"object","additionalProperties":false,"required":["description"],"properties":{"description":{"type":"string","minLength":1}}}}}]
++        );
++        defer l.f.free(g);
++        try std.testing.expect(try l.admits(g,
++            "<｜DSML｜function_calls><｜DSML｜invoke name=\"create_task\">" ++
++                "<｜DSML｜ parameter name=\"description\" string=\"true\">Fix the leaking kitchen tap</｜DSML｜ parameter>" ++
++                "</｜DSML｜invoke></｜DSML｜function_calls>"
++        ));
++        try std.testing.expect(try l.admits(g,
++            "<｜DSML｜function_calls><｜DSML｜invoke name=\"create_task\">" ++
++                "<｜DSML｜ parameter name=\"description\" string=\"true\">check that a < b and close the <div> tag</｜DSML｜ parameter>" ++
++                "</｜DSML｜invoke></｜DSML｜function_calls>"
++        ));
++        try std.testing.expect(try l.admits(g,
++            "<｜DSML｜function_calls><｜DSML｜invoke name=\"create_task\">" ++
++                "<｜DSML｜ parameter name=\"description\" string=\"true\">if (count < limit) { return items; }</｜DSML｜ parameter>" ++
++                "</｜DSML｜invoke></｜DSML｜function_calls>"
++        ));
++        try std.testing.expect(!try l.admits(g,
++            "<｜DSML｜function_calls><｜DSML｜invoke name=\"create_task\">" ++
++                "<｜DSML｜ parameter name=\"description\" string=\"true\">Fix</｜DSML｜ parameter></｜DSML｜invoke></｜DSML｜function_calls></think>loop" ++
++                "</｜DSML｜ parameter></｜DSML｜invoke></｜DSML｜function_calls>"
++        ));
++    }
++
++    // 2. Bounded length [2..4] drops bounds -> preserves '<' and blocks closing-tag escape
++    {
++        const g = try compileDs(a, l,
++            \\[{"type":"function","function":{"name":"tag","parameters":{"type":"object","additionalProperties":false,"required":["code"],"properties":{"code":{"type":"string","minLength":2,"maxLength":4}}}}}]
++        );
++        defer l.f.free(g);
++        try std.testing.expect(try l.admits(g,
++            "<｜DSML｜function_calls><｜DSML｜invoke name=\"tag\">" ++
++                "<｜DSML｜ parameter name=\"code\" string=\"true\">abc</｜DSML｜ parameter>" ++
++                "</｜DSML｜invoke></｜DSML｜function_calls>"
++        ));
++        try std.testing.expect(try l.admits(g,
++            "<｜DSML｜function_calls><｜DSML｜invoke name=\"tag\">" ++
++                "<｜DSML｜ parameter name=\"code\" string=\"true\">Vec<String></｜DSML｜ parameter>" ++
++                "</｜DSML｜invoke></｜DSML｜function_calls>"
++        ));
++        try std.testing.expect(!try l.admits(g,
++            "<｜DSML｜function_calls><｜DSML｜invoke name=\"tag\">" ++
++                "<｜DSML｜ parameter name=\"code\" string=\"true\">bad</｜DSML｜ parameter>leak</｜DSML｜ parameter>" ++
++                "</｜DSML｜invoke></｜DSML｜function_calls>"
++        ));
++    }
++
++    // 3. Unrecognized format preserves '<' and cannot escape XML parameter tag
++    {
++        const g = try compileDs(a, l,
++            \\[{"type":"function","function":{"name":"slug","parameters":{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"custom-slug"}}}}}]
++        );
++        defer l.f.free(g);
++        try std.testing.expect(try l.admits(g,
++            "<｜DSML｜function_calls><｜DSML｜invoke name=\"slug\">" ++
++                "<｜DSML｜ parameter name=\"id\" string=\"true\">valid-slug</｜DSML｜ parameter>" ++
++                "</｜DSML｜invoke></｜DSML｜function_calls>"
++        ));
++        try std.testing.expect(try l.admits(g,
++            "<｜DSML｜function_calls><｜DSML｜invoke name=\"slug\">" ++
++                "<｜DSML｜ parameter name=\"id\" string=\"true\">a < b</｜DSML｜ parameter>" ++
++                "</｜DSML｜invoke></｜DSML｜function_calls>"
++        ));
++        try std.testing.expect(!try l.admits(g,
++            "<｜DSML｜function_calls><｜DSML｜invoke name=\"slug\">" ++
++                "<｜DSML｜ parameter name=\"id\" string=\"true\">bad</｜DSML｜ parameter>leak</｜DSML｜ parameter>" ++
++                "</｜DSML｜invoke></｜DSML｜function_calls>"
++        ));
++    }
++
++    // 4. Top-level anyOf nullable string with minLength: 1 preserves '<' and blocks escape
++    {
++        const g = try compileDs(a, l,
++            \\[{"type":"function","function":{"name":"note","parameters":{"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"anyOf":[{"type":"string","minLength":1},{"type":"null"}]}}}}}]
++        );
++        defer l.f.free(g);
++        try std.testing.expect(try l.admits(g,
++            "<｜DSML｜function_calls><｜DSML｜invoke name=\"note\">" ++
++                "<｜DSML｜ parameter name=\"text\" string=\"true\">a < b</｜DSML｜ parameter>" ++
++                "</｜DSML｜invoke></｜DSML｜function_calls>"
++        ));
++        try std.testing.expect(!try l.admits(g,
++            "<｜DSML｜function_calls><｜DSML｜invoke name=\"note\">" ++
++                "<｜DSML｜ parameter name=\"text\" string=\"true\">bad</｜DSML｜ parameter>leak</｜DSML｜ parameter>" ++
++                "</｜DSML｜invoke></｜DSML｜function_calls>"
++        ));
++    }
++
++    // 5. Nested object minLength: 1 keeps JSON string semantics (allows '<', rejects empty)
++    {
++        const g = try compileDs(a, l,
++            \\[{"type":"function","function":{"name":"wrap","parameters":{"type":"object","additionalProperties":false,"required":["meta"],"properties":{"meta":{"type":"object","additionalProperties":false,"required":["note"],"properties":{"note":{"type":"string","minLength":1}}}}}}}]
++        );
++        defer l.f.free(g);
++        try std.testing.expect(try l.admits(g,
++            "<｜DSML｜function_calls><｜DSML｜invoke name=\"wrap\">" ++
++                "<｜DSML｜ parameter name=\"meta\" string=\"false\">{\"note\":\"a < b\"}</｜DSML｜ parameter>" ++
++                "</｜DSML｜invoke></｜DSML｜function_calls>"
++        ));
++        try std.testing.expect(!try l.admits(g,
++            "<｜DSML｜function_calls><｜DSML｜invoke name=\"wrap\">" ++
++                "<｜DSML｜ parameter name=\"meta\" string=\"false\">{\"note\":\"\"}</｜DSML｜ parameter>" ++
++                "</｜DSML｜invoke></｜DSML｜function_calls>"
++        ));
++    }
++}
++
+ test {
+     _ = @import("structural_tag_xgrammar_test.zig");
+ }
+-- 
+2.53.0
+

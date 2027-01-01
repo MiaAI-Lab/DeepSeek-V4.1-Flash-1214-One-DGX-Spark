@@ -1,0 +1,328 @@
+From 1ad850ed2197fd01851128a5349e83badd5f89ec Mon Sep 17 00:00:00 2001
+From: stab-porter <stab-porter@local>
+Date: Fri, 1 Jan 2027 00:40:51 +0200
+Subject: [PATCH] dsv41: 0150 bounded Engram io_uring flushSq/reap deadline and
+ 60s default gate wait
+
+---
+ docs/environment.md                           |   2 +-
+ zig/src/families/deepseek_v41/engram_gate.zig |   8 +-
+ zig/src/families/deepseek_v41/engram_io.zig   | 155 ++++++++++++++++--
+ .../deepseek_v41/engram_rows_test.zig         |  32 ++++
+ zig/src/platform/environment_deepseek.zig     |   2 +-
+ 5 files changed, 182 insertions(+), 17 deletions(-)
+
+diff --git a/docs/environment.md b/docs/environment.md
+index 725fb4777..9309261f4 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -602,7 +602,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_ENGRAM_GATE` | 0 or 1 |
+ | `TF_DSV41_ENGRAM_GATE_ROWS` | a whole count 1..4294967295 (default 128) |
+ | `TF_DSV41_ENGRAM_GATE_TIMEOUT_S` | a finite number from 0 to 9223372036 (default 30) |
+-| `TF_DSV41_ENGRAM_WAIT_S` | a finite number from 0 to 18446744073 (default 300) |
++| `TF_DSV41_ENGRAM_WAIT_S` | a finite number from 0 to 18446744073 (default 60) |
+ | `TF_DSV41_GRAPHS_MAX` | a whole graph-cache maximum from 0 to 2147483647 (unset: 48; blank refused) |
+ | `TF_DSV41_PROGRAMS_MAX` | a whole host-program maximum per cache (row and decode) from 0 to 4294967295 (unset: larger of 128 and twice TF_DSV41_GRAPHS_MAX; 0: unlimited; blank refused) |
+ | `TF_DSV41_GRAPH_BUCKET` | a whole count 1..4294967295 (default 2048); graph capture refuses blank and padded text, while draft pricing trims text and treats blank as unset |
+diff --git a/zig/src/families/deepseek_v41/engram_gate.zig b/zig/src/families/deepseek_v41/engram_gate.zig
+index 23a933b48..270ea3b99 100644
+--- a/zig/src/families/deepseek_v41/engram_gate.zig
++++ b/zig/src/families/deepseek_v41/engram_gate.zig
+@@ -16,7 +16,7 @@ pub const Settings = struct {
+     on: bool = false,
+     rows: u32 = 128,
+     timeout_ns: i64 = 30 * std.time.ns_per_s,
+-    wait_ns: u64 = 300 * std.time.ns_per_s,
++    wait_ns: u64 = 60 * std.time.ns_per_s,
+ };
+ 
+ pub fn settings() !Settings {
+@@ -24,7 +24,7 @@ pub fn settings() !Settings {
+     if (try @import("sys").environment.read(?bool, "TF_DSV41_ENGRAM_GATE", null)) |on| s.on = on else return s;
+     s.rows = try @import("sys").environment.read(u32, "TF_DSV41_ENGRAM_GATE_ROWS", s.rows);
+     s.timeout_ns = @intFromFloat(1e9 * try @import("sys").environment.read(f64, "TF_DSV41_ENGRAM_GATE_TIMEOUT_S", 30));
+-    s.wait_ns = @intFromFloat(1e9 * try @import("sys").environment.read(f64, "TF_DSV41_ENGRAM_WAIT_S", 300));
++    s.wait_ns = @intFromFloat(1e9 * try @import("sys").environment.read(f64, "TF_DSV41_ENGRAM_WAIT_S", 60));
+     return s;
+ }
+ 
+@@ -601,3 +601,7 @@ test "engram gate: the worker stages the old path's rows (row mode padding inclu
+     try g.check();
+     try testing.expect(!g.eligible(17) and g.eligible(16));
+ }
++
++test "engram gate: default wait_ns is 60 s (below RoCE watchdog)" {
++    try testing.expectEqual(@as(u64, 60 * std.time.ns_per_s), (Settings{}).wait_ns);
++}
+diff --git a/zig/src/families/deepseek_v41/engram_io.zig b/zig/src/families/deepseek_v41/engram_io.zig
+index 4a7fcb7d1..8688dbccd 100644
+--- a/zig/src/families/deepseek_v41/engram_io.zig
++++ b/zig/src/families/deepseek_v41/engram_io.zig
+@@ -630,12 +630,49 @@ pub fn start(r: anytype, ti: u32, rows_in: []const u64, urgent: bool) !u32 {
+     return bi;
+ }
+ 
++const flush_timeout_ns: u64 = 30 * std.time.ns_per_s;
++const default_reap_timeout_ns: u64 = 45 * std.time.ns_per_s;
++const default_wait_s: f64 = 60.0;
++
++/// Computes the per-reap timeout ceiling: 45 s by default (below RoCE's 120 s watchdog), scaling
++/// proportionally with `TF_DSV41_ENGRAM_WAIT_S` (3/4 of the configured wait, floored at 1 s) when set.
++pub fn reapTimeoutNs() u64 {
++    const wait_s = (@import("sys").environment.read(?f64, "TF_DSV41_ENGRAM_WAIT_S", null) catch null) orelse return default_reap_timeout_ns;
++    if (!std.math.isFinite(wait_s) or wait_s <= 0.0) return default_reap_timeout_ns;
++    const scaled_s = wait_s * (45.0 / default_wait_s);
++    const clamped_s = std.math.clamp(scaled_s, 1.0, 18_000_000_000.0);
++    return @intFromFloat(clamped_s * 1e9);
++}
++
++/// Caps `io_getevents` `min_nr` to the output buffer length so we never pass `min_nr > nr`.
++pub fn aioWaitNr(need: u32, max_events: usize) u32 {
++    return @min(need, @as(u32, @intCast(max_events)));
++}
++
++fn sleepBackoffNs(ns: u64) void {
++    const ts: linux.timespec = .{ .sec = 0, .nsec = @intCast(ns) };
++    _ = linux.nanosleep(&ts, null);
++}
++
+ fn flushSq(r: *Rows, g: *linux.IoUring) !void {
++    const t0 = nowNs();
++    var backoff_ns: u64 = 50 * std.time.ns_per_us;
+     while (g.sq_ready() > 0) {
+-        const sub = try g.submit();
+-        if (sub == 0) {
+-            try r.reap(1);
++        const sub = g.submit() catch |err| switch (err) {
++            error.SystemResources, error.CompletionQueueOvercommitted => 0,
++            else => return err,
++        };
++        if (sub > 0) {
++            backoff_ns = 50 * std.time.ns_per_us;
++            continue;
++        }
++        try reapReady(r);
++        if (nowNs() - t0 >= flush_timeout_ns) {
++            return error.EngramReadFailed;
+         }
++        // Bounded non-blocking backoff guarantees the 30s deadline is enforceable even on a stalled NVMe read.
++        sleepBackoffNs(backoff_ns);
++        backoff_ns = @min(backoff_ns * 2, 500 * std.time.ns_per_us);
+     }
+ }
+ 
+@@ -729,7 +766,10 @@ pub fn aioSubmit(r: *Rows, bi: u32, t: *const Table) !void {
+     }
+ }
+ 
+-/// Takes finished AIO reads (waiting for at least `at_least`).
++/// Takes finished AIO reads (waiting for at least `at_least`, bounded by `reapTimeoutNs()`).
++/// Invariant: on `error.EngramReadFailed` (timeout/failure), in-flight kernel iocbs are not cancelled;
++/// this error is strictly rank-fatal and must tear down the process without freeing/reusing `Rows`
++/// buffers or issuing further calls on the AIO context (matching `flushSq`).
+ pub fn aioReap(r: *Rows, at_least: u32) !void {
+     const a = &r.aio.?;
+     var evs: [64]Aio.Event = undefined;
+@@ -737,13 +777,30 @@ pub fn aioReap(r: *Rows, at_least: u32) !void {
+     const zero: linux.timespec = .{ .sec = 0, .nsec = 0 };
+     const t0 = if (a.poll and need > 0) nowNs() else 0;
+     var polling = a.poll and need > 0;
++    const timeout_ns = reapTimeoutNs();
++    var deadline: ?u64 = null;
+     while (true) {
+-        // polling: whatever has landed, at once; else the kernel's wait for `need`
++        // polling: whatever has landed, at once; else the kernel's bounded wait for `wait_nr`
+         if (polling and nowNs() - t0 > Aio.poll_ns) polling = false;
+-        const rc = if (polling)
++        var wait_ts: linux.timespec = undefined;
++        const rc = if (polling or need == 0)
+             linux.syscall5(.io_getevents, a.ctx, 0, evs.len, @intFromPtr(&evs), @intFromPtr(&zero))
+-        else
+-            linux.syscall5(.io_getevents, a.ctx, need, evs.len, @intFromPtr(&evs), 0);
++        else blk: {
++            const now = nowNs();
++            const end = deadline orelse d: {
++                const d_ = now +| timeout_ns;
++                deadline = d_;
++                break :d d_;
++            };
++            if (now >= end) {
++                if (!@import("builtin").is_test) std.log.scoped(.dsv41).err("engram: AIO reap timed out after {d} s with {d} reads pending", .{ timeout_ns / std.time.ns_per_s, need });
++                return error.EngramReadFailed;
++            }
++            const rem = end - now;
++            wait_ts = .{ .sec = @intCast(rem / std.time.ns_per_s), .nsec = @intCast(rem % std.time.ns_per_s) };
++            const wait_nr = aioWaitNr(need, evs.len);
++            break :blk linux.syscall5(.io_getevents, a.ctx, wait_nr, evs.len, @intFromPtr(&evs), @intFromPtr(&wait_ts));
++        };
+         switch (linux.errno(rc)) {
+             .SUCCESS => {},
+             .INTR => continue,
+@@ -787,18 +844,87 @@ pub fn reapReady(r: *Rows) !void {
+     }
+ }
+ 
+-/// Takes finished reads off the ring (waiting for at least `at_least`).
++/// Waits for at least `wait_nr` CQEs on `g` up to `timeout_ns` in a single blocking `io_uring_enter`
++/// (`IORING_ENTER_EXT_ARG`), returning `error.EngramReadFailed` on `-ETIME` or enter failure.
++pub fn waitRing(g: *linux.IoUring, wait_nr: u32, timeout_ns: u64) !void {
++    comptime std.debug.assert(@sizeOf(linux.io_uring_getevents_arg) == 24);
++    const end = nowNs() +| timeout_ns;
++    while (true) {
++        const now = nowNs();
++        if (now >= end) return error.EngramReadFailed;
++        const rem = end - now;
++        const ts: linux.kernel_timespec = .{
++            .sec = @intCast(rem / std.time.ns_per_s),
++            .nsec = @intCast(rem % std.time.ns_per_s),
++        };
++        const arg: linux.io_uring_getevents_arg = .{
++            .sigmask = 0,
++            .sigmask_sz = 0,
++            .pad = 0,
++            .ts = @intFromPtr(&ts),
++        };
++        const rc = linux.syscall6(
++            .io_uring_enter,
++            @as(u32, @bitCast(g.fd)),
++            0,
++            wait_nr,
++            linux.IORING_ENTER_GETEVENTS | linux.IORING_ENTER_EXT_ARG,
++            @intFromPtr(&arg),
++            @sizeOf(linux.io_uring_getevents_arg),
++        );
++        switch (linux.errno(rc)) {
++            .SUCCESS => return,
++            .INTR => continue,
++            .TIME => return error.EngramReadFailed,
++            else => return error.EngramReadFailed,
++        }
++    }
++}
++
++/// Takes finished reads off the ring (waiting for at least `at_least`, bounded by `reapTimeoutNs()`).
++/// Invariant: on `error.EngramReadFailed` (timeout/failure), in-flight `io_uring` SQEs are not cancelled
++/// via `IORING_OP_ASYNC_CANCEL`; this error is strictly rank-fatal and must tear down the process without
++/// freeing/reusing `Rows` buffers or issuing further `reap()` calls on the same ring (matching `flushSq`).
+ pub fn reap(r: *Rows, at_least: u32) !void {
+     r.noteReap(at_least);
+     if (r.aio != null) return r.aioReap(at_least);
+     const g = &(r.ring orelse return);
+     var cqes: [64]linux.io_uring_cqe = undefined;
+     var need = at_least;
++    const timeout_ns = reapTimeoutNs();
++    var deadline: ?u64 = null;
+     while (true) {
+-        const n = try g.copy_cqes(&cqes, need);
+-        for (cqes[0..n]) |c| applyCqe(r, c);
+-        need -|= n;
++        const ready = try g.copy_cqes(&cqes, 0);
++        if (ready > 0) {
++            for (cqes[0..ready]) |c| applyCqe(r, c);
++            need -|= ready;
++            if (need == 0) return;
++            continue;
++        }
+         if (need == 0) return;
++        const now = nowNs();
++        const end = deadline orelse blk: {
++            const d = now +| timeout_ns;
++            deadline = d;
++            break :blk d;
++        };
++        if (now >= end) {
++            if (!@import("builtin").is_test) std.log.scoped(.dsv41).err("engram: io_uring reap timed out after {d} s with {d} reads pending", .{ timeout_ns / std.time.ns_per_s, need });
++            return error.EngramReadFailed;
++        }
++        const wait_nr = @min(need, @as(u32, @intCast(cqes.len)));
++        waitRing(g, wait_nr, end - now) catch |err| {
++            while (true) {
++                const drained = g.copy_cqes(&cqes, 0) catch break;
++                if (drained == 0) break;
++                for (cqes[0..drained]) |c| applyCqe(r, c);
++                need -|= drained;
++                if (drained < cqes.len) break;
++            }
++            if (need == 0) return;
++            if (!@import("builtin").is_test) std.log.scoped(.dsv41).err("engram: io_uring reap failed ({t}) with {d} reads pending", .{ err, need });
++            return error.EngramReadFailed;
++        };
+     }
+ }
+ 
+@@ -812,7 +938,7 @@ pub fn drain(r: *Rows, bi: u32) !void {
+     }
+     if (r.ring) |*g| {
+         // Include SQEs not accepted by a failed/partial submit in the completion barrier.
+-        while (g.sq_ready() > 0) _ = try g.submit();
++        try flushSq(r, g);
+     }
+     while (r.batches.items[bi].left > 0) try r.reap(@min(r.batches.items[bi].left, r.reapCap()));
+ }
+@@ -842,6 +968,9 @@ pub fn wait(r: *Rows, bi: u32) !void {
+         if (r.batches.items[bi].failed) return error.EngramReadFailed;
+         return;
+     }
++    if (r.ring) |*g| {
++        if (g.sq_ready() > 0) try flushSq(r, g);
++    }
+     while (r.batches.items[bi].left > 0) try r.reap(@min(r.batches.items[bi].left, r.reapCap()));
+     if (r.batches.items[bi].failed) return error.EngramReadFailed;
+ }
+diff --git a/zig/src/families/deepseek_v41/engram_rows_test.zig b/zig/src/families/deepseek_v41/engram_rows_test.zig
+index 8d9081f44..e8421a634 100644
+--- a/zig/src/families/deepseek_v41/engram_rows_test.zig
++++ b/zig/src/families/deepseek_v41/engram_rows_test.zig
+@@ -484,3 +484,35 @@ test "engram rows: TF_DSV41_ENGRAM_REAP_BATCH keeps single-completion waits by d
+         try r.closeChecked();
+     }
+ }
++
++test "engram rows: waitRing returns EngramReadFailed on a stalled io_uring timeout" {
++    if (comptime @import("builtin").os.tag != .linux) return;
++    const eio = @import("engram_io.zig");
++    var ring = std.os.linux.IoUring.init(8, 0) catch return;
++    defer ring.deinit();
++    const t0 = eio.nowNs();
++    try testing.expectError(error.EngramReadFailed, eio.waitRing(&ring, 1, 20 * std.time.ns_per_ms));
++    try testing.expect(eio.nowNs() - t0 >= 15 * std.time.ns_per_ms);
++}
++
++test "engram rows: aioWaitNr caps min_nr to event buffer capacity" {
++    const eio = @import("engram_io.zig");
++    try testing.expectEqual(@as(u32, 0), eio.aioWaitNr(0, 64));
++    try testing.expectEqual(@as(u32, 17), eio.aioWaitNr(17, 64));
++    try testing.expectEqual(@as(u32, 64), eio.aioWaitNr(64, 64));
++    try testing.expectEqual(@as(u32, 64), eio.aioWaitNr(128, 64));
++}
++
++test "engram rows: reapTimeoutNs defaults to 45 s and scales with TF_DSV41_ENGRAM_WAIT_S" {
++    const eio = @import("engram_io.zig");
++    const sys = @import("sys");
++    _ = sys.env.unsetenv("TF_DSV41_ENGRAM_WAIT_S");
++    defer _ = sys.env.unsetenv("TF_DSV41_ENGRAM_WAIT_S");
++    try testing.expectEqual(@as(u64, 45 * std.time.ns_per_s), eio.reapTimeoutNs());
++
++    try testing.expectEqual(@as(c_int, 0), sys.env.setenv("TF_DSV41_ENGRAM_WAIT_S", "120", 1));
++    try testing.expectEqual(@as(u64, 90 * std.time.ns_per_s), eio.reapTimeoutNs());
++
++    try testing.expectEqual(@as(c_int, 0), sys.env.setenv("TF_DSV41_ENGRAM_WAIT_S", "0.5", 1));
++    try testing.expectEqual(@as(u64, 1 * std.time.ns_per_s), eio.reapTimeoutNs());
++}
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index 395c398f5..c43969a60 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -41,7 +41,7 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_ENGRAM_GATE", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
+             .{ .name = "TF_DSV41_ENGRAM_GATE_ROWS", .scope = .dsv41, .kind = .u32, .min = 1, .trim = " \t", .forms = "a whole count 1..4294967295 (default 128)" },
+             .{ .name = "TF_DSV41_ENGRAM_GATE_TIMEOUT_S", .scope = .dsv41, .kind = .real, .max = 9223372036, .trim = " \t", .forms = "a finite number from 0 to 9223372036 (default 30)" },
+-            .{ .name = "TF_DSV41_ENGRAM_WAIT_S", .scope = .dsv41, .kind = .real, .max = 18446744073, .trim = " \t", .forms = "a finite number from 0 to 18446744073 (default 300)" },
++            .{ .name = "TF_DSV41_ENGRAM_WAIT_S", .scope = .dsv41, .kind = .real, .max = 18446744073, .trim = " \t", .forms = "a finite number from 0 to 18446744073 (default 60)" },
+             .{ .name = "TF_DSV41_GRAPHS_MAX", .scope = .dsv41, .kind = .u32, .max = 2147483647, .blank_default = false, .forms = "a whole graph-cache maximum from 0 to 2147483647 (unset: 48)" },
+             .{ .name = "TF_DSV41_PROGRAMS_MAX", .scope = .dsv41, .kind = .u32, .blank_default = false, .forms = "a whole program-cache maximum from 0 to 4294967295 (unset: larger of 128 and twice TF_DSV41_GRAPHS_MAX; 0: unlimited)" },
+             .{ .name = "TF_DSV41_STREAM_BUDGET_MIB", .scope = .dsv41, .kind = .u32, .min = 1, .max = 2048, .blank_default = false, .forms = "a whole stream top-k scratch budget in MiB from 1 to 2048 (unset: 256)" },
+-- 
+2.53.0
+

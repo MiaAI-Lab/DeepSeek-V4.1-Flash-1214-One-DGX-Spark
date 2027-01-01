@@ -20,6 +20,9 @@ time, so a request sharing the prefix finds the one before it already kept: one 
 pair, 8-way: 0 duplicate tokens). A level
 whose every request found the prefix already cached was not cold (a rerun of the same --baseline prompts on a warm
 server): it is a SKIP, a failure with --strict-cold. Run each pass on a freshly started server.
+Missing per-request cache counts require a valid computed-token counter before and after the wave.
+Unmeasurable levels fail with null work estimates. The counter fallback assumes an idle server.
+With --strict-cold, require evidence of at least one request with zero cached tokens.
 Stdlib only.
 """
 import argparse
@@ -49,6 +52,33 @@ def level_messages(salt, level, n, sys_tokens, seed):
         C.words(C.words_for(sys_tokens), seed + level * 7907)
     return [[{"role": "system", "content": system}, {"role": "user", "content": QUESTIONS[i % len(QUESTIONS)]}]
             for i in range(n)]
+
+
+def computed_tokens(prompts, cached, before, after):
+    """Use complete request counts first. A missing counter is not a cache miss."""
+    if not prompts or len(prompts) != len(cached):
+        raise ValueError("expected a nonempty matching set of prompt and cache counts")
+    known = unknown = 0
+    for i, (prompt, hit) in enumerate(zip(prompts, cached)):
+        if type(prompt) is not int or prompt <= 0:
+            raise ValueError(f"request {i}: invalid prompt_tokens")
+        if hit is None:
+            unknown += prompt
+        elif type(hit) is not int or not 0 <= hit <= prompt:
+            raise ValueError(f"request {i}: invalid cached_tokens")
+        else:
+            known += prompt - hit
+    if not unknown:
+        return known
+    key = "prompt_cache.computed_tokens"
+    start, end = before.get(key), after.get(key)
+    # Prometheus exposes integer counters as floats. Do not truncate a fractional sample.
+    if not all((type(v) is int or (type(v) is float and v.is_integer())) and v >= 0 for v in (start, end)):
+        raise ValueError(f"missing cached_tokens and no valid before/after pair for {key}")
+    delta = int(end) - int(start)
+    if not known <= delta <= known + unknown:
+        raise ValueError(f"{key} delta {delta} inconsistent with request counts")
+    return delta
 
 
 def main() -> int:
@@ -101,26 +131,30 @@ def main() -> int:
         name = f"c{L}"
         rows_out[name] = rows
         errors = [r["error"] for r in rows if "error" in r]
-        prompts = [r.get("prompt_tokens") or 0 for r in rows]
+        prompts = [r.get("prompt_tokens") for r in rows]
         cached = [r.get("cached_tokens") for r in rows]
-        if count is None:             # no /tokenize: the shortest prompt less a question's worth
-            count = min(prompts) - 48 if prompts else 0
-        cut = max(0, (count - 16) // a.grid * a.grid)
-        if any(c is None for c in cached) and d["prompt_cache.computed_tokens"] is not None:
-            computed = d["prompt_cache.computed_tokens"]
-        else:
-            computed = sum(p - (c or 0) for p, c in zip(prompts, cached))
-        ideal = sum(prompts) - (len(rows) - 1) * cut
-        dup = computed - ideal
-        info = {"level": L, "requests": len(rows), "wall_seconds": round(wall, 3), "system_tokens": count, "cut": cut,
-                "computed_tokens": computed, "ideal_tokens": ideal, "duplicate_prefill_tokens": dup,
-                "duplicate_per_follower": round(dup / max(1, len(rows) - 1), 1), "cached_tokens": cached,
-                "seconds": [r.get("seconds") for r in rows], "deltas": d}
-        summary.append(info)
-        C.log(f"  c{L}: {len(rows)} requests in {wall:.2f}s, duplicate prefill {dup} tokens (cut {cut}), cached {cached}")
         why = []
         if errors:
             why.append(f"{len(errors)} errors: {errors[0]}")
+        computed = cut = ideal = dup = None
+        if not errors:
+            try:
+                computed = computed_tokens(prompts, cached, c0, c1)
+            except ValueError as exc:
+                why.append(str(exc))
+            else:
+                if count is None:     # no /tokenize: the shortest prompt less a question's worth
+                    count = min(prompts) - 48
+                cut = max(0, (count - 16) // a.grid * a.grid)
+                ideal = sum(prompts) - (len(rows) - 1) * cut
+                dup = computed - ideal
+        info = {"level": L, "requests": len(rows), "wall_seconds": round(wall, 3), "system_tokens": count, "cut": cut,
+                "computed_tokens": computed, "ideal_tokens": ideal, "duplicate_prefill_tokens": dup,
+                "duplicate_per_follower": round(dup / max(1, len(rows) - 1), 1) if dup is not None else None,
+                "cached_tokens": cached,
+                "seconds": [r.get("seconds") for r in rows], "deltas": d}
+        summary.append(info)
+        C.log(f"  c{L}: {len(rows)} requests in {wall:.2f}s, duplicate prefill {dup} tokens (cut {cut}), cached {cached}")
         if base:
             brows = base["rows"].get(name) or []
             bad = [i for i, r in enumerate(rows)
@@ -129,14 +163,17 @@ def main() -> int:
                 why.append(f"replies {bad} differ from the baseline: "
                            f"{C.same_reply(brows[bad[0]] if bad[0] < len(brows) else None, rows[bad[0]], a.allow_weak)[1]}")
         tol = a.dup_tolerance * max(1, len(rows) - 1)
-        warm = bool(cached) and all(c for c in cached)   # even the first had the prefix: it was there before
+        # Even one cold request would cost at least the shortest prompt.
+        warm = computed is not None and (all(cached) or computed < min(prompts))
         info["warm"] = warm
+        if a.strict_cold and not why and not warm and None in cached and 0 not in cached:
+            why.append("cannot confirm a cold request without per-request cached_tokens")
         judged = (L == 1 or a.expect_one_fill) and not warm
         if warm and not why:
-            rc.add(f"fan-out c{L}", "SKIP", f"not cold: every request found the prefix cached ({cached[0]} tokens); run "
+            rc.add(f"fan-out c{L}", "SKIP", "not cold: every request had cache hits; run "
                    "on a freshly started server (a --baseline run reuses the record's prompts)", **info)
             continue
-        if judged and dup > tol:
+        if judged and dup is not None and dup > tol:
             why.append(f"the shared prefix was computed again: {dup} duplicate tokens > {tol}")
         rc.check(f"fan-out c{L}", not why, "; ".join(why) or
                  f"duplicate prefill {dup} tokens ({'judged' if judged else 'measured'}), {wall:.2f}s", **info)

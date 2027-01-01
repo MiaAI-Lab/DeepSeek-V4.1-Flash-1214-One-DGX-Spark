@@ -1,0 +1,471 @@
+From 1b04a30eff9d751d2b820ca23c8b775f16d43aa3 Mon Sep 17 00:00:00 2001
+From: perf-porter <perf-porter@local>
+Date: Fri, 1 Jan 2027 00:51:03 +0200
+Subject: [PATCH] dsv41: 0167 PREFILL_FAST opt-in PF_TOPP prefill expert
+ pruning
+
+---
+ zig/kernels/cuda/deepseek_v41/prefill_glue.cu | 34 +++++++++++++++++
+ zig/kernels/cuda/exl3_block/exl3_experts.cu   | 34 ++++++++++-------
+ zig/kernels/cuda/exl3_block/x3gm3.cu          | 37 ++++++++++++++++++-
+ zig/src/cuda/exl3_block_exl3.zig              |  3 ++
+ zig/src/cuda/exl3_block_x3gm.zig              | 18 ++++++++-
+ zig/src/families/deepseek_v41/block.zig       |  3 ++
+ .../deepseek_v41/block_prefill_moe.zig        | 13 ++++++-
+ .../deepseek_v41/catalog_geometry.zig         |  1 +
+ .../deepseek_v41/forward_prefill_glue.zig     |  1 +
+ .../deepseek_v41/kernels_glue_ops.zig         | 17 +++++++++
+ zig/src/families/deepseek_v41/kernels_ops.zig |  4 +-
+ .../deepseek_v41/kernels_replay_experts.zig   | 11 ++++--
+ zig/src/families/deepseek_v41/serve_knobs.zig |  5 +++
+ .../deepseek_v41/serve_knobs_apply.zig        |  2 +
+ zig/src/platform/environment_dsv41_rules.zig  |  1 +
+ 15 files changed, 162 insertions(+), 22 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/prefill_glue.cu b/zig/kernels/cuda/deepseek_v41/prefill_glue.cu
+index 4ad758d8..69fde8c1 100644
+--- a/zig/kernels/cuda/deepseek_v41/prefill_glue.cu
++++ b/zig/kernels/cuda/deepseek_v41/prefill_glue.cu
+@@ -129,6 +129,40 @@ __global__ void __launch_bounds__(256) gm_picks_kernel(const int* __restrict__ p
+     }
+ }
+ 
++// TF_DSV41_PF_TOPP: gm_picks_kernel after decode's top-p prune of a row's experts (router_gemv.cu's prune_row at min_w 0,
++// orig 0, dup 0: the same operations in the same order). A dropped pick becomes `drop` (past the table: no expert runs it), weight 0.
++extern "C" __global__ void __launch_bounds__(256) dsv41_gm_picks_prune(const int* __restrict__ pick, const float* __restrict__ wts, int ld,
++                                                                       int topk, int n, int* __restrict__ pk, float* __restrict__ w6,
++                                                                       float topp, float scale, int min_k, int drop) {
++    constexpr int KMAX = 8;
++    if (topk > KMAX) __trap();
++    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long long)gridDim.x * blockDim.x) {
++        const float* w = wts + i * ld;
++        float f[KMAX], excl[KMAX], total = 0.f, acc = 0.f, ks = 0.f;
++        int rank[KMAX], nk = 0;
++        bool keep[KMAX];
++        for (int j = 0; j < topk; ++j) total = __fadd_rn(total, w[j]);
++        for (int j = 0; j < topk; ++j) f[j] = __fdiv_rn(w[j], total);
++        for (int j = 0; j < topk; ++j) {
++            rank[j] = 0;
++            for (int k = 0; k < topk; ++k) rank[j] += (f[k] > f[j]) || (f[k] == f[j] && k < j);
++        }
++        for (int r = 0; r < topk; ++r)
++            for (int j = 0; j < topk; ++j)
++                if (rank[j] == r) { excl[j] = acc; acc = __fadd_rn(acc, f[j]); }
++        for (int j = 0; j < topk; ++j) {
++            keep[j] = excl[j] < topp || rank[j] < min_k;
++            nk += keep[j];
++            ks = __fadd_rn(ks, keep[j] ? w[j] : 0.f);
++        }
++        for (int j = 0; j < topk; ++j) {
++            const float v = nk >= topk ? w[j] : keep[j] ? __fmul_rn(scale, __fdiv_rn(w[j], ks)) : 0.f;
++            pk[i * topk + j] = keep[j] ? pick[i * ld + j] : drop;
++            w6[i * topk + j] = __half2float(__float2half(v));
++        }
++    }
++}
++
+ __global__ void __launch_bounds__(256) width_mask_kernel(const int* __restrict__ pick, long long P,
+                                                          const int* __restrict__ k2tab, int E, int k2,
+                                                          int* __restrict__ out) {
+diff --git a/zig/kernels/cuda/exl3_block/exl3_experts.cu b/zig/kernels/cuda/exl3_block/exl3_experts.cu
+index e5cb054a..94218630 100644
+--- a/zig/kernels/cuda/exl3_block/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_block/exl3_experts.cu
+@@ -217,7 +217,12 @@ __global__ void combine_kernel(const float* __restrict__ y, const float* __restr
+     const int d = blockIdx.y * blockDim.x + threadIdx.x;
+     if (d >= D) return;
+     float acc = 0.f;
+-    for (int k = 0; k < slots; ++k) acc = fmaf(wts[r * slots + k], y[((size_t)r * slots + k) * D + d], acc);
++    for (int k = 0; k < slots; ++k) {
++        const float w = wts[r * slots + k];
++        const float v = y[((size_t)r * slots + k) * D + d];
++        // A pruned expert (TF_DSV41_PF_TOPP) wrote no output: skip w==0 via select (no NaN * 0, no serializing branch).
++        acc = (w != 0.f) ? fmaf(w, v, acc) : acc;
++    }
+     out[(size_t)r * D + d] = acc;
+ }
+ 
+@@ -231,10 +236,11 @@ __global__ void combine_add_kernel(const float* __restrict__ y, const float* __r
+     for (int k = 0; k < slots; ++k) {
+         const float w = wts[r * slots + k];
+         const float4 v = *reinterpret_cast<const float4*>(y + ((size_t)r * slots + k) * D + d);
+-        a0 = fmaf(w, v.x, a0);
+-        a1 = fmaf(w, v.y, a1);
+-        a2 = fmaf(w, v.z, a2);
+-        a3 = fmaf(w, v.w, a3);
++        const bool on = w != 0.f;
++        a0 = on ? fmaf(w, v.x, a0) : a0;
++        a1 = on ? fmaf(w, v.y, a1) : a1;
++        a2 = on ? fmaf(w, v.z, a2) : a2;
++        a3 = on ? fmaf(w, v.w, a3) : a3;
+     }
+     const float4 s = *reinterpret_cast<const float4*>(sy + (size_t)r * D + d);
+     __nv_bfloat162* o = reinterpret_cast<__nv_bfloat162*>(out + (size_t)r * D + d);
+@@ -255,10 +261,11 @@ extern "C" __global__ void combine_add_bf16_kernel(const __nv_bfloat16* __restri
+         const uint2 u = *reinterpret_cast<const uint2*>(y + ((size_t)r * slots + k) * D + d);
+         const float2 p0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+         const float2 p1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+-        a0 = fmaf(w, p0.x, a0);
+-        a1 = fmaf(w, p0.y, a1);
+-        a2 = fmaf(w, p1.x, a2);
+-        a3 = fmaf(w, p1.y, a3);
++        const bool on = w != 0.f;
++        a0 = on ? fmaf(w, p0.x, a0) : a0;
++        a1 = on ? fmaf(w, p0.y, a1) : a1;
++        a2 = on ? fmaf(w, p1.x, a2) : a2;
++        a3 = on ? fmaf(w, p1.y, a3) : a3;
+     }
+     const float4 s = *reinterpret_cast<const float4*>(sy + (size_t)r * D + d);
+     __nv_bfloat162* o = reinterpret_cast<__nv_bfloat162*>(out + (size_t)r * D + d);
+@@ -279,10 +286,11 @@ extern "C" __global__ void combine_add_bf16_sy_kernel(const __nv_bfloat16* __res
+         const uint2 u = *reinterpret_cast<const uint2*>(y + ((size_t)r * slots + k) * D + d);
+         const float2 p0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+         const float2 p1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+-        a0 = fmaf(w, p0.x, a0);
+-        a1 = fmaf(w, p0.y, a1);
+-        a2 = fmaf(w, p1.x, a2);
+-        a3 = fmaf(w, p1.y, a3);
++        const bool on = w != 0.f;
++        a0 = on ? fmaf(w, p0.x, a0) : a0;
++        a1 = on ? fmaf(w, p0.y, a1) : a1;
++        a2 = on ? fmaf(w, p1.x, a2) : a2;
++        a3 = on ? fmaf(w, p1.y, a3) : a3;
+     }
+     const uint2 su = *reinterpret_cast<const uint2*>(sy + (size_t)r * D + d);
+     const float2 s0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&su.x));
+diff --git a/zig/kernels/cuda/exl3_block/x3gm3.cu b/zig/kernels/cuda/exl3_block/x3gm3.cu
+index 0e020d8f..5d0a3f78 100644
+--- a/zig/kernels/cuda/exl3_block/x3gm3.cu
++++ b/zig/kernels/cuda/exl3_block/x3gm3.cu
+@@ -813,7 +813,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_x3gm_rot_quant_e4m3(
+     const __nv_bfloat16* __restrict__ x, int x_stride, const int* __restrict__ pick,
+     const half* __restrict__ suh0, const half* __restrict__ suh1,
+     uint8_t* __restrict__ out0, uint8_t* __restrict__ out1,
+-    float* __restrict__ sc0, float* __restrict__ sc1, int K, int slots, int P) {
++    float* __restrict__ sc0, float* __restrict__ sc1, int K, int slots, int P, int E) {
+     const int row = blockIdx.x;
+     const int p0 = row * slots;
+     if (p0 >= P) return;
+@@ -836,6 +836,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_x3gm_rot_quant_e4m3(
+             const int p = p0 + sl;
+             if (p >= P) break;
+             const int e = pick[p];
++            if (e < 0 || e >= E) continue;
+             half2 h0a[5], h0b[5], h1a[5], h1b[5];
+             float amax0 = 0.f, amax1 = 0.f;
+ #pragma unroll
+@@ -923,6 +924,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_x3gm_rot_quant_e4m3(
+         const int p = p0 + sl;
+         if (p >= P) break;
+         const int e = pick[p];
++        if (e < 0 || e >= E) continue;
+         float amax0 = 0.f, amax1 = 0.f;
+         for (int blk = warp; blk < nblk; blk += 8) {
+             const int col = blk * 128 + 4 * lane;
+@@ -1006,6 +1008,39 @@ extern "C" __global__ void __launch_bounds__(256) tf_x3gm_rot_quant_e4m3(
+     }
+ }
+ 
++// TF_DSV41_PF_TOPP: bounded fallback of dsv41_x3gm::rot_kernel skipping dropped picks (e < 0 || e >= E).
++extern "C" __global__ void __launch_bounds__(256) tf_x3gm_rot_bounded(
++    const void* __restrict__ x, int is_f16, int x_stride, const int* __restrict__ pick,
++    const half* __restrict__ suh0, const half* __restrict__ suh1,
++    half* __restrict__ out0, half* __restrict__ out1, int K, int slots, int items, int mats, int E) {
++    const int item = blockIdx.x * 8 + (threadIdx.x >> 5);
++    if (item >= items) return;
++    const int KB = K >> 7, p = item / KB, blk = item % KB, lane = threadIdx.x & 31;
++    const int e = pick[p];
++    if (e < 0 || e >= E) return;
++    const size_t xoff = (size_t)(p / slots) * x_stride + blk * 128 + 4 * lane;
++    float xv[4];
++    if (is_f16) {
++        const half* xr = reinterpret_cast<const half*>(x) + xoff;
++#pragma unroll
++        for (int j = 0; j < 4; ++j) xv[j] = __half2float(xr[j]);
++    } else {
++        const __nv_bfloat16* xr = reinterpret_cast<const __nv_bfloat16*>(x) + xoff;
++#pragma unroll
++        for (int j = 0; j < 4; ++j) xv[j] = __bfloat162float(xr[j]);
++    }
++    for (int m = 0; m < mats; ++m) {
++        const half* suh = (m ? suh1 : suh0) + (size_t)e * K + blk * 128 + 4 * lane;
++        float v[4];
++#pragma unroll
++        for (int j = 0; j < 4; ++j) v[j] = xv[j] * __half2float(suh[j]);
++        tf_exl3::fwht128(v, lane);
++        half* o = (m ? out1 : out0) + (size_t)p * K + blk * 128 + 4 * lane;
++#pragma unroll
++        for (int j = 0; j < 4; ++j) o[j] = __float2half_rn(v[j] * dsv41_x3gm::HAD);
++    }
++}
++
+ extern "C" __global__ void __launch_bounds__(256, 2) tf_x3gm_fp8_gu_k2(
+     const dsv41_x3gm::Args a, const float* __restrict__ sc0, const float* __restrict__ sc1) {
+     dsv41_x3gm::gm3_fp8_gu_body<2>(a, sc0, sc1);
+diff --git a/zig/src/cuda/exl3_block_exl3.zig b/zig/src/cuda/exl3_block_exl3.zig
+index 30b1b456..bad05dbb 100644
+--- a/zig/src/cuda/exl3_block_exl3.zig
++++ b/zig/src/cuda/exl3_block_exl3.zig
+@@ -155,6 +155,7 @@ pub const Functions = struct {
+     gm3: [v3_variants.len]Gm,
+     gm3_gu1_fixed: [gm3_gu1_fixed_k2s.len]Gm, // 0077: [0]=K2 5, [1]=K2 6 for v3_variants[1]
+     gm3_rot_q8: cuda.Function, // 0090: fused rot_in + k16-permuted E4M3 quantization
++    gm3_rot_bounded: ?cuda.Function = null, // TF_DSV41_PF_TOPP: bounded fallback of rot_kernel
+     gm3_fp8_gu: [5]Gm, // 0090/0106: K2=2,3,4,5,6 FP8 mma.m16n8k32.e4m3 gate/up (3 CTAs/SM)
+     gm3_fp8_gu_mix: Gm, // 0110: unsplit mixed K2=2..6 FP8 gate/up (optional fused xd_q8 quant)
+     gm3_fp8_dn_mix: Gm, // 0110: unsplit mixed K2=2..6 FP8 down (MATS=1, MTL=1, block-128 scale)
+@@ -227,6 +228,7 @@ pub const Functions = struct {
+         inline for (gm3_gu1_fixed_k2s, 0..) |k2, i| f.gm3_gu1_fixed[i] = try gmResolve(x3gm3, gm3Gu1FixedSymbol(k2), gm2Shape(2, 2, v3_variants[1].t), optin);
+         f.gm3_rot_q8 = try x3gm3.function("tf_x3gm_rot_quant_e4m3");
+         try f.gm3_rot_q8.allowDynamicShared(32768);
++        f.gm3_rot_bounded = x3gm3.function("tf_x3gm_rot_bounded") catch null;
+         f.gm3_fp8_gu[0] = try gmResolve(x3gm3, "tf_x3gm_fp8_gu_k2", .{ .threads = 256, .smem = 30720 }, optin);
+         f.gm3_fp8_gu[1] = try gmResolve(x3gm3, "tf_x3gm_fp8_gu_k3", .{ .threads = 256, .smem = 33792 }, optin);
+         f.gm3_fp8_gu[2] = try gmResolve(x3gm3, "tf_x3gm_fp8_gu_k4", .{ .threads = 256, .smem = 36864 }, optin);
+@@ -550,6 +552,7 @@ pub const Ops = struct {
+     }
+ 
+     pub const gmRot = gmk.gmRot;
++    pub const gmRotBounded = gmk.gmRotBounded;
+     pub const gmRotQuantE4m3 = gmk.gmRotQuantE4m3;
+     pub const gmGateup = gmk.gmGateup;
+     pub const gmDown = gmk.gmDown;
+diff --git a/zig/src/cuda/exl3_block_x3gm.zig b/zig/src/cuda/exl3_block_x3gm.zig
+index 91fc1676..811dd970 100644
+--- a/zig/src/cuda/exl3_block_x3gm.zig
++++ b/zig/src/cuda/exl3_block_x3gm.zig
+@@ -245,8 +245,22 @@ pub fn gmRot(o: Ops, input: Input, x: u64, x_stride: usize, pick: u64, suh0: u64
+     try go(o.f.gm_rot[@backingInt(input)][mats - 1], o.s, .{ (items + 7) / 8, 1, 1 }, 256, 0, false, &a);
+ }
+ 
++/// TF_DSV41_PF_TOPP: bounded fallback of gmRot skipping dropped picks (e < 0 || e >= E).
++pub fn gmRotBounded(o: Ops, input: Input, x: u64, x_stride: usize, pick: u64, suh0: u64, suh1: u64, out0: u64, out1: u64, K: usize, slots: usize, pairs: usize, mats: usize, E: usize) !void {
++    if (mats != 1 and mats != 2) return error.Unsupported;
++    const f = o.f.gm3_rot_bounded orelse return error.Unsupported;
++    const items = pairs * (K / 128);
++    var a: cuda.Args = .{};
++    a.add(x);
++    a.add(int(@intFromBool(input == .f16)));
++    a.add(int(x_stride));
++    for ([_]u64{ pick, suh0, suh1, out0, out1 }) |v| a.add(v);
++    for ([_]usize{ K, slots, items, mats, E }) |v| a.add(int(v));
++    try go(f, o.s, .{ (items + 7) / 8, 1, 1 }, 256, 0, false, &a);
++}
++
+ /// 0090: Fused rot_in + k16-permuted E4M3 quantization for routed MoE (writes xg8/xu8 + sc0/sc1 in-place in s.ex.z).
+-pub fn gmRotQuantE4m3(o: Ops, x: u64, x_stride: usize, pick: u64, suh0: u64, suh1: u64, out0: u64, out1: u64, K: usize, slots: usize, pairs: usize) !void {
++pub fn gmRotQuantE4m3(o: Ops, x: u64, x_stride: usize, pick: u64, suh0: u64, suh1: u64, out0: u64, out1: u64, K: usize, slots: usize, pairs: usize, E: usize) !void {
+     if (K % 128 != 0 or K > 8192) return error.Shape;
+     const sc0 = out0 + pairs * K;
+     const sc1 = out1 + pairs * K;
+@@ -254,7 +268,7 @@ pub fn gmRotQuantE4m3(o: Ops, x: u64, x_stride: usize, pick: u64, suh0: u64, suh
+     a.add(x);
+     a.add(int(x_stride));
+     for ([_]u64{ pick, suh0, suh1, out0, out1, sc0, sc1 }) |v| a.add(v);
+-    for ([_]usize{ K, slots, pairs }) |v| a.add(int(v));
++    for ([_]usize{ K, slots, pairs, E }) |v| a.add(int(v));
+     const n_rows = (pairs + slots - 1) / slots;
+     const smem_b: u32 = if (K == 5120) 0 else @intCast(2 * K * 2);
+     try go(o.f.gm3_rot_q8, o.s, .{ n_rows, 1, 1 }, 256, smem_b, false, &a);
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 0c24176f..f09dab82 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -93,6 +93,9 @@ pub const Options = struct {
+     sms: i64 = 188,
+     /// TF_DSV41_EXPERT_TOPP (lossy). null: no pruning; the router's tail rounds kit weights and groups experts itself
+     expert_topp: ?f64 = null,
++    /// TF_DSV41_PF_TOPP: prefill drops a row's low-weight experts as decode does under TF_DSV41_EXPERT_TOPP (min_k 3,
++    /// remaining reweighted); 0: every routed expert runs (opt-in, non-bit-exact).
++    pf_topp: f64 = 0.0,
+     /// TF_DSV41_DS_EXPERT_TOPP / _MODE (proposal-only, 100% unbiased): selective DSpark MoE top-p pruning (default off)
+     ds_expert_topp: ?f64 = null,
+     ds_expert_topp_mode: u8 = 1,
+diff --git a/zig/src/families/deepseek_v41/block_prefill_moe.zig b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+index a817353c..8bc201bb 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_moe.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+@@ -121,7 +121,10 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
+     const rs: i64 = if (n == 1) slots else topk;
+     const pk = try e.view(.{ .buf = "L.gm.pick" }, .i32, &.{ n, topk }, &.{ rs, 1 }, 0);
+     const w6 = try e.view(.{ .buf = "L.gm.wts" }, .f32, &.{ n, topk }, &.{ rs, 1 }, 0);
+-    try e.glue("gm_picks", &.{ pick, wts, pk, w6 });
++    if (e.o.pf_topp > 0.0)
++        try e.glue("gm_picks", &.{ pick, wts, pk, w6, .{ .f = e.o.pf_topp }, .{ .f = E.dec(e.cfg.routed_scale) }, .{ .i = Et } })
++    else
++        try e.glue("gm_picks", &.{ pick, wts, pk, w6 });
+     // one ragged row block: rot, a gate/up launch a gate width present, a down launch a down width, combine
+     const widths = e.w.gm.get(L);
+     const rows: i64 = e.o.expert_rows;
+@@ -146,7 +149,13 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
+         if (widths) |ws| if (ws[0] != 0 and (ws[0] & ~fp8_gu_mask) == 0) break :blk @intCast(@ctz(ws[0]));
+         break :blk 0;
+     } else 0;
+-    if (fixed_gu_k2 >= 2 and fixed_gu_k2 <= 6) {
++    if (e.o.pf_topp > 0.0) {
++        try e.ext("tf_dsv41_x3gm_v1.rot", &.{
++            x,           .{ .i = D },           pk,          try e.weight("{s}.w1.suh", .{pre}, .f16, &.{ Et, D }), try e.weight("{s}.w3.suh", .{pre}, .f16, &.{ Et, D }),
++            xg,          xu,                    .{ .i = D }, .{ .i = topk },                                        .{ .i = P },
++            .{ .i = 2 }, .{ .i = fixed_gu_k2 }, .{ .b = true },
++        });
++    } else if (fixed_gu_k2 >= 2 and fixed_gu_k2 <= 6) {
+         try e.ext("tf_dsv41_x3gm_v1.rot", &.{
+             x,           .{ .i = D }, pk,          try e.weight("{s}.w1.suh", .{pre}, .f16, &.{ Et, D }), try e.weight("{s}.w3.suh", .{pre}, .f16, &.{ Et, D }),
+             xg,          xu,          .{ .i = D }, .{ .i = topk },                                        .{ .i = P },
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index 4d046cfa..45a32813 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -90,6 +90,7 @@ pub fn experts(f: dk.exl3.Functions) void {
+     for (f.gm3) |fun| gm(fun);
+     for (f.gm3_gu1_fixed) |fun| gm(fun);
+     note(f.gm3_rot_q8, 256, 32768, 1);
++    if (f.gm3_rot_bounded) |fun| note(fun, 256, 0, 1);
+     for (f.gm3_fp8_gu) |fun| gm(fun);
+ }
+ pub fn dense(f: dk.dense.Functions) void {
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_glue.zig b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+index 60c0c2b3..8429ecf3 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+@@ -234,6 +234,7 @@ pub fn glueOne(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!v
+     }
+     if (eql(u8, step, "gm_picks")) {
+         const pick = x[0].arg.t;
++        if (x.len == 7) return k.gmPicksPrune(try r.tensorAddr(pick), try r.tensorAddr(x[1].arg.t), dim(pick, 1), dim(x[2].arg.t, 1), dim(pick, 0), try r.tensorAddr(x[2].arg.t), try r.tensorAddr(x[3].arg.t), x[4].arg.f, x[5].arg.f, @intCast(x[6].arg.i));
+         return k.gmPicks(try r.tensorAddr(pick), try r.tensorAddr(x[1].arg.t), dim(pick, 1), dim(x[2].arg.t, 1), dim(pick, 0), try r.tensorAddr(x[2].arg.t), try r.tensorAddr(x[3].arg.t));
+     }
+     if (eql(u8, step, "gm_ticket")) {
+diff --git a/zig/src/families/deepseek_v41/kernels_glue_ops.zig b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+index 895f83b0..e63ce44a 100644
+--- a/zig/src/families/deepseek_v41/kernels_glue_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+@@ -510,6 +510,23 @@ pub fn gmPicks(o: Ops, pick: u64, wts: u64, ld: usize, routed: usize, n: usize,
+     try o.pfGo(.gm_picks, n * routed, &a);
+ }
+ 
++/// `gmPicks` after decode's top-p prune (min_k 3): a dropped pick becomes `Et`, its weight 0 (TF_DSV41_PF_TOPP).
++pub fn gmPicksPrune(o: Ops, pick: u64, wts: u64, ld: usize, routed: usize, n: usize, pk: u64, w6: u64, topp: f64, scale: f64, Et: usize) !void {
++    if (routed > 8) return error.Shape;
++    if (n * routed == 0) return;
++    var a: cuda.Args = .{};
++    a.add(pick);
++    a.add(wts);
++    for ([_]usize{ ld, routed, n }) |v| a.add(@as(c_int, @intCast(v)));
++    a.add(pk);
++    a.add(w6);
++    a.add(@as(f32, @floatCast(topp)));
++    a.add(@as(f32, @floatCast(scale)));
++    a.add(@as(c_int, 3));
++    a.add(@as(c_int, @intCast(Et)));
++    try o.pfGo(.gm_picks_prune, n, &a);
++}
++
+ /// One width's picks: out[p] = k2tab[pick[p]] == k2 ? pick[p] : E (the input of gmPlan).
+ pub fn widthMask(o: Ops, pick: u64, P: usize, k2tab: u64, E: usize, k2: u32, out: u64) !void {
+     if (P == 0) return;
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index a2c6ccb0..c811602f 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -392,8 +392,9 @@ pub const pfglue = struct {
+         "_ZN12dsv41_pfglue19f64_bf16_f32_kernelEPKdPfx",
+         "_ZN12dsv41_pfglue16widen_cat_kernelEPKtS1_iiPf",
+         "_ZN12dsv41_pfglue16ring_copy_kernelEPKhiPhixxx",
++        "dsv41_gm_picks_prune",
+     };
+-    pub const Kind = enum(u3) { top_positions, cand_keys, counts, gm_picks, width_mask, f64_bf16_f32, widen_cat, ring_copy };
++    pub const Kind = enum(u4) { top_positions, cand_keys, counts, gm_picks, width_mask, f64_bf16_f32, widen_cat, ring_copy, gm_picks_prune };
+     /// index.top_positions' largest `count` (TOPK 512, TOPK_BLOCKS 2,048)
+     pub const max_count = 2048;
+ };
+@@ -1077,6 +1078,7 @@ pub const Ops = struct {
+     pub const candKeys = glue_ops.candKeys;
+     pub const visibleCounts = glue_ops.visibleCounts;
+     pub const gmPicks = glue_ops.gmPicks;
++    pub const gmPicksPrune = glue_ops.gmPicksPrune;
+     pub const widthMask = glue_ops.widthMask;
+     pub const f64Bf16F32 = glue_ops.f64Bf16F32;
+     pub const widenCat = glue_ops.widenCat;
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_experts.zig b/zig/src/families/deepseek_v41/kernels_replay_experts.zig
+index 5a52236d..13ea3c9e 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay_experts.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_experts.zig
+@@ -410,8 +410,10 @@ pub fn x3gmExt(o: exl3.Ops, func: []const u8, args: []const Arg, kwargs: []const
+         return true;
+     }
+     if (is(func, "rot")) {
+-        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "x", "x_stride", "pick", "suh0", "suh1", "out0", "out1", "K", "slots", "pairs", "mats", "fixed_k2" } };
++        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "x", "x_stride", "pick", "suh0", "suh1", "out0", "out1", "K", "slots", "pairs", "mats", "fixed_k2", "pruned" } };
+         const x = try c.tensor(0);
++        const suh0 = try c.tensor(3);
++        const E = try dim(suh0, 0);
+         const out0 = try c.ptr(5);
+         const out1 = try c.ptr(6);
+         const K = try c.usz(7);
+@@ -419,10 +421,13 @@ pub fn x3gmExt(o: exl3.Ops, func: []const u8, args: []const Arg, kwargs: []const
+         const pairs = try c.usz(9);
+         const mats = try c.usz(10);
+         const fixed_k2: u32 = if ((try c.opt(11)) != null and gmV3FixedEnabled()) try c.u(11) else 0;
++        const pruned: bool = try c.boolean(12, false);
+         if (gmFp8Enabled() and gmV3Enabled() and mats == 2 and x.dtype == .bf16 and (fixed_k2 >= 2 and fixed_k2 <= 6) and K % 128 == 0 and K <= 8192 and pairs >= 128 and out1 > out0 and (out1 - out0) == 2 * pairs * K) {
+-            try o.gmRotQuantE4m3(x.ptr, try c.usz(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), out0, out1, K, slots, pairs);
++            try o.gmRotQuantE4m3(x.ptr, try c.usz(1), try c.ptr(2), suh0.ptr, try c.ptr(4), out0, out1, K, slots, pairs, E);
++        } else if (pruned) {
++            try o.gmRotBounded(try input(x.dtype), x.ptr, try c.usz(1), try c.ptr(2), suh0.ptr, try c.ptr(4), out0, out1, K, slots, pairs, mats, E);
+         } else {
+-            try o.gmRot(try input(x.dtype), x.ptr, try c.usz(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), out0, out1, K, slots, pairs, mats);
++            try o.gmRot(try input(x.dtype), x.ptr, try c.usz(1), try c.ptr(2), suh0.ptr, try c.ptr(4), out0, out1, K, slots, pairs, mats);
+         }
+         return true;
+     }
+diff --git a/zig/src/families/deepseek_v41/serve_knobs.zig b/zig/src/families/deepseek_v41/serve_knobs.zig
+index 60bf2117..55012da5 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs.zig
+@@ -84,6 +84,11 @@ pub fn pfTbo(get: Get) !bool {
+     return @import("sys").environment.value(bool, "TF_DSV41_PF_TBO", get("TF_DSV41_PF_TBO"), false);
+ }
+ 
++/// TF_DSV41_PF_TOPP (unset / 0: off, else up to 1): block.Options.pf_topp.
++pub fn pfTopp(get: Get) !f64 {
++    return @import("sys").environment.value(f64, "TF_DSV41_PF_TOPP", get("TF_DSV41_PF_TOPP"), 0.0);
++}
++
+ /// TF_DSV41_PF_TBO_GM_SMS (under TF_DSV41_PF_TBO): the SMs x3gm's persistent grid covers at most, 8-48; 0: every SM.
+ pub const tbo_gm_sms: u32 = 0;
+ pub fn pfTboGmSms(get: Get) !u32 {
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index ae2c5385..a251d060 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -102,6 +102,7 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     f.opts.pf_overlap = try pfOverlap(&env);
+     f.opts.pf_overlap_site = try pfOverlapSite(&env);
+     f.opts.gm_gu2 = try gmGu2(&env);
++    f.opts.pf_topp = try pk.pfTopp(&env);
+     f.opts.mhc_site_rows = try mhcSiteRows(&env);
+     if (f.opts.mhc_site_rows > 0) std.log.scoped(.dsv41).info("mhc: prefill boundary sites in pieces of about {d} rows", .{f.opts.mhc_site_rows});
+     if (f.opts.gm_gu2 and f.opts.gm_v2 != .one) {
+@@ -148,5 +149,6 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     if (f.opts.stream_rb > 1) log.info("stream top-k: {d} rows a program (_stream_rb{d})", .{ f.opts.stream_rb, f.opts.stream_rb });
+     if (f.opts.pf_tbo) log.info("prefill tbo: encoder segments two at a time on two streams, x3gm on at most {d} SMs (0: all){s}", .{ dk.exl3.gm_sms_cap, if (f.opts.pf_overlap > 0) "; TF_DSV41_PF_OVERLAP is off under it" else "" });
+     if (f.opts.pf_overlap > 0) log.info("prefill overlap: a segment's exchanges in {d} row pieces on the side stream{s}", .{ f.opts.pf_overlap, if (f.opts.pf_overlap_site) ", every piece; the next mixing site in the same pieces, each after its own" else "" });
++    if (f.opts.pf_topp > 0.0) log.info("prefill expert top-p pruning: topp={d:.3} (min_k=3, TF_DSV41_PF_TOPP; non-bit-exact)", .{f.opts.pf_topp});
+     log.info("serve knobs: pf_dense {s}, prefill rows {d}{s}, index budget {d} MiB, R1 {s}, prefetch ahead {s}, x3gm v2 {t}, prefill {t}, mhc pfdec {d}", .{ if (f.opts.pfd != null) "fused" else "off", if (big) pf4k_rows else @as(u32, @intCast(f.opts.prefill_rows)), if (big) " (4K: one x3gm block a segment, in the prefill's own workspace)" else "", f.opts.index_budget >> 20, if (f.opts.r1) "on" else "off", if (pf.state(f).ahead) "on" else "off", f.opts.gm_v2, pf.state(f).mode, f.opts.mhc_pf_rows });
+ }
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 4c526056..75d40519 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -168,6 +168,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_PF_Y_BF16", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 stores prefill routed MoE down output as BF16 + combine_add_bf16; default 1)" },
+     .{ .name = "TF_DSV41_PF_ATTN_CUDA", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 uses custom CUDA BMQ=64 CSA2 prefill attention; default 0)" },
+     .{ .name = "TF_DSV41_PF_IX", .scope = .dsv41, .kind = .flag, .forms = "0 (the Triton streaming index top-k) or 1 (ix_pf.cuh; TF_DSV41_STREAM_RB 2; default 0)" },
++    .{ .name = "TF_DSV41_PF_TOPP", .scope = .dsv41, .kind = .real, .max = 1, .forms = "0 (off) or up to 1: prefill drops a row's low-weight experts (min_k 3, reweighted; non-bit-exact)" },
+     .{ .name = "TF_DSV41_PF_DENSE_FP8_W3", .scope = .dsv41, .kind = .u32, .only = &.{ 0, 1, 2 }, .forms = "0 (NST=2), 1 (NST=3 single-BBUF), or 2 (BM=256 NST=3 2x BBUF) for K2=10 FP8 pfdense" },
+     .{ .name = "TF_DSV41_PF_WOA_BATCH", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 batches all 8 prefill wo_a slices into 1 rot_quant + 1 FP8 pfdense launch; default 0)" },
+     .{ .name = "TF_DSV41_COPY_FIRST", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 skips DSpark draft pass when a priced copy hit is ready; requires TF_DSV41_LOOKUP_PLAN=1 or TF_DSV41_COPY_DRAFTER=1; default 0)" },
+-- 
+2.53.0
+

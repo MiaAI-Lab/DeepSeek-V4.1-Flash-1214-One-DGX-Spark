@@ -1,0 +1,266 @@
+From 1aec3d99ced48d73c8e6283ea4ea7939cd3376f1 Mon Sep 17 00:00:00 2001
+From: tool-porter <tool-porter@local>
+Date: Fri, 1 Jan 2027 00:39:25 +0200
+Subject: [PATCH] server: 0138 chat message role memo and cached reply opener
+ scan (2x 0146 + 0147)
+
+---
+ zig/src/core/tokenizer/masked_test.zig | 36 ++++++++++++++
+ zig/src/core/tokenizer/memo.zig        | 33 ++++++++-----
+ zig/src/core/tokenizer/tokenizer.zig   | 13 +++++-
+ zig/src/server/prompt.zig              | 65 +++++++++++++++++++++++---
+ 4 files changed, 129 insertions(+), 18 deletions(-)
+
+diff --git a/zig/src/core/tokenizer/masked_test.zig b/zig/src/core/tokenizer/masked_test.zig
+index c485d008..92142af6 100644
+--- a/zig/src/core/tokenizer/masked_test.zig
++++ b/zig/src/core/tokenizer/masked_test.zig
+@@ -148,6 +148,42 @@ test "a template-only normalized match in a mixed gap keeps its added id" {
+     try t.expectEqualSlices(u32, try tokenizer.encode(a, "<S>a"), try tokenizer.encodeMasked(a, "<S>a", &.{.{ 3, 4 }}));
+ }
+ 
++test "a chat whose role tokens are normalized keeps its messages in the memo, whatever they spell" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var kept = try fixture(a, true, false);
++    defer kept.deinit();
++    kept.memo = try tok.Memo.create(a, 1 << 20);
++    var fresh = try fixture(a, true, false);
++    defer fresh.deinit();
++    const special = kept.specialTokenId("<S>").?;
++    // DeepSeek's shape: the template writes <S> before each message, and the second message spells <S> itself
++    var text: std.ArrayList(u8) = .empty;
++    var spans: std.ArrayList(tok.Span) = .empty;
++    for ([_]u8{ 'x', 'y', 'z' }, 0..) |c, turn| {
++        try text.appendSlice(a, "<S>");
++        const from = text.items.len;
++        try text.appendNTimes(a, c, 90);
++        if (turn == 1) try text.appendSlice(a, "<S>");
++        try text.appendNTimes(a, c, 90);
++        try spans.append(a, .{ from, text.items.len });
++        const before = kept.memo.?.hits;
++        const ids = try kept.encodeMasked(a, text.items, spans.items);
++        try t.expectEqualSlices(u32, try fresh.encodeMasked(a, text.items, spans.items), ids);
++        try t.expectEqual(turn + 1, std.mem.count(u32, ids, &.{special})); // the template's own, never the message's
++        try t.expectEqual(before + turn, kept.memo.?.hits); // every earlier message, not the new one
++        // the same render again (a turn renders its chat up to four times): nothing is tokenized
++        _ = try kept.encodeMasked(a, text.items, spans.items);
++        try t.expectEqual(before + 2 * turn + 1, kept.memo.?.hits);
++    }
++    // the second message without its mask is read whole: its <S> is the token, and the kept ordinary reading is not used
++    const second = text.items[spans.items[1][0]..spans.items[1][1]];
++    const open = try kept.encode(a, second);
++    try t.expectEqualSlices(u32, try fresh.encode(a, second), open);
++    try t.expectEqual(@as(usize, 1), std.mem.count(u32, open, &.{special}));
++}
++
+ test "a request gap with no normalized added spelling takes the memo path" {
+     var arena = std.heap.ArenaAllocator.init(t.allocator);
+     defer arena.deinit();
+diff --git a/zig/src/core/tokenizer/memo.zig b/zig/src/core/tokenizer/memo.zig
+index 7d499f98..7ed4f8ba 100644
+--- a/zig/src/core/tokenizer/memo.zig
++++ b/zig/src/core/tokenizer/memo.zig
+@@ -5,7 +5,10 @@ const Allocator = std.mem.Allocator;
+ /// Segments shorter than this are tokenized each time: their lookup would cost about what their encode does.
+ pub const min_bytes = 64;
+ 
+-const Entry = struct { text: []u8, first: bool, ids: []u32, previous: ?u64 = null, next: ?u64 = null };
++const Entry = struct { text: []u8, kind: Kind, ids: []u32, previous: ?u64 = null, next: ?u64 = null };
++/// How a segment was read: `first`, the text's start (a metaspace pre-tokenizer reads it differently); `ordinary`, with
++/// no added token matched in it, so a spelling of one is plain text there and a token's id in a segment read whole.
++pub const Kind = packed struct(u8) { first: bool = false, ordinary: bool = false, _: u6 = 0 };
+ /// Bytes a kept segment costs beyond its text and ids: its entry and its key in the map.
+ pub const overhead = @sizeOf(Entry) + @sizeOf(u64);
+ 
+@@ -41,11 +44,15 @@ pub const Memo = struct {
+ 
+     /// Appends `text`'s kept ids to `ids` and returns true, or returns false when none are kept.
+     pub fn append(m: *Memo, text: []const u8, first: bool, a: Allocator, ids: *std.ArrayList(u32)) !bool {
++        return m.appendAs(text, .{ .first = first }, a, ids);
++    }
++
++    pub fn appendAs(m: *Memo, text: []const u8, kind: Kind, a: Allocator, ids: *std.ArrayList(u32)) !bool {
+         m.lock();
+         defer m.unlock();
+-        const k = key(text, first);
++        const k = key(text, kind);
+         const e = m.map.get(k) orelse return false;
+-        if (e.first != first or !std.mem.eql(u8, e.text, text)) return false;
++        if (e.kind != kind or !std.mem.eql(u8, e.text, text)) return false;
+         try ids.appendSlice(a, e.ids);
+         m.touch(k);
+         m.hits +|= 1;
+@@ -54,19 +61,23 @@ pub const Memo = struct {
+ 
+     /// Copies a completed segment; concurrent duplicate saves retain the existing copy and refresh its recency.
+     pub fn put(m: *Memo, text: []const u8, first: bool, ids: []const u32) void {
++        return m.putAs(text, .{ .first = first }, ids);
++    }
++
++    pub fn putAs(m: *Memo, text: []const u8, kind: Kind, ids: []const u32) void {
+         const size = bytes(text.len, ids.len) orelse return;
+         if (size > m.cap) return;
+-        const k = key(text, first);
++        const k = key(text, kind);
+         m.lock();
+-        const present = m.same(k, text, first);
++        const present = m.same(k, text, kind);
+         if (present) m.touch(k);
+         m.unlock();
+         if (present) return;
+         const copy = m.gpa.dupe(u8, text) catch return;
+-        const e: Entry = .{ .text = copy, .first = first, .ids = m.gpa.dupe(u32, ids) catch return m.gpa.free(copy) };
++        const e: Entry = .{ .text = copy, .kind = kind, .ids = m.gpa.dupe(u32, ids) catch return m.gpa.free(copy) };
+         m.lock();
+         defer m.unlock();
+-        if (m.same(k, text, first)) {
++        if (m.same(k, text, kind)) {
+             m.touch(k);
+             return free(m.gpa, e);
+         }
+@@ -78,9 +89,9 @@ pub const Memo = struct {
+         m.held += size;
+     }
+ 
+-    fn same(m: *const Memo, k: u64, text: []const u8, first: bool) bool {
++    fn same(m: *const Memo, k: u64, text: []const u8, kind: Kind) bool {
+         const e = m.map.get(k) orelse return false;
+-        return e.first == first and std.mem.eql(u8, e.text, text);
++        return e.kind == kind and std.mem.eql(u8, e.text, text);
+     }
+ 
+     fn unlink(m: *Memo, k: u64) void {
+@@ -119,8 +130,8 @@ pub const Memo = struct {
+     }
+ };
+ 
+-fn key(text: []const u8, first: bool) u64 {
+-    return std.hash.Wyhash.hash(@intFromBool(first), text);
++fn key(text: []const u8, kind: Kind) u64 {
++    return std.hash.Wyhash.hash(@as(u8, @bitCast(kind)), text);
+ }
+ 
+ fn free(gpa: Allocator, e: Entry) void {
+diff --git a/zig/src/core/tokenizer/tokenizer.zig b/zig/src/core/tokenizer/tokenizer.zig
+index 2ad371a6..d58ff91c 100644
+--- a/zig/src/core/tokenizer/tokenizer.zig
++++ b/zig/src/core/tokenizer/tokenizer.zig
+@@ -294,14 +294,25 @@ pub const Tokenizer = struct {
+                 continue;
+             }
+             if (seg.end == seg.start) continue;
++            // A chat whose role tokens are normalized (DeepSeek's) is one masked gap: its messages are kept here, between
++            // those tokens. The text is ordinary by now, whatever it spells and whichever mask it came through.
++            const part = normalized[seg.start..seg.end];
++            const kind: @import("memo.zig").Kind = .{ .first = seg.start < zero, .ordinary = true };
++            const memo = if (spans.len > 0 and part.len >= @import("memo.zig").min_bytes) t.memo else null;
++            const start = ids.items.len;
++            if (memo) |m| if (try m.appendAs(part, kind, ctx.a, ids)) {
++                try t.refuseAdded(ids.items[start..]);
++                continue;
++            };
+             var pieces: std.ArrayList(steps.Piece) = .empty;
+-            try pieces.append(ctx.a, .{ .text = normalized[seg.start..seg.end], .first = seg.start < zero });
++            try pieces.append(ctx.a, .{ .text = part, .first = kind.first });
+             if (t.pre_tokenizer) |*p| try p.apply(ctx, &pieces);
+             for (pieces.items) |piece| {
+                 const from = ids.items.len;
+                 try t.model.tokenize(ctx, &t.vocab, piece.text, ids);
+                 if (spans.len > 0) try t.refuseAdded(ids.items[from..]);
+             }
++            if (memo) |m| m.putAs(part, kind, ids.items[start..]);
+         }
+     }
+ 
+diff --git a/zig/src/server/prompt.zig b/zig/src/server/prompt.zig
+index f7e3dea4..77f6f4d6 100644
+--- a/zig/src/server/prompt.zig
++++ b/zig/src/server/prompt.zig
+@@ -191,23 +191,76 @@ pub fn replySpans(srv: *Server, cx: *Cx, prompt: []const u32) errors.Refused![]c
+     if (srv.eos.len == 0) return &.{};
+     var probe: Cx = .{ .a = cx.a, .clear_thinking = cx.clear_thinking, .named_effort = cx.named_effort, .template_fields = cx.template_fields }; // a template that refuses the probe leaves the request without spans, not failed
+     const openers = [2][]const u32{ generationPrompt(srv, &probe, false) catch &.{}, generationPrompt(srv, &probe, true) catch &.{} };
++    return spansBetween(cx.a, prompt, openers, srv.eos);
++}
++
++/// The rows from the end of each opener through the next of `eos`. An opener is looked for again only once the scan has
++/// passed the place it was last found, so one the prompt never holds costs one pass, not one a turn.
++fn spansBetween(a: std.mem.Allocator, prompt: []const u32, openers: [2][]const u32, eos: []const u32) std.mem.Allocator.Error![]const [2]u32 {
+     var spans: std.ArrayList([2]u32) = .empty;
++    var next: [2]?usize = undefined;
++    for (&next, openers) |*n, o| n.* = if (o.len > 0) std.mem.indexOf(u32, prompt, o) else null;
+     var i: usize = 0;
+     while (i < prompt.len) {
+         var start: ?usize = null;
+         var at_min: usize = prompt.len;
+-        for (openers) |o| if (o.len > 0) if (std.mem.indexOfPos(u32, prompt, i, o)) |at| if (at < at_min) {
+-            at_min = at;
+-            start = at + o.len;
+-        };
++        for (&next, openers) |*n, o| {
++            if (n.*) |at| if (at < i) {
++                n.* = std.mem.indexOfPos(u32, prompt, i, o);
++            };
++            if (n.*) |at| if (at < at_min) {
++                at_min = at;
++                start = at + o.len;
++            };
++        }
+         const first = start orelse break;
+-        const end = std.mem.indexOfAnyPos(u32, prompt, first, srv.eos) orelse break;
+-        try spans.append(cx.a, .{ @intCast(first), @intCast(end + 1) });
++        const end = std.mem.indexOfAnyPos(u32, prompt, first, eos) orelse break;
++        try spans.append(a, .{ @intCast(first), @intCast(end + 1) });
+         i = end + 1;
+     }
+     return spans.items;
+ }
+ 
++test "reply spans: the remembered search finds what a search from every turn finds" {
++    const Every = struct {
++        fn of(a: std.mem.Allocator, prompt: []const u32, openers: [2][]const u32, eos: []const u32) ![]const [2]u32 {
++            var spans: std.ArrayList([2]u32) = .empty;
++            var i: usize = 0;
++            while (i < prompt.len) {
++                var start: ?usize = null;
++                var at_min: usize = prompt.len;
++                for (openers) |o| if (o.len > 0) if (std.mem.indexOfPos(u32, prompt, i, o)) |at| if (at < at_min) {
++                    at_min = at;
++                    start = at + o.len;
++                };
++                const first = start orelse break;
++                const end = std.mem.indexOfAnyPos(u32, prompt, first, eos) orelse break;
++                try spans.append(a, .{ @intCast(first), @intCast(end + 1) });
++                i = end + 1;
++            }
++            return spans.items;
++        }
++    };
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var random = std.Random.DefaultPrng.init(7);
++    const r = random.random();
++    // few distinct ids, so openers overlap, share a start, touch an end token or never occur (9)
++    const shapes = [_][2][]const u32{ .{ &.{ 1, 2 }, &.{ 1, 3 } }, .{ &.{1}, &.{ 1, 2 } }, .{ &.{ 1, 2, 1 }, &.{9} }, .{ &.{}, &.{ 2, 2 } }, .{ &.{ 9, 9 }, &.{} }, .{ &.{ 0, 1 }, &.{ 1, 0 } } };
++    var found: usize = 0;
++    for (0..3000) |k| {
++        var prompt: [48]u32 = undefined;
++        for (&prompt) |*x| x.* = r.uintLessThan(u32, 4);
++        const p = prompt[0..r.uintAtMost(usize, prompt.len)];
++        const eos: []const u32 = if (k % 3 == 0) &.{ 0, 3 } else &.{0};
++        const want = try Every.of(a, p, shapes[k % shapes.len], eos);
++        try std.testing.expectEqualSlices([2]u32, want, try spansBetween(a, p, shapes[k % shapes.len], eos));
++        found += want.len;
++    }
++    try std.testing.expect(found > 3000);
++}
++
+ /// A request's prompt (raw text or ids, else the chat template's) and its marks; an exact memo hit is the same result.
+ pub fn prepare(srv: *Server, cx: *Cx, input: chat.Input, thinking: bool, effort: ?[]const u8) errors.Refused!Rendered {
+     comptime {
+-- 
+2.53.0
+

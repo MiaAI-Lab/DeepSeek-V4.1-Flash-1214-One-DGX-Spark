@@ -1,0 +1,418 @@
+From c5998424496851b1e66971f87f345edbc899d249 Mon Sep 17 00:00:00 2001
+From: tool-porter <tool-porter@local>
+Date: Fri, 1 Jan 2027 00:39:46 +0200
+Subject: [PATCH] server: 0143 opt-in TENSORFOLD_TOOL_NAME_ALIAS DSML tool-name
+ alias mapping (2x 0193, #297)
+
+---
+ zig/src/server/cli.zig              |   2 +-
+ zig/src/server/cli_capabilities.zig |   2 +-
+ zig/src/server/stream_dsml_test.zig | 233 ++++++++++++++++++++++++++++
+ zig/src/server/tool_parse.zig       | 102 +++++++++++-
+ 4 files changed, 332 insertions(+), 7 deletions(-)
+
+diff --git a/zig/src/server/cli.zig b/zig/src/server/cli.zig
+index feb68ed9..423d8180 100644
+--- a/zig/src/server/cli.zig
++++ b/zig/src/server/cli.zig
+@@ -190,7 +190,7 @@ pub const flags = [_]Flag{
+ } ++ @import("cli_gpu_flags.zig").flags ++ @import("cli_remote.zig").flags(Flag, served("--mcdma-produce"));
+ 
+ /// The variables this binary honours as the Python engine does, then the CUDA build's or the Metal build's.
+-pub const env = [_][]const u8{ "TENSORFOLD_API_KEY", "TENSORFOLD_NO_LIVE", "TENSORFOLD_SEED_SALT", "TENSORFOLD_REQUEST_LOG", "TENSORFOLD_REQUEST_LOG_REPLIES", "TENSORFOLD_REQUEST_JOURNAL", "TENSORFOLD_TOOL_ID_KEY_FILE", "TENSORFOLD_PHASE_METRICS", "TENSORFOLD_LIBPDFIUM", "TENSORFOLD_MAX_PDF_PAGES", "TENSORFOLD_DEVICE_CHECK", @import("resource_limits").switch_name, "HF_HOME", "HF_HUB_CACHE", "BRAVE_SEARCH_API_KEY", "TENSORFOLD_PARALLEL", "TENSORFOLD_VIDEO_TOKENS", "TF_QWEN_MLP_SEG", "TF_QWEN_PROMPT_SPLITK", "TF_QWEN_MERGE_WIDE", "TF_QWEN_PROMPT_SPLITK_VERIFY", "TF_QWEN_PROMPT_COOP", "TF_QWEN_INT8_TILES", "TF_QWEN_LAZY_SAVE", "TF_QWEN_LAZY_SAVE_VERIFY", "TF_QWEN_STARTS_MERGE", "TF_LOAD_PREFETCH", "TENSORFOLD_PREFILL_SHARE", "TENSORFOLD_PREFILL_BUDGET", "TENSORFOLD_PREFILL_BETWEEN", "TENSORFOLD_PREFILL_POLICY", "TENSORFOLD_PREFILL_TOKENS", "TENSORFOLD_PREFIX_WAIT_MS", "TENSORFOLD_PRIORITY_AGE_MS", "TENSORFOLD_PRESSURE_CACHE_PERCENT", "TENSORFOLD_RESTORE_PREFETCH", "TENSORFOLD_RESTORE_PREFETCH_GIB", "TENSORFOLD_RESTORE_PREFETCH_MS", "TENSORFOLD_PULL_CONNECT_SECONDS", "TENSORFOLD_PULL_STALL_SECONDS", "TENSORFOLD_ROWS_SECOND_SIGHT", "TENSORFOLD_LEARN_RECLAIM_OTHERS", "TENSORFOLD_ROWS_RAM_CACHE_FLOOR_MIB", "TF_IMPRINT_MIN_TOKENS", "TF_IMPRINT_MIN_NEW_TOKENS", "TF_IMPRINT_MIN_TURNS", "TF_CACHE_EVICT", "TF_CACHE_WHY", "TF_CONTEXT_LENGTH_HTTP", "TF_SHARED_PRICE_LOG", "TF_STARTUP_RECEIPT", "TF_QWEN_PDL", "TF_QWEN_DECODE_W2", "TENSORFOLD_LOG_TIME", "TENSORFOLD_TOOL_GRAMMAR", "TF_DSV41_TOOL_GRAMMAR", "TF_GLM_WORLD", "TF_GLM_CLEAR_THINKING", "TF_DSV41_SCHEMA_PROMPT", "TF_SLIDE_TAKE_OUT_CHECK", "TF_RANK_SECRET_FILE", "TF_LOOP_ADAPTER", "TF_HC_CASCADE_ADAPTER", "TF_HC_CASCADE_PHASE_GATED", "TF_EXPLAIN", "TF_CANONICAL_ROPE", "TF_EDIT_CACHE", "TF_SUFFIX_VOTE", "TF_X3_COPY_CAP", "TENSORFOLD_SWITCH_DRAIN_TIMEOUT_S", "TF_VULKAN_BF16_ADD_FIX", "TF_QWEN4_FAST_PROJ", "TF_QWEN4_FUSED_ARGMAX", "TF_QWEN4_LAZY_MAPS", "TF_RECALL_MIN_MATCH", "TF_RECALL_SHORT_MAX" } ++
++pub const env = [_][]const u8{ "TENSORFOLD_API_KEY", "TENSORFOLD_NO_LIVE", "TENSORFOLD_SEED_SALT", "TENSORFOLD_REQUEST_LOG", "TENSORFOLD_REQUEST_LOG_REPLIES", "TENSORFOLD_REQUEST_JOURNAL", "TENSORFOLD_TOOL_ID_KEY_FILE", "TENSORFOLD_PHASE_METRICS", "TENSORFOLD_LIBPDFIUM", "TENSORFOLD_MAX_PDF_PAGES", "TENSORFOLD_DEVICE_CHECK", @import("resource_limits").switch_name, "HF_HOME", "HF_HUB_CACHE", "BRAVE_SEARCH_API_KEY", "TENSORFOLD_PARALLEL", "TENSORFOLD_VIDEO_TOKENS", "TF_QWEN_MLP_SEG", "TF_QWEN_PROMPT_SPLITK", "TF_QWEN_MERGE_WIDE", "TF_QWEN_PROMPT_SPLITK_VERIFY", "TF_QWEN_PROMPT_COOP", "TF_QWEN_INT8_TILES", "TF_QWEN_LAZY_SAVE", "TF_QWEN_LAZY_SAVE_VERIFY", "TF_QWEN_STARTS_MERGE", "TF_LOAD_PREFETCH", "TENSORFOLD_PREFILL_SHARE", "TENSORFOLD_PREFILL_BUDGET", "TENSORFOLD_PREFILL_BETWEEN", "TENSORFOLD_PREFILL_POLICY", "TENSORFOLD_PREFILL_TOKENS", "TENSORFOLD_PREFIX_WAIT_MS", "TENSORFOLD_PRIORITY_AGE_MS", "TENSORFOLD_PRESSURE_CACHE_PERCENT", "TENSORFOLD_RESTORE_PREFETCH", "TENSORFOLD_RESTORE_PREFETCH_GIB", "TENSORFOLD_RESTORE_PREFETCH_MS", "TENSORFOLD_PULL_CONNECT_SECONDS", "TENSORFOLD_PULL_STALL_SECONDS", "TENSORFOLD_ROWS_SECOND_SIGHT", "TENSORFOLD_LEARN_RECLAIM_OTHERS", "TENSORFOLD_ROWS_RAM_CACHE_FLOOR_MIB", "TF_IMPRINT_MIN_TOKENS", "TF_IMPRINT_MIN_NEW_TOKENS", "TF_IMPRINT_MIN_TURNS", "TF_CACHE_EVICT", "TF_CACHE_WHY", "TF_CONTEXT_LENGTH_HTTP", "TF_SHARED_PRICE_LOG", "TF_STARTUP_RECEIPT", "TF_QWEN_PDL", "TF_QWEN_DECODE_W2", "TENSORFOLD_LOG_TIME", "TENSORFOLD_TOOL_GRAMMAR", "TENSORFOLD_TOOL_NAME_ALIAS", "TF_DSV41_TOOL_GRAMMAR", "TF_GLM_WORLD", "TF_GLM_CLEAR_THINKING", "TF_DSV41_SCHEMA_PROMPT", "TF_SLIDE_TAKE_OUT_CHECK", "TF_RANK_SECRET_FILE", "TF_LOOP_ADAPTER", "TF_HC_CASCADE_ADAPTER", "TF_HC_CASCADE_PHASE_GATED", "TF_EXPLAIN", "TF_CANONICAL_ROPE", "TF_EDIT_CACHE", "TF_SUFFIX_VOTE", "TF_X3_COPY_CAP", "TENSORFOLD_SWITCH_DRAIN_TIMEOUT_S", "TF_VULKAN_BF16_ADD_FIX", "TF_QWEN4_FAST_PROJ", "TF_QWEN4_FUSED_ARGMAX", "TF_QWEN4_LAZY_MAPS", "TF_RECALL_MIN_MATCH", "TF_RECALL_SHORT_MAX" } ++
+     (if (cuda_build) [_][]const u8{ "TF_CUDA_DEVICE", "TF_CUDA_SEGMENTS", "TENSORFOLD_CUDA_KERNELS", "TENSORFOLD_MEMORY_RESERVE_GIB", "TENSORFOLD_CUDA_MEMORY_LIMIT_GB", "TENSORFOLD_P2P_DIAGNOSTICS", "TENSORFOLD_P2P_PROBE", "TF_QWEN4_PROFILE" } else [_][]const u8{}) ++
+     (if (builtin.os.tag == .macos) [_][]const u8{ "TF_Q27_PROFILE", "TF_QWEN4_PROFILE", "TF_QWEN4_METAL_PROJECTION" } else [_][]const u8{});
+ pub const Args = @import("cli_args.zig").Args;
+diff --git a/zig/src/server/cli_capabilities.zig b/zig/src/server/cli_capabilities.zig
+index b5d7f0d5..39f2425d 100644
+--- a/zig/src/server/cli_capabilities.zig
++++ b/zig/src/server/cli_capabilities.zig
+@@ -113,7 +113,7 @@ test "capability audit: environment declares every variable serve reads" {
+         if (r.scope != .common) continue;
+         try std.testing.expect(declaredEnv(r.name));
+     }
+-    const direct = [_][]const u8{ "TENSORFOLD_LOG_TIME", "TENSORFOLD_TOOL_GRAMMAR", "TF_DSV41_TOOL_GRAMMAR", "TF_GLM_WORLD", "TF_GLM_CLEAR_THINKING", "TF_DSV41_SCHEMA_PROMPT", "TF_SLIDE_TAKE_OUT_CHECK" };
++    const direct = [_][]const u8{ "TENSORFOLD_LOG_TIME", "TENSORFOLD_TOOL_GRAMMAR", "TENSORFOLD_TOOL_NAME_ALIAS", "TF_DSV41_TOOL_GRAMMAR", "TF_GLM_WORLD", "TF_GLM_CLEAR_THINKING", "TF_DSV41_SCHEMA_PROMPT", "TF_SLIDE_TAKE_OUT_CHECK" };
+     for (direct) |name| try std.testing.expect(declaredEnv(name));
+ }
+ 
+diff --git a/zig/src/server/stream_dsml_test.zig b/zig/src/server/stream_dsml_test.zig
+index b9e69c14..1fb5c86e 100644
+--- a/zig/src/server/stream_dsml_test.zig
++++ b/zig/src/server/stream_dsml_test.zig
+@@ -673,3 +673,236 @@ test "suppressNoneEnv strictly validates TENSORFOLD_TOOL_NONE_GRAMMAR (#336)" {
+     try std.testing.expectEqual(@as(c_int, 0), sys.env.setenv("TENSORFOLD_TOOL_NONE_GRAMMAR", "2", 1));
+     try std.testing.expectError(error.InvalidEnvironment, tg.suppressNoneEnv());
+ }
++
++
++
++const alias_c = struct {
++    extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
++    extern "c" fn unsetenv(name: [*:0]const u8) c_int;
++};
++
++const StreamedCall = struct { name: []const u8, args: []const u8 };
++fn collectStreamedCalls(a: std.mem.Allocator, tools: []const json.Value, reply: []const u8) ![]const StreamedCall {
++    const tool_stream = @import("tool_stream.zig");
++    var s = try tool_stream.Streamer.init(a, tools);
++    var deltas: std.ArrayList(json.Value) = .empty;
++    // Feed in small chunks to exercise incremental streaming and rejection buffering.
++    var pos: usize = 0;
++    while (pos < reply.len) {
++        const next = @min(reply.len, pos + 7);
++        try s.feed(reply[0..next], &deltas);
++        pos = next;
++    }
++    try s.finish(reply, &deltas);
++
++    const Builder = struct { name: []const u8 = "", args: std.ArrayList(u8) = .empty };
++    var built: std.ArrayList(Builder) = .empty;
++    for (deltas.items) |d| {
++        const list = d.get("tool_calls") orelse continue;
++        for (list.array) |one| {
++            const idx: usize = @intCast(one.get("index").?.int64().?);
++            while (built.items.len <= idx) try built.append(a, .{});
++            const f = one.get("function").?;
++            if (f.strField("name")) |n| built.items[idx].name = n;
++            if (f.strField("arguments")) |frag| try built.items[idx].args.appendSlice(a, frag);
++        }
++    }
++    const out = try a.alloc(StreamedCall, built.items.len);
++    for (built.items, out) |b, *slot| slot.* = .{ .name = b.name, .args = b.args.items };
++    return out;
++}
++
++test "opt-in DSML tool name alias mapping: prefix, synonyms, schema fit, ambiguity, and streaming (#297)" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const tool_parse = @import("tool_parse.zig");
++
++    _ = alias_c.unsetenv("TENSORFOLD_TOOL_NAME_ALIAS");
++    defer _ = alias_c.unsetenv("TENSORFOLD_TOOL_NAME_ALIAS");
++
++    const shell_tool = "{\"type\":\"function\",\"function\":{\"name\":\"shell\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout\":{\"type\":\"integer\"}},\"required\":[\"command\"]}}}";
++    const srv_bash_tool = "{\"type\":\"function\",\"function\":{\"name\":\"MySrv_Bash\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}}";
++    const alpha_bash_tool = "{\"type\":\"function\",\"function\":{\"name\":\"alpha_bash\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}}";
++    const beta_bash_tool = "{\"type\":\"function\",\"function\":{\"name\":\"beta_bash\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}}";
++    const read_tool = "{\"type\":\"function\",\"function\":{\"name\":\"read\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}";
++    const write_file_tool = "{\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}}";
++    const edit_tool = "{\"type\":\"function\",\"function\":{\"name\":\"edit\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}";
++    const foobash_tool = "{\"type\":\"function\",\"function\":{\"name\":\"foobash\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}}";
++    const lead_under_tool = "{\"type\":\"function\",\"function\":{\"name\":\"_bash\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}}";
++
++    const dsml_bash = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">git status --short</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
++
++    // 1. Default off: unoffered `bash` is passed through unaliased per #372 even when `shell` and `MySrv_Bash` are offered.
++    {
++        const tools = (try json.parse(a, "[" ++ shell_tool ++ "," ++ srv_bash_tool ++ "]")).ok.array;
++        const p = try tool_parse.parse(a, dsml_bash, tools, null);
++        try std.testing.expect(p.calls != null and p.calls.?.len == 1);
++        try std.testing.expectEqualStrings("bash", p.calls.?[0].get("function").?.strField("name").?);
++        try std.testing.expectEqual(@as(usize, 0), p.kept_unoffered);
++        try std.testing.expectEqualStrings("", p.content);
++        const st = try collectStreamedCalls(a, tools, dsml_bash);
++        try std.testing.expectEqual(@as(usize, 1), st.len);
++        try std.testing.expectEqualStrings("bash", st[0].name);
++
++        // Explicit "0" also stays unaliased.
++        try std.testing.expectEqual(@as(c_int, 0), alias_c.setenv("TENSORFOLD_TOOL_NAME_ALIAS", "0", 1));
++        const p0 = try tool_parse.parse(a, dsml_bash, tools, null);
++        try std.testing.expect(p0.calls != null and p0.calls.?.len == 1);
++        try std.testing.expectEqualStrings("bash", p0.calls.?[0].get("function").?.strField("name").?);
++    }
++
++    // Enable opt-in alias mapping for the remaining checks.
++    try std.testing.expectEqual(@as(c_int, 0), alias_c.setenv("TENSORFOLD_TOOL_NAME_ALIAS", "1", 1));
++
++    // 2. Step 1 precedence: unique `<prefix>_<name>` wins over synonym table and preserves casing.
++    {
++        const tools = (try json.parse(a, "[" ++ shell_tool ++ "," ++ srv_bash_tool ++ "]")).ok.array;
++        const p = try tool_parse.parse(a, dsml_bash, tools, null);
++        try std.testing.expect(p.calls != null and p.calls.?.len == 1);
++        try std.testing.expectEqual(@as(usize, 0), p.kept_unoffered);
++        const f = p.calls.?[0].get("function").?;
++        try std.testing.expectEqualStrings("MySrv_Bash", f.strField("name").?);
++        try std.testing.expectEqualStrings("{\"command\":\"git status --short\"}", f.strField("arguments").?);
++        try std.testing.expectEqualStrings("", p.content);
++
++        const st = try collectStreamedCalls(a, tools, dsml_bash);
++        try std.testing.expectEqual(@as(usize, 1), st.len);
++        try std.testing.expectEqualStrings("MySrv_Bash", st[0].name);
++        try std.testing.expectEqualStrings("{\"command\":\"git status --short\"}", st[0].args);
++    }
++
++    // 3. Step 2: bidirectional synonym table (`bash` <-> `shell`, `read_file` <-> `read`, `write_file` <-> `write`, `edit_file` <-> `edit`).
++    {
++        const tools = (try json.parse(a, "[" ++ shell_tool ++ "," ++ read_tool ++ "," ++ write_file_tool ++ "," ++ edit_tool ++ "]")).ok.array;
++        const cases = [_]struct { reply: []const u8, want_name: []const u8, want_args: []const u8 }{
++            .{ .reply = dsml_bash, .want_name = "shell", .want_args = "{\"command\":\"git status --short\"}" },
++            .{ .reply = "<｜DSML｜ calls><｜DSML｜ invoke name=\"read_file\"><｜DSML｜ parameter name=\"path\" string=\"true\">README.md</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>", .want_name = "read", .want_args = "{\"path\":\"README.md\"}" },
++            .{ .reply = "<｜DSML｜ calls><｜DSML｜ invoke name=\"write\"><｜DSML｜ parameter name=\"path\" string=\"true\">a.txt</｜DSML｜ parameter><｜DSML｜ parameter name=\"content\" string=\"true\">hi</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>", .want_name = "write_file", .want_args = "{\"path\":\"a.txt\",\"content\":\"hi\"}" },
++            .{ .reply = "<｜DSML｜ calls><｜DSML｜ invoke name=\"edit_file\"><｜DSML｜ parameter name=\"path\" string=\"true\">a.txt</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>", .want_name = "edit", .want_args = "{\"path\":\"a.txt\"}" },
++        };
++        for (cases) |c| {
++            const p = try tool_parse.parse(a, c.reply, tools, null);
++            try std.testing.expect(p.calls != null and p.calls.?.len == 1);
++            try std.testing.expectEqualStrings(c.want_name, p.calls.?[0].get("function").?.strField("name").?);
++            try std.testing.expectEqualStrings(c.want_args, p.calls.?[0].get("function").?.strField("arguments").?);
++            const st = try collectStreamedCalls(a, tools, c.reply);
++            try std.testing.expectEqual(@as(usize, 1), st.len);
++            try std.testing.expectEqualStrings(c.want_name, st[0].name);
++            try std.testing.expectEqualStrings(c.want_args, st[0].args);
++        }
++
++        // Reverse direction: `shell` -> `bash` when `bash` is offered.
++        const bash_only = (try json.parse(a, "[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}}]")).ok.array;
++        const dsml_shell = "<｜DSML｜ calls><｜DSML｜ invoke name=\"shell\"><｜DSML｜ parameter name=\"command\" string=\"true\">pwd</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>";
++        const pr = try tool_parse.parse(a, dsml_shell, bash_only, null);
++        try std.testing.expect(pr.calls != null and pr.calls.?.len == 1);
++        try std.testing.expectEqualStrings("bash", pr.calls.?[0].get("function").?.strField("name").?);
++    }
++
++    // 4. Fail-closed checks: ambiguity, schema mismatch, boundary, withheld tool, non-DSML.
++    {
++        // Ambiguous `<prefix>_bash` (`alpha_bash` + `beta_bash`, even with `shell` present): map nothing (passes through unaliased per #372).
++        const ambig = (try json.parse(a, "[" ++ alpha_bash_tool ++ "," ++ beta_bash_tool ++ "," ++ shell_tool ++ "]")).ok.array;
++        const pa_amb = try tool_parse.parse(a, dsml_bash, ambig, null);
++        try std.testing.expect(pa_amb.calls != null and pa_amb.calls.?.len == 1);
++        try std.testing.expectEqualStrings("bash", pa_amb.calls.?[0].get("function").?.strField("name").?);
++        const st_amb = try collectStreamedCalls(a, ambig, dsml_bash);
++        try std.testing.expectEqual(@as(usize, 1), st_amb.len);
++        try std.testing.expectEqualStrings("bash", st_amb[0].name);
++
++        // Missing underscore boundary (`foobash`) or empty prefix (`_bash`): map nothing.
++        const no_sep = (try json.parse(a, "[" ++ foobash_tool ++ "," ++ lead_under_tool ++ "]")).ok.array;
++        const p_nosep = try tool_parse.parse(a, dsml_bash, no_sep, null);
++        try std.testing.expect(p_nosep.calls != null and p_nosep.calls.?.len == 1);
++        try std.testing.expectEqualStrings("bash", p_nosep.calls.?[0].get("function").?.strField("name").?);
++
++        // Missing required key (`command` missing) or extra unknown arg (`extra` not in `properties`): map nothing.
++        const shell_only = (try json.parse(a, "[" ++ shell_tool ++ "]")).ok.array;
++        const missing_req = "<｜DSML｜ calls><｜DSML｜ invoke name=\"bash\"><｜DSML｜ parameter name=\"timeout\" string=\"false\">10</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>";
++        const extra_arg = "<｜DSML｜ calls><｜DSML｜ invoke name=\"bash\"><｜DSML｜ parameter name=\"command\" string=\"true\">ls</｜DSML｜ parameter><｜DSML｜ parameter name=\"extra\" string=\"true\">nope</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>";
++        try std.testing.expectEqualStrings("bash", (try tool_parse.parse(a, missing_req, shell_only, null)).calls.?[0].get("function").?.strField("name").?);
++        try std.testing.expectEqualStrings("bash", (try tool_parse.parse(a, extra_arg, shell_only, null)).calls.?[0].get("function").?.strField("name").?);
++
++        // Withheld tool in plan mode (`write` when only `shell` and `read` offered): never remapped (stays literal `write` per #372).
++        const plan_tools = (try json.parse(a, "[" ++ shell_tool ++ "," ++ read_tool ++ "]")).ok.array;
++        const dsml_write = "<｜DSML｜ calls><｜DSML｜ invoke name=\"write\"><｜DSML｜ parameter name=\"path\" string=\"true\">x</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>";
++        const pw = try tool_parse.parse(a, dsml_write, plan_tools, null);
++        try std.testing.expect(pw.calls != null and pw.calls.?.len == 1);
++        try std.testing.expectEqualStrings("write", pw.calls.?[0].get("function").?.strField("name").?);
++
++        // Schemaless tool (no `properties` declared) with arguments: never remapped.
++        const untyped_shell = (try json.parse(a, "[{\"type\":\"function\",\"function\":{\"name\":\"shell\",\"parameters\":{\"type\":\"object\"}}}]")).ok.array;
++        try std.testing.expectEqualStrings("bash", (try tool_parse.parse(a, dsml_bash, untyped_shell, null)).calls.?[0].get("function").?.strField("name").?);
++
++        // Balanced nested DSML inside an aliased invoke's parameter stays literal in both whole & streamed.
++        const nested_cmd = "printf '<｜DSML｜ calls><｜DSML｜ invoke name=\"x\"></｜DSML｜ invoke></｜DSML｜ calls>'";
++        const nested_dsml = "<｜DSML｜ calls><｜DSML｜ invoke name=\"bash\"><｜DSML｜ parameter name=\"command\" string=\"true\">" ++ nested_cmd ++ "</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>";
++        const pn = try tool_parse.parse(a, nested_dsml, shell_only, null);
++        try std.testing.expect(pn.calls != null and pn.calls.?.len == 1);
++        try std.testing.expectEqualStrings("shell", pn.calls.?[0].get("function").?.strField("name").?);
++        const stn = try collectStreamedCalls(a, shell_only, nested_dsml);
++        try std.testing.expectEqual(@as(usize, 1), stn.len);
++        try std.testing.expectEqualStrings("shell", stn[0].name);
++        try std.testing.expectEqualStrings(pn.calls.?[0].get("function").?.strField("arguments").?, stn[0].args);
++
++        // Non-DSML envelope stays strict (no alias mapping).
++        const xml_bash = "<tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}</tool_call>";
++        try std.testing.expect((try tool_parse.parse(a, xml_bash, shell_only, null)).calls == null);
++
++        // Anthropic `input_schema` also works.
++        const anth_shell = (try json.parse(a, "[{\"name\":\"shell\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}]")).ok.array;
++        const pa = try tool_parse.parse(a, dsml_bash, anth_shell, null);
++        try std.testing.expect(pa.calls != null and pa.calls.?.len == 1);
++        try std.testing.expectEqualStrings("shell", pa.calls.?[0].get("function").?.strField("name").?);
++    }
++
++    // 5. Mixed DSML block: exact offered `read` followed by aliased `bash` -> `shell`, zero duplicates when streamed.
++    {
++        const tools = (try json.parse(a, "[" ++ read_tool ++ "," ++ shell_tool ++ "]")).ok.array;
++        const mixed_block =
++            "<｜DSML｜ calls>\n" ++
++            "<｜DSML｜ invoke name=\"read\"><｜DSML｜ parameter name=\"path\" string=\"true\">a.txt</｜DSML｜ parameter></｜DSML｜ invoke>\n" ++
++            "<｜DSML｜ invoke name=\"bash\"><｜DSML｜ parameter name=\"command\" string=\"true\">ls</｜DSML｜ parameter></｜DSML｜ invoke>\n" ++
++            "</｜DSML｜ calls>";
++        const p = try tool_parse.parse(a, mixed_block, tools, null);
++        try std.testing.expect(p.calls != null and p.calls.?.len == 2);
++        try std.testing.expectEqualStrings("read", p.calls.?[0].get("function").?.strField("name").?);
++        try std.testing.expectEqualStrings("shell", p.calls.?[1].get("function").?.strField("name").?);
++        const st = try collectStreamedCalls(a, tools, mixed_block);
++        try std.testing.expectEqual(@as(usize, 2), st.len);
++        try std.testing.expectEqualStrings("read", st[0].name);
++        try std.testing.expectEqualStrings("{\"path\":\"a.txt\"}", st[0].args);
++        try std.testing.expectEqualStrings("shell", st[1].name);
++        try std.testing.expectEqualStrings("{\"command\":\"ls\"}", st[1].args);
++    }
++
++    // 6. End-to-end HTTP chat completions (whole and streamed): repaired call vs tool_choice "none" suppression.
++    {
++        const req_base = "{\"model\":\"test-model\",\"max_tokens\":2000,\"messages\":[{\"role\":\"user\",\"content\":\"check\"}],\"tools\":[" ++ shell_tool ++ "]";
++        var backend: CallEngine = .{ .tokens = try TestText.encode(undefined, a, dsml_bash, false), .batched = false };
++        const w = try sendWith(backend.engine(), .chat, req_base ++ ",\"stream\":false}", .{});
++        const s = try sendWith(backend.engine(), .chat, req_base ++ ",\"stream\":true}", .{});
++        try std.testing.expectEqual(@as(?u16, 200), w.status);
++        try std.testing.expectEqual(@as(usize, 1), w.calls);
++        try std.testing.expectEqual(@as(usize, 1), s.calls);
++        try std.testing.expectEqualStrings("tool_calls", @tagName(w.finish.?));
++        try std.testing.expectEqualStrings("tool_calls", @tagName(s.finish.?));
++        try std.testing.expectEqualStrings("{\"command\":\"git status --short\"}", w.arguments[0..w.arguments_len]);
++        try std.testing.expectEqualStrings("{\"command\":\"git status --short\"}", s.arguments[0..s.arguments_len]);
++        try std.testing.expectEqualStrings("", w.content());
++        try std.testing.expectEqualStrings("", s.content());
++
++        // tool_choice "none" still strips DSML and never maps (#296 + #297).
++        const none_reply = "Plain answer.\n" ++ dsml_bash;
++        var backend_none: CallEngine = .{ .tokens = try TestText.encode(undefined, a, none_reply, false), .batched = false };
++        const wn = try sendWith(backend_none.engine(), .chat, req_base ++ ",\"tool_choice\":\"none\",\"stream\":false}", .{});
++        const sn = try sendWith(backend_none.engine(), .chat, req_base ++ ",\"tool_choice\":\"none\",\"stream\":true}", .{});
++        try std.testing.expectEqual(@as(?u16, 200), wn.status);
++        try std.testing.expectEqual(@as(usize, 0), wn.calls + sn.calls);
++        try std.testing.expectEqualStrings("stop", @tagName(wn.finish.?));
++        try std.testing.expectEqualStrings("stop", @tagName(sn.finish.?));
++        try std.testing.expectEqualStrings("Plain answer.", wn.content());
++        try std.testing.expectEqualStrings("Plain answer.", std.mem.trimEnd(u8, sn.content(), " \t\r\n"));
++    }
++}
+diff --git a/zig/src/server/tool_parse.zig b/zig/src/server/tool_parse.zig
+index 1cecab12..df7e1bcb 100644
+--- a/zig/src/server/tool_parse.zig
++++ b/zig/src/server/tool_parse.zig
+@@ -155,6 +155,7 @@ fn parseMode(a: Allocator, text: []const u8, tools: []const Value, max_calls: ?u
+             continue;
+         }
+         if (max_calls) |m| if (calls.items.len >= m) continue;
++        const allow_alias = dsml_block != null and aliasEnabled();
+         const parsed: ?[]Call = blk: {
+             if (dsml_block) |b| {
+                 break :blk tool_dsml.calls(a, b.inner, b.spelling) catch |e| switch (e) {
+@@ -179,7 +180,7 @@ fn parseMode(a: Allocator, text: []const u8, tools: []const Value, max_calls: ?u
+             var unoffered = false;
+             var malformed_custom = false;
+             for (list) |c| {
+-                const offered = try callName(a, c, &known);
++                const offered = try resolveCallName(a, c, &known, &schemas, custom, functions, allow_alias);
+                 if (offered == null) {
+                     if (dsml_block != null) {
+                         if (strip(c.name).len == 0) malformed_custom = true;
+@@ -209,7 +210,7 @@ fn parseMode(a: Allocator, text: []const u8, tools: []const Value, max_calls: ?u
+                 }
+                 continue :next_envelope;
+             }
+-            const resolved = (try callName(a, c, &known)) orelse strip(c.name);
++            const resolved = (try resolveCallName(a, c, &known, &schemas, custom, functions, allow_alias)) orelse strip(c.name);
+             try calls.append(a, try tool_custom.openaiCall(a, resolved, c.arguments, custom));
+         }
+     }
+@@ -355,10 +356,101 @@ fn argumentsClose(a: Allocator, body: []const u8) Allocator.Error![]const u8 {
+     return closed[body.len..];
+ }
+ 
+-/// The offered tool's spelling, or null when the request did not declare that name.
+-fn callName(a: Allocator, c: Call, known: *const std.StringArrayHashMapUnmanaged([]const u8)) Allocator.Error!?[]const u8 {
++/// TENSORFOLD_TOOL_NAME_ALIAS=1: opt-in mapping of an unoffered DSML invoke name to the one
++/// offered tool it means when its arguments fit that tool's parameters schema (#297).
++pub fn aliasEnabled() bool {
++    const v = std.c.getenv("TENSORFOLD_TOOL_NAME_ALIAS") orelse return false;
++    return std.mem.eql(u8, std.mem.trim(u8, std.mem.span(v), " "), "1");
++}
++
++const SynonymPair = struct { []const u8, []const u8 };
++const tool_synonyms = [_]SynonymPair{
++    .{ "bash", "shell" },
++    .{ "read_file", "read" },
++    .{ "write_file", "write" },
++    .{ "edit_file", "edit" },
++};
++
++fn synonymOf(lower: []const u8) ?[]const u8 {
++    for (tool_synonyms) |pair| {
++        if (std.mem.eql(u8, lower, pair[0])) return pair[1];
++        if (std.mem.eql(u8, lower, pair[1])) return pair[0];
++    }
++    return null;
++}
++
++/// True when `arguments` is a JSON object whose every key exists in `parameters.properties`
++/// and which contains every key listed in `parameters.required` (#297).
++fn argsFitSchema(schema: tool_params.Tool, arguments: Value) bool {
++    if (arguments != .object) return false;
++    if (schema.root != .object) return false;
++    const props: ?*const json.Object = if (schema.root.get("properties")) |p|
++        (if (p == .object) p.object else return false)
++    else
++        null;
++    for (arguments.object.keys()) |k| {
++        const p = props orelse return false;
++        if (!p.contains(k)) return false;
++    }
++    if (schema.root.get("required")) |req| {
++        if (req == .array) {
++            for (req.array) |item| {
++                if (item != .string) return false;
++                if (!arguments.object.contains(item.string)) return false;
++            }
++        } else if (req != .null) {
++            return false;
++        }
++    }
++    return true;
++}
++
++/// The offered tool's spelling, or (when `allow_alias` is true for DSML) the unique offered
++/// `<prefix>_<name>` or synonym tool whose `parameters` schema fits `c.arguments` (#297).
++fn resolveCallName(
++    a: Allocator,
++    c: Call,
++    known: *const std.StringArrayHashMapUnmanaged([]const u8),
++    schemas: *const tool_params.Schemas,
++    custom: []const []const u8,
++    functions: []const []const u8,
++    allow_alias: bool,
++) Allocator.Error!?[]const u8 {
+     const name = strip(c.name);
+-    return if (known.get(try std.ascii.allocLowerString(a, name))) |offered| offered else null;
++    if (name.len == 0) return null;
++    const lower = try std.ascii.allocLowerString(a, name);
++    if (known.get(lower)) |offered| return offered;
++    if (!allow_alias) return null;
++
++    // 1. Unique offered `<prefix>_<name>` (non-empty prefix before `_`).
++    var candidate_lower: ?[]const u8 = null;
++    var candidate_name: ?[]const u8 = null;
++    var suffix_matches: usize = 0;
++    for (known.keys(), known.values()) |k_lower, offered| {
++        if (k_lower.len > lower.len + 1 and
++            k_lower[k_lower.len - lower.len - 1] == '_' and
++            std.mem.endsWith(u8, k_lower, lower))
++        {
++            suffix_matches += 1;
++            if (suffix_matches > 1) return null;
++            candidate_lower = k_lower;
++            candidate_name = offered;
++        }
++    }
++    // 2. Otherwise small bidirectional synonym table.
++    if (suffix_matches == 0) {
++        const syn = synonymOf(lower) orelse return null;
++        const offered = known.get(syn) orelse return null;
++        candidate_lower = syn;
++        candidate_name = offered;
++    }
++
++    const target_lower = candidate_lower orelse return null;
++    const target_name = candidate_name orelse return null;
++    if (tool_custom.isCustom(custom, target_name) and !tool_custom.isCustom(functions, target_name)) return null;
++    const schema = schemas.get(target_lower) orelse return null;
++    if (!argsFitSchema(schema, c.arguments)) return null;
++    return target_name;
+ }
+ 
+ fn bareCalls(a: Allocator, text: []const u8, known: *const std.StringArrayHashMapUnmanaged([]const u8), max_calls: ?usize, custom: []const []const u8, functions: []const []const u8) Allocator.Error!?[]Value {
+-- 
+2.53.0
+

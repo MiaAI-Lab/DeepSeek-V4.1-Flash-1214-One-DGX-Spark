@@ -1,0 +1,1024 @@
+From e748a93ba5fe458cf5c89acbe71b316b49538b7b Mon Sep 17 00:00:00 2001
+From: perf-porter <perf-porter@local>
+Date: Fri, 1 Jan 2027 00:42:15 +0200
+Subject: [PATCH] dsv41: 0159 keep device-drafted top_k rounds and exact top_k
+ draft fast path (2x 0131+0148+0169, TP=1)
+
+
+diff --git a/zig/kernels/cuda/deepseek_v41/glue.cu b/zig/kernels/cuda/deepseek_v41/glue.cu
+index 1beebb8a..97adf016 100644
+--- a/zig/kernels/cuda/deepseek_v41/glue.cu
++++ b/zig/kernels/cuda/deepseek_v41/glue.cu
+@@ -1102,6 +1102,7 @@ __global__ void __launch_bounds__(VS_NT) vs_choose_kernel(const float* __restric
+                                                          double top_p, double min_p, long long* __restrict__ out) {
+     __shared__ unsigned long long keys[VS_MAX];
+     __shared__ double work[1024];
++    __shared__ int s_keep;
+     const int r = blockIdx.x, t = threadIdx.x, C = W * k;
+     if (C > VS_MAX) { if (t == 0) out[r] = -1; return; }
+     for (int i = t; i < C; i += VS_NT) {
+@@ -1128,10 +1129,9 @@ __global__ void __launch_bounds__(VS_NT) vs_choose_kernel(const float* __restric
+             }
+             __syncthreads();
+         }
+-    if (t != 0) return;
+     const long long id0 = (long long)(0xFFFFFFFFull - (keys[0] & 0xFFFFFFFFull));
+-    if (!(temp > 0.0)) { out[r] = id0; return; }                            // greedy: the first merged candidate
+-    if (top_k == 0 && top_p > 0.0 && top_p < 1.0) { out[r] = -1; return; }  // a nucleus row: the host's statistics
++    if (!(temp > 0.0)) { if (t == 0) out[r] = id0; return; }                            // greedy: the first merged candidate
++    if (top_k == 0 && top_p > 0.0 && top_p < 1.0) { if (t == 0) out[r] = -1; return; }  // a nucleus row: the host's statistics
+     const int width = (count > 0 && count < C) ? count : C;   // count 0: all W k
+     int kk = top_k != 0 ? (top_k < width ? top_k : width) : width;
+     if (kk < 1) kk = 1;
+@@ -1140,28 +1140,74 @@ __global__ void __launch_bounds__(VS_NT) vs_choose_kernel(const float* __restric
+     const double s0 = (double)vs_value(keys[0]) / tt;
+     int keep = kk;
+     if (top_p > 0.0 && top_p < 1.0) {
+-        for (int j = 0; j < kk; j++) work[j] = exp((double)vs_value(keys[j]) / tt - s0);
+-        const double total = vs_pairwise<3>(work, kk);   // kk <= 1024
+-        double cum = 0.0;
+-        int below = 0;
+-        for (int j = 0; j < kk; j++) {
+-            cum += work[j] / total;
+-            if (cum < top_p) below++;
++        for (int j = t; j < kk; j += VS_NT) work[j] = exp((double)vs_value(keys[j]) / tt - s0);
++        __syncthreads();
++        if (t == 0) {
++            const double total = vs_pairwise<3>(work, kk);   // kk <= 1024
++            double cum = 0.0;
++            int below = 0;
++            for (int j = 0; j < kk; j++) {
++                cum += work[j] / total;
++                if (cum < top_p) below++;
++            }
++            s_keep = below + 1;
+         }
+-        keep = below + 1;
++        __syncthreads();
++        keep = s_keep;
+     }
+     const double floor_ = s0 + (min_p > 0.0 ? log(min_p) : -INFINITY);
+     const int lim = keep < kk ? keep : kk;
+-    int best = 0;
++    // CTA-parallel FP64 Gumbel-Max over 0..lim-1 preserving exact serial tie-breaking (lowest j wins ties).
++    int best_j = 0;
+     double best_score = -INFINITY;
+-    for (int j = 0; j < lim; j++) {
++    bool has_best = false;
++    for (int j = t; j < lim; j += VS_NT) {
+         const double x = (double)vs_value(keys[j]) / tt;
+         if (min_p > 0.0 && x < floor_) continue;
+         const unsigned long long id = 0xFFFFFFFFull - (keys[j] & 0xFFFFFFFFull);
+         const double score = x - log(-log(vs_uniform(seed, (unsigned long long)(pos0 + r), id)));
+-        if (j == 0 || score > best_score) { best = j; best_score = score; }
++        if (!has_best || score > best_score || (score == best_score && j < best_j)) {
++            best_j = j;
++            best_score = score;
++            has_best = true;
++        }
++    }
++    const int lane = t & 31, warp = t >> 5;
++    for (int o = 16; o > 0; o >>= 1) {
++        const double os = __shfl_xor_sync(0xFFFFFFFFu, best_score, o);
++        const int oj = __shfl_xor_sync(0xFFFFFFFFu, best_j, o);
++        const int oh = __shfl_xor_sync(0xFFFFFFFFu, has_best ? 1 : 0, o);
++        if (oh && (!has_best || os > best_score || (os == best_score && oj < best_j))) {
++            best_score = os;
++            best_j = oj;
++            has_best = true;
++        }
++    }
++    __syncthreads();
++    if (lane == 0) {
++        work[warp] = best_score;
++        reinterpret_cast<int*>(work + 8)[2 * warp] = best_j;
++        reinterpret_cast<int*>(work + 8)[2 * warp + 1] = has_best ? 1 : 0;
++    }
++    __syncthreads();
++    if (t == 0) {
++        int fj = 0;
++        double fs = -INFINITY;
++        bool fh = false;
++        const int* wmeta = reinterpret_cast<const int*>(work + 8);
++        for (int w = 0; w < VS_NT / 32; ++w) {
++            if (wmeta[2 * w + 1]) {
++                const double ws = work[w];
++                const int wj = wmeta[2 * w];
++                if (!fh || ws > fs || (ws == fs && wj < fj)) {
++                    fs = ws;
++                    fj = wj;
++                    fh = true;
++                }
++            }
++        }
++        out[r] = (long long)(0xFFFFFFFFull - (keys[fj] & 0xFFFFFFFFull));
+     }
+-    out[r] = (long long)(0xFFFFFFFFull - (keys[best] & 0xFFFFFFFFull));
+ }
+ 
+ // Short-context exact visible-prefix selection (0050):
+diff --git a/zig/kernels/cuda/deepseek_v41/sampling.cu b/zig/kernels/cuda/deepseek_v41/sampling.cu
+index 376daedf..bd93f731 100644
+--- a/zig/kernels/cuda/deepseek_v41/sampling.cu
++++ b/zig/kernels/cuda/deepseek_v41/sampling.cu
+@@ -2642,7 +2642,7 @@ struct FullSlotParam {
+     double temp;             // effective draft temperature (target_temp * draft_temp_scale)
+     double top_p;            // effective draft top_p (<=0 or >=1 => unrestricted)
+     int sampled;
+-    int _pad;
++    int top_k;               // 0 => off; 1..64 => exact top_k applied inside nuc64_merge_v2 / topk_merge
+ };
+ static_assert(sizeof(FullSlotParam) == 32, "FullSlotParam ABI");
+ 
+@@ -3477,7 +3477,8 @@ dsv41_ds_nuc64_merge_v2(const dsv41_sampling_gpu::DsNucRecord* __restrict__ gath
+     }
+     __syncthreads();
+ 
+-    const bool do_nuc = (pr.sampled != 0 && pr.top_p > 0.0 && pr.top_p < 1.0 && W * DS_NUC_K <= 128);
++    const bool do_topk = (pr.top_k > 0 && pr.top_k <= DS_NUC_K);
++    const bool do_nuc = (pr.sampled != 0 && ((pr.top_p > 0.0 && pr.top_p < 1.0) || do_topk) && W * DS_NUC_K <= 128);
+     if (!do_nuc) {
+         if (tid == 0) {
+             const int tok = s_r0_h ? (int)(0xFFFFFFFFull - (s_r0_k & 0xFFFFFFFFull)) : 0;
+@@ -3583,24 +3584,45 @@ dsv41_ds_nuc64_merge_v2(const dsv41_sampling_gpu::DsNucRecord* __restrict__ gath
+         s_w[tid] = (tid < cert) ? exp(((double)gb_key_val(s_keys[tid]) - max_m) / tt) : 0.0;
+         __syncthreads();
+         if (tid == 0) {
+-            const double z = s_z;
++            int keep = -1;
+             double cum = 0.0;
+-            int below = 0;
+-            bool crossed = false;
+-            for (int j = 0; j < cert; ++j) {
+-                cum += s_w[j] / z;
+-                if (cum < pr.top_p) {
+-                    below++;
++            if (do_topk && cert >= 1) {
++                const int lim = pr.top_k < cert ? pr.top_k : cert;
++                if (pr.top_p > 0.0 && pr.top_p < 1.0) {
++                    double zk = 0.0;
++                    for (int j = 0; j < lim; ++j) zk += s_w[j];
++                    int below = 0;
++                    if (zk > 0.0) {
++                        for (int j = 0; j < lim; ++j) {
++                            cum += s_w[j] / zk;
++                            if (cum < pr.top_p) below++;
++                            else break;
++                        }
++                    }
++                    int kp = below + 1;
++                    if (kp > lim) kp = lim;
++                    keep = kp > 1 ? kp : 1;
+                 } else {
+-                    crossed = true;
+-                    break;
++                    keep = lim > 1 ? lim : 1;
++                }
++            } else {
++                const double z = s_z;
++                int below = 0;
++                bool crossed = false;
++                for (int j = 0; j < cert; ++j) {
++                    cum += s_w[j] / z;
++                    if (cum < pr.top_p) {
++                        below++;
++                    } else {
++                        crossed = true;
++                        break;
++                    }
++                }
++                if (crossed || s_cut == 0ull) {
++                    int kp = below + 1;
++                    if (kp > cert) kp = cert;
++                    keep = kp > 1 ? kp : 1;
+                 }
+-            }
+-            int keep = -1;
+-            if (crossed || s_cut == 0ull) {
+-                int kp = below + 1;
+-                if (kp > cert) kp = cert;
+-                keep = kp > 1 ? kp : 1;
+             }
+             s_cum = cum;
+             s_keep = keep;
+@@ -3763,3 +3785,432 @@ dsv41_ds_nuc64_merge_v2(const dsv41_sampling_gpu::DsNucRecord* __restrict__ gath
+         }
+     }
+ }
++
++// =================================================================================================
++// 0160 (2x 0169, TP=1/TP=2): Exact top_k draft fast path (1 <= top_k <= 64, min_p == 0, T > 0).
++// Eliminates full-vocab FP64 exp(), full-vocab GumbelTop2, and second fin launch via PTX-MCM
++// GPU-scope acquire-release multi-CTA arrival; TP=1 skips allGather & handles chunks*k_out <= 4096.
++// =================================================================================================
++
++__device__ __forceinline__ int ds_topk_atomic_add_acq_rel_gpu(int* p, int v) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
++    int old;
++    asm volatile("atom.acq_rel.gpu.global.add.s32 %0, [%1], %2;" : "=r"(old) : "l"(p), "r"(v) : "memory");
++    return old;
++#else
++    __threadfence();
++    return atomicAdd(p, v);
++#endif
++}
++
++__device__ __forceinline__ void ds_topk_fence_acq_rel_gpu() {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
++    asm volatile("fence.acq_rel.gpu;" ::: "memory");
++#else
++    __threadfence();
++#endif
++}
++
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_ds_topk_local(const float* __restrict__ scores, int V, int chunk, int id0, int k_out,
++                    unsigned long long* __restrict__ part,
++                    int* __restrict__ cnt,
++                    unsigned long long* __restrict__ out) {
++    using namespace dsv41_sampling_gpu;
++    __shared__ int hist[256];
++    __shared__ unsigned long long s_prefix, s_mask;
++    __shared__ unsigned long long s_top[64];
++    __shared__ int s_need, s_done, s_n, s_last;
++
++    const int s = blockIdx.y;
++    const int ch = blockIdx.x;
++    const int chunks = gridDim.x;
++    const int tid = threadIdx.x;
++    const float* row = scores + (long long)s * V;
++    const int c0 = ch * chunk;
++    const int c1 = min(V, c0 + chunk);
++    const int n_part = c1 > c0 ? (c1 - c0) : 0;
++
++    unsigned long long* dst = part + ((long long)s * chunks + ch) * k_out;
++
++    // Stage 1: Exact chunk top-k_out 64-bit keys (zero FP64 exp, zero Gumbel).
++    if (n_part <= 0) {
++        if (tid < k_out) dst[tid] = 0ull;
++    } else if (n_part <= k_out) {
++        if (tid == 0) s_n = 0;
++        __syncthreads();
++        for (int c = c0 + tid; c < c1; c += 256) {
++            const unsigned long long u = gb_logit_key(row[c], (unsigned int)(id0 + c));
++            const int at = atomicAdd(&s_n, 1);
++            if (at < k_out) dst[at] = u;
++        }
++        __syncthreads();
++        if (tid >= n_part && tid < k_out) dst[tid] = 0ull;
++    } else {
++        unsigned long long rkeys[8];
++        unsigned int mask = 0u;
++        const int nslots = (chunk <= 8 * 256) ? ((chunk + 255) / 256) : 8;
++#pragma unroll
++        for (int sl = 0; sl < 8; ++sl) {
++            rkeys[sl] = 0ull;
++            if (sl < nslots) {
++                const int c = c0 + tid + sl * 256;
++                if (c < c1) {
++                    rkeys[sl] = gb_logit_key(row[c], (unsigned int)(id0 + c));
++                    mask |= (1u << sl);
++                }
++            }
++        }
++        if (tid == 0) { s_prefix = 0ull; s_mask = 0ull; s_need = k_out; s_done = 0; }
++        __syncthreads();
++        for (int shift = 56; shift >= 0; shift -= 8) {
++            hist[tid] = 0;
++            __syncthreads();
++            const unsigned long long rp = s_prefix, rm = s_mask;
++#pragma unroll
++            for (int sl = 0; sl < 8; ++sl) {
++                if ((mask & (1u << sl)) && ((rkeys[sl] & rm) == rp)) {
++                    atomicAdd(&hist[(rkeys[sl] >> shift) & 255], 1);
++                }
++            }
++            __syncthreads();
++            if (tid == 0) {
++                int need = s_need, d = 255;
++                for (; d > 0 && hist[d] < need; --d) need -= hist[d];
++                s_need = need;
++                s_prefix = rp | ((unsigned long long)d << shift);
++                s_mask = rm | (255ull << shift);
++                s_done = (hist[d] == need);
++            }
++            __syncthreads();
++            if (s_done) break;
++        }
++        const unsigned long long rp = s_prefix, rm = s_mask;
++        if (tid == 0) s_n = 0;
++        __syncthreads();
++#pragma unroll
++        for (int sl = 0; sl < 8; ++sl) {
++            if ((mask & (1u << sl)) && ((rkeys[sl] & rm) >= rp)) {
++                const int at = atomicAdd(&s_n, 1);
++                if (at < k_out) dst[at] = rkeys[sl];
++            }
++        }
++        __syncthreads();
++    }
++
++    // PTX-MCM GPU-scope release of all chunk writes + atomic arrival counter.
++    ds_topk_fence_acq_rel_gpu();
++    __syncthreads();
++    if (tid == 0) {
++        s_last = (ds_topk_atomic_add_acq_rel_gpu(&cnt[s], 1) == chunks - 1) ? 1 : 0;
++    }
++    __syncthreads();
++    if (!s_last) return;
++
++    // Last arriving CTA acquires all peer chunk writes and resets counter for next replay.
++    ds_topk_fence_acq_rel_gpu();
++    if (tid == 0) cnt[s] = 0;
++
++    // Stage 2: Exact top-k_out over total = chunks * k_out keys (register mode <= 2048, L2 loop for TP=1 k_out=64 total=4096).
++    const unsigned long long* base_part = part + (long long)s * chunks * k_out;
++    const int total = chunks * k_out;
++    const bool reg_mode = (total <= 2048);
++    unsigned long long mkeys[8];
++    unsigned int mmask = 0u;
++    int local_valid = 0;
++    if (reg_mode) {
++#pragma unroll
++        for (int sl = 0; sl < 8; ++sl) {
++            mkeys[sl] = 0ull;
++            const int idx = tid + sl * 256;
++            if (idx < total) {
++                const unsigned long long u = base_part[idx];
++                if (u != 0ull) {
++                    mkeys[sl] = u;
++                    mmask |= (1u << sl);
++                    local_valid++;
++                }
++            }
++        }
++    } else {
++        for (int idx = tid; idx < total; idx += 256) {
++            if (base_part[idx] != 0ull) local_valid++;
++        }
++    }
++    if (tid == 0) s_n = 0;
++    __syncthreads();
++    if (local_valid > 0) atomicAdd(&s_n, local_valid);
++    __syncthreads();
++    const int total_valid = s_n;
++    const int want = total_valid < k_out ? total_valid : k_out;
++
++    if (tid < 64) s_top[tid] = 0ull;
++    __syncthreads();
++
++    if (want > 0) {
++        if (total_valid <= k_out) {
++            if (tid == 0) s_n = 0;
++            __syncthreads();
++            if (reg_mode) {
++#pragma unroll
++                for (int sl = 0; sl < 8; ++sl) {
++                    if (mmask & (1u << sl)) {
++                        const int at = atomicAdd(&s_n, 1);
++                        if (at < 64) s_top[at] = mkeys[sl];
++                    }
++                }
++            } else {
++                for (int idx = tid; idx < total; idx += 256) {
++                    const unsigned long long u = base_part[idx];
++                    if (u != 0ull) {
++                        const int at = atomicAdd(&s_n, 1);
++                        if (at < 64) s_top[at] = u;
++                    }
++                }
++            }
++            __syncthreads();
++        } else {
++            if (tid == 0) { s_prefix = 0ull; s_mask = 0ull; s_need = want; s_done = 0; }
++            __syncthreads();
++            for (int shift = 56; shift >= 0; shift -= 8) {
++                hist[tid] = 0;
++                __syncthreads();
++                const unsigned long long rp = s_prefix, rm = s_mask;
++                if (reg_mode) {
++#pragma unroll
++                    for (int sl = 0; sl < 8; ++sl) {
++                        if ((mmask & (1u << sl)) && ((mkeys[sl] & rm) == rp)) {
++                            atomicAdd(&hist[(mkeys[sl] >> shift) & 255], 1);
++                        }
++                    }
++                } else {
++                    for (int idx = tid; idx < total; idx += 256) {
++                        const unsigned long long u = base_part[idx];
++                        if (u != 0ull && ((u & rm) == rp)) {
++                            atomicAdd(&hist[(u >> shift) & 255], 1);
++                        }
++                    }
++                }
++                __syncthreads();
++                if (tid == 0) {
++                    int need = s_need, d = 255;
++                    for (; d > 0 && hist[d] < need; --d) need -= hist[d];
++                    s_need = need;
++                    s_prefix = rp | ((unsigned long long)d << shift);
++                    s_mask = rm | (255ull << shift);
++                    s_done = (hist[d] == need);
++                }
++                __syncthreads();
++                if (s_done) break;
++            }
++            const unsigned long long rp = s_prefix, rm = s_mask;
++            if (tid == 0) s_n = 0;
++            __syncthreads();
++            if (reg_mode) {
++#pragma unroll
++                for (int sl = 0; sl < 8; ++sl) {
++                    if ((mmask & (1u << sl)) && ((mkeys[sl] & rm) >= rp)) {
++                        const int at = atomicAdd(&s_n, 1);
++                        if (at < 64) s_top[at] = mkeys[sl];
++                    }
++                }
++            } else {
++                for (int idx = tid; idx < total; idx += 256) {
++                    const unsigned long long u = base_part[idx];
++                    if (u != 0ull && ((u & rm) >= rp)) {
++                        const int at = atomicAdd(&s_n, 1);
++                        if (at < 64) s_top[at] = u;
++                    }
++                }
++            }
++            __syncthreads();
++        }
++    }
++
++    // Small bitonic sort of s_top[0..m_sort-1] descending (m_sort = 32 for k_out<=32, else 64).
++    const int m_sort = (k_out <= 32) ? 32 : 64;
++    for (int size = 2; size <= m_sort; size <<= 1) {
++        for (int stride = size >> 1; stride > 0; stride >>= 1) {
++            if (tid < m_sort) {
++                const int j = tid ^ stride;
++                if (j > tid) {
++                    const bool desc = (tid & size) == 0;
++                    const unsigned long long a = s_top[tid], b = s_top[j];
++                    if (desc ? a < b : a > b) { s_top[tid] = b; s_top[j] = a; }
++                }
++            }
++            __syncthreads();
++        }
++    }
++
++    if (tid < k_out) {
++        out[(long long)s * k_out + tid] = s_top[tid];
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(128)
++dsv41_ds_topk_merge(const unsigned long long* __restrict__ gathered, int W, int S, int k_out,
++                    int width, int step_i,
++                    const long long* __restrict__ row_pos,
++                    const dsv41_sampling_gpu::FullSlotParam* __restrict__ sparams,
++                    int* __restrict__ out_tok, float* __restrict__ out_margin) {
++    using namespace dsv41_sampling_gpu;
++    __shared__ unsigned long long s_keys[128];
++    __shared__ double s_w[64];
++    __shared__ int s_keep;
++    __shared__ double s_w0_sc[4], s_w1_sc[4];
++    __shared__ unsigned long long s_w0_k[4], s_w1_k[4];
++    __shared__ int s_w0_h[4], s_w1_h[4];
++
++    const int s = blockIdx.x;
++    if (s >= S) return;
++    const int tid = threadIdx.x;
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++    const FullSlotParam pr = sparams[s];
++    const double tt = pr.temp > 1e-6 ? pr.temp : 1e-6;
++    const double neg_inf = -__longlong_as_double(0x7FF0000000000000LL);
++
++    // Load sorted per-rank top-k_out keys; W == 1 is already sorted descending by dsv41_ds_topk_local.
++    if (W == 1) {
++        s_keys[tid] = (tid < k_out) ? gathered[(long long)s * k_out + tid] : 0ull;
++        __syncthreads();
++    } else if (W == 2) {
++        const int half_m = (k_out <= 32) ? 32 : 64;
++        const int m = 2 * half_m;
++        if (tid < m) {
++            if (tid < half_m) {
++                s_keys[tid] = (tid < k_out) ? gathered[(long long)s * k_out + tid] : 0ull;
++            } else {
++                const int rev = m - 1 - tid;
++                s_keys[tid] = (rev < k_out) ? gathered[((long long)S + s) * k_out + rev] : 0ull;
++            }
++        }
++        __syncthreads();
++        for (int stride = half_m; stride > 0; stride >>= 1) {
++            if (tid < m) {
++                const int j = tid ^ stride;
++                if (j > tid) {
++                    const unsigned long long a = s_keys[tid], b = s_keys[j];
++                    if (a < b) { s_keys[tid] = b; s_keys[j] = a; }
++                }
++            }
++            __syncthreads();
++        }
++    } else {
++        const int C = W * k_out;
++        if (tid < C) {
++            const int w = tid / k_out;
++            const int j = tid - w * k_out;
++            s_keys[tid] = gathered[((long long)w * S + s) * k_out + j];
++        } else {
++            s_keys[tid] = 0ull;
++        }
++        __syncthreads();
++        for (int size = 2; size <= 128; size <<= 1) {
++            for (int stride = size >> 1; stride > 0; stride >>= 1) {
++                const int j = tid ^ stride;
++                if (j > tid) {
++                    const bool desc = (tid & size) == 0;
++                    const unsigned long long a = s_keys[tid], b = s_keys[j];
++                    if (desc ? a < b : a > b) { s_keys[tid] = b; s_keys[j] = a; }
++                }
++                __syncthreads();
++            }
++        }
++    }
++
++    // Determine exact keep count (top_k, optionally trimmed by top_p renormalized over top_k).
++    const int lim_raw = (pr.top_k > 0 && pr.top_k < k_out) ? pr.top_k : k_out;
++    const int lim = lim_raw > 1 ? lim_raw : 1;
++    if (pr.top_p > 0.0 && pr.top_p < 1.0 && lim > 1) {
++        const double top_v = (double)gb_key_val(s_keys[0]);
++        if (tid < lim) {
++            const unsigned long long kk = s_keys[tid];
++            s_w[tid] = (kk != 0ull && isfinite(top_v)) ? exp(((double)gb_key_val(kk) - top_v) / tt) : 0.0;
++        }
++        __syncthreads();
++        if (tid == 0) {
++            double zk = 0.0;
++            for (int j = 0; j < lim; ++j) zk += s_w[j];
++            int below = 0;
++            if (zk > 0.0) {
++                double cum = 0.0;
++                for (int j = 0; j < lim; ++j) {
++                    cum += s_w[j] / zk;
++                    if (cum < pr.top_p) below++;
++                    else break;
++                }
++            }
++            int kp = below + 1;
++            if (kp > lim) kp = lim;
++            s_keep = kp > 1 ? kp : 1;
++        }
++        __syncthreads();
++    } else if (tid == 0) {
++        s_keep = lim;
++    }
++    __syncthreads();
++
++    const int keep = s_keep;
++    if (keep == 1 || !pr.sampled) {
++        if (tid == 0) {
++            const unsigned long long kk = s_keys[0];
++            const int tok = (kk != 0ull) ? (int)(0xFFFFFFFFull - (kk & 0xFFFFFFFFull)) : 0;
++            out_tok[(long long)s * width + step_i] = tok;
++            if (out_margin) out_margin[(long long)s * width + step_i] = pr.sampled ? 20.f : -1.f;
++        }
++        return;
++    }
++
++    // Parallel keyed Gumbel Top-2 over exact top-keep keys (<= 64 tokens, 1 per thread).
++    const unsigned long long draw_pos = (unsigned long long)(row_pos[(long long)s * width + step_i] + 1LL);
++    const unsigned long long base = gb_key_base(pr.seed, draw_pos);
++    double f0_sc = neg_inf, f1_sc = neg_inf;
++    unsigned long long f0_k = 0ull, f1_k = 0ull;
++    bool f0_h = false, f1_h = false;
++    if (tid < keep) {
++        const unsigned long long kk = s_keys[tid];
++        if (kk != 0ull) {
++            const unsigned long long id = 0xFFFFFFFFull - (kk & 0xFFFFFFFFull);
++            const double sc = (double)gb_key_val(kk) / tt - log(-log(gb_uniform(base, id)));
++            gb_top2_insert(f0_sc, f0_k, f0_h, f1_sc, f1_k, f1_h, sc, kk, true);
++        }
++    }
++    for (int o = 16; o > 0; o >>= 1) {
++        const double o0_sc = __shfl_xor_sync(0xFFFFFFFFu, f0_sc, o);
++        const unsigned long long o0_k = __shfl_xor_sync(0xFFFFFFFFu, f0_k, o);
++        const bool o0_h = (__shfl_xor_sync(0xFFFFFFFFu, (int)f0_h, o) != 0);
++        const double o1_sc = __shfl_xor_sync(0xFFFFFFFFu, f1_sc, o);
++        const unsigned long long o1_k = __shfl_xor_sync(0xFFFFFFFFu, f1_k, o);
++        const bool o1_h = (__shfl_xor_sync(0xFFFFFFFFu, (int)f1_h, o) != 0);
++        gb_top2_insert(f0_sc, f0_k, f0_h, f1_sc, f1_k, f1_h, o0_sc, o0_k, o0_h);
++        gb_top2_insert(f0_sc, f0_k, f0_h, f1_sc, f1_k, f1_h, o1_sc, o1_k, o1_h);
++    }
++    if (lane == 0) {
++        s_w0_sc[warp] = f0_sc; s_w0_k[warp] = f0_k; s_w0_h[warp] = f0_h ? 1 : 0;
++        s_w1_sc[warp] = f1_sc; s_w1_k[warp] = f1_k; s_w1_h[warp] = f1_h ? 1 : 0;
++    }
++    __syncthreads();
++    if (tid == 0) {
++        double r0_sc = neg_inf, r1_sc = neg_inf;
++        unsigned long long r0_k = 0ull, r1_k = 0ull;
++        bool r0_h = false, r1_h = false;
++        const int nwarps = (keep <= 32) ? 1 : 2;
++        for (int w = 0; w < nwarps; ++w) {
++            gb_top2_insert(r0_sc, r0_k, r0_h, r1_sc, r1_k, r1_h, s_w0_sc[w], s_w0_k[w], s_w0_h[w] != 0);
++            gb_top2_insert(r0_sc, r0_k, r0_h, r1_sc, r1_k, r1_h, s_w1_sc[w], s_w1_k[w], s_w1_h[w] != 0);
++        }
++        const int tok = r0_h ? (int)(0xFFFFFFFFull - (r0_k & 0xFFFFFFFFull)) : 0;
++        out_tok[(long long)s * width + step_i] = tok;
++        if (out_margin) {
++            float mg = -1.f;
++            if (!r1_h) mg = 20.f;
++            else {
++                const double m = r0_sc - r1_sc;
++                mg = (m > 20.0) ? 20.f : ((m < 0.0) ? 0.f : (float)m);
++            }
++            out_margin[(long long)s * width + step_i] = mg;
++        }
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/dspark_dev.zig b/zig/src/families/deepseek_v41/dspark_dev.zig
+index 0927d77b..0d4f709c 100644
+--- a/zig/src/families/deepseek_v41/dspark_dev.zig
++++ b/zig/src/families/deepseek_v41/dspark_dev.zig
+@@ -76,6 +76,12 @@ pub const Dev = struct {
+     full_nuc_part: ?cuda.DeviceBuffer = null,
+     full_nuc_local: ?cuda.DeviceBuffer = null,
+     full_nuc_gath: ?cuda.DeviceBuffer = null,
++    full_topk_on: bool = false,
++    full_topk_logged: bool = false,
++    full_topk_part: ?cuda.DeviceBuffer = null,
++    full_topk_local: ?cuda.DeviceBuffer = null,
++    full_topk_gath: ?cuda.DeviceBuffer = null,
++    full_topk_cnt: ?cuda.DeviceBuffer = null,
+     full_compact_on: bool = false,
+     mk_fp8_on: bool = false,
+     mk_q4_on: bool = false,
+@@ -260,10 +266,26 @@ pub const Dev = struct {
+             const g_raw = @import("sys").environment.read(f64, "TF_DSV41_DS_NUC_GAMMA", 0.0) catch 0.0;
+             x.full_nuc_gamma = if (std.math.isFinite(g_raw) and g_raw > 0.0) g_raw else 0.0;
+         }
++        const topk_want = blk: {
++            const raw = std.c.getenv("TF_DSV41_DRAFT_TOPK") orelse break :blk true;
++            const s = std.mem.span(raw);
++            if (s.len == 0) break :blk true;
++            break :blk !(std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "off"));
++        };
++        const topk_ok = try ag.all(ag.ctx, topk_want and x.full_fns.?.full_topk != null);
++        if (topk_ok) {
++            const kmax = dk.sampling.Functions.ds_topk_max;
++            x.full_topk_part = try cuda.DeviceBuffer.alloc(x.d, 4 * dk.sampling.Functions.ds_nuc_max_chunks * kmax * 8);
++            x.full_topk_local = try cuda.DeviceBuffer.alloc(x.d, 4 * kmax * 8);
++            x.full_topk_gath = try cuda.DeviceBuffer.alloc(x.d, x.world * 4 * kmax * 8);
++            x.full_topk_cnt = try cuda.DeviceBuffer.alloc(x.d, 4 * 4);
++            try x.d.check(x.d.api.cuMemsetD8_v2(x.full_topk_cnt.?.ptr, 0, 16), "cuMemsetD8");
++            x.full_topk_on = true;
++        }
+         const compact_want = @import("sys").environment.read(bool, "TF_DSV41_DS_COMPACT", true) catch true;
+         x.full_compact_on = try ag.all(ag.ctx, compact_want and has_compact_kernel and compact_prog_ok);
+         if (x.comm.rank() == 0) {
+-            std.log.scoped(.dsv41).info("draft full: enabled symmetrically across {d} ranks (TF_DSV41_MARKOV_FULL={d}, draft_nuc={}, nuc_gamma={d:.3}, compact_w3j2={})", .{ x.world, x.mk_full, x.full_nuc_on, x.full_nuc_gamma, x.full_compact_on });
++            std.log.scoped(.dsv41).info("draft full: enabled symmetrically across {d} ranks (TF_DSV41_MARKOV_FULL={d}, draft_nuc={}, draft_topk={}, nuc_gamma={d:.3}, compact_w3j2={})", .{ x.world, x.mk_full, x.full_nuc_on, x.full_topk_on, x.full_nuc_gamma, x.full_compact_on });
+         }
+     }
+ 
+@@ -660,6 +682,10 @@ pub const Dev = struct {
+         if (x.mk_w2_fp8) |*b| b.free();
+         if (x.tail_send) |*b| b.free();
+         if (x.tail_gathered) |*b| b.free();
++        if (x.full_topk_cnt) |*b| b.free();
++        if (x.full_topk_gath) |*b| b.free();
++        if (x.full_topk_local) |*b| b.free();
++        if (x.full_topk_part) |*b| b.free();
+         if (x.full_nuc_gath) |*b| b.free();
+         if (x.full_nuc_local) |*b| b.free();
+         if (x.full_nuc_part) |*b| b.free();
+@@ -714,6 +740,10 @@ pub const Dev = struct {
+         return x.full_nuc_on and x.full_nuc_part != null and x.full_nuc_local != null and x.full_nuc_gath != null;
+     }
+ 
++    pub fn fullTopkReady(x: *const Dev) bool {
++        return x.full_topk_on and x.full_topk_part != null and x.full_topk_local != null and x.full_topk_gath != null and x.full_topk_cnt != null;
++    }
++
+     pub fn fullCompactReady(x: *const Dev) bool {
+         return x.full_compact_on;
+     }
+@@ -746,12 +776,17 @@ pub const Dev = struct {
+         if (S == 0 or S > 4 or width == 0 or width > 5 or emit_j == 0 or emit_j > width) return error.Shape;
+         if ((logit_width != width and logit_width != emit_j) or S * width > 16) return error.Shape;
+         if (rows != S * logit_width or @as(usize, @intCast(hid_t.shape[0])) != rows) return error.Shape;
+-        const use_nuc = (alg == 2 and x.fullNucReady());
++        const use_topk = ((alg == 3 or alg == 4) and x.fullTopkReady());
++        const topk_k_out: usize = if (alg == 3) dk.sampling.Functions.ds_topk_small else dk.sampling.Functions.ds_topk_max;
++        const use_nuc = (!use_topk and alg == 2 and x.fullNucReady());
+         const is_compact = (logit_width < width);
+         if (is_compact and !x.full_compact_logged and x.comm.rank() == 0) {
+             x.full_compact_logged = true;
+             std.log.scoped(.dsv41).info("draft full: first COMPACT W={d} J={d} P={d} alg={d} pass (S={d}, pos_off={d})", .{ width, emit_j, logit_width, alg, S, pos_off });
+-        } else if (!use_nuc and !x.full_logged and x.comm.rank() == 0) {
++        } else if (use_topk and !x.full_topk_logged and x.comm.rank() == 0) {
++            x.full_topk_logged = true;
++            std.log.scoped(.dsv41).info("draft full: first FULL W={d} J={d} P={d} alg={d} exact top_k fast-path pass (k_out={d}, S={d}, pos_off={d})", .{ width, emit_j, logit_width, alg, topk_k_out, S, pos_off });
++        } else if (!use_nuc and !use_topk and !x.full_logged and x.comm.rank() == 0) {
+             x.full_logged = true;
+             std.log.scoped(.dsv41).info("draft full: first FULL W={d} J={d} P={d} alg=1 graphed two-rank full-vocab Markov-Gumbel pass (S={d}, pos_off={d})", .{ width, emit_j, logit_width, S, pos_off });
+         } else if (use_nuc and !x.full_nuc_logged and x.comm.rank() == 0) {
+@@ -785,7 +820,15 @@ pub const Dev = struct {
+             } else {
+                 try ops.dsMarkovScoresFull(lg_ptr, V, V, x.vocab_lo, S, width, logit_width, step_i, @intCast(cfg_vocab), s64, tok_ptr, mw1, mw2, @intCast(cfg_mk_rank), a_step, b_step, anc.ptr);
+             }
+-            if (use_nuc) {
++            if (use_topk) {
++                try fns.dsTopkLocal(r.stream, anc.ptr, V, 2048, x.vocab_lo, S, topk_k_out, x.full_topk_part.?.ptr, x.full_topk_cnt.?.ptr, x.full_topk_local.?.ptr);
++                // topk_k_out * S f64 words: TP=1 skips allGather; TP=2 is 192 B/slot (k_out=24) or 512 B/slot (k_out=64).
++                const topk_src = if (x.world == 1) x.full_topk_local.?.ptr else blk: {
++                    try x.comm.allGather(x.full_topk_local.?.ptr, x.full_topk_gath.?.ptr, topk_k_out * S, .f64, r.stream.handle);
++                    break :blk x.full_topk_gath.?.ptr;
++                };
++                try fns.dsTopkMerge(r.stream, topk_src, x.world, S, topk_k_out, width, step_i, s64 + 8 * @as(u64, pos_off), x.full_params.?.ptr, tok_ptr, margin_ptr);
++            } else if (use_nuc) {
+                 try fns.dsNuc64Local(r.stream, anc.ptr, V, chunk_sz, x.vocab_lo, S, width, step_i, s64 + 8 * @as(u64, pos_off), x.full_params.?.ptr, x.full_nuc_part.?.ptr, x.full_nuc_local.?.ptr);
+                 // Each DsNucRecord = 560 B = 70 f64 words (560-2240 B/rank total <= 4096 B fast RoCE mailbox).
+                 const nuc_src = if (x.world == 1) x.full_nuc_local.?.ptr else blk: {
+@@ -982,6 +1025,10 @@ pub const Dev = struct {
+             if (x.full_nuc_part) |b| b.ptr else 0,
+             if (x.full_nuc_local) |b| b.ptr else 0,
+             if (x.full_nuc_gath) |b| b.ptr else 0,
++            if (x.full_topk_part) |b| b.ptr else 0,
++            if (x.full_topk_local) |b| b.ptr else 0,
++            if (x.full_topk_gath) |b| b.ptr else 0,
++            if (x.full_topk_cnt) |b| b.ptr else 0,
+             @intFromPtr(x.host.bytes.ptr),
+             @intFromPtr(x.stage.bytes.ptr),
+         };
+diff --git a/zig/src/families/deepseek_v41/dspark_rows.zig b/zig/src/families/deepseek_v41/dspark_rows.zig
+index e2ef4d14..d43487cc 100644
+--- a/zig/src/families/deepseek_v41/dspark_rows.zig
++++ b/zig/src/families/deepseek_v41/dspark_rows.zig
+@@ -189,7 +189,7 @@ pub fn proposeOf(msg: []const i64, valid: []const u64, out: []Member) ![]Member
+     return out[0..k];
+ }
+ 
+-pub const FullSlotMsg = struct { seed: u64, temp: f64, top_p: f64 = 1.0 };
++pub const FullSlotMsg = struct { seed: u64, temp: f64, top_p: f64 = 1.0, top_k: u32 = 0 };
+ 
+ pub fn proposeFullMsg(ms: []const Member, params: []const FullSlotMsg, at: usize, width: u32, emit_j: u32, compact: bool, buf: []i64) ![]const i64 {
+     if (ms.len == 0 or ms.len != params.len or 4 + 6 * ms.len > buf.len) return error.BadPlan;
+@@ -199,7 +199,7 @@ pub fn proposeFullMsg(ms: []const Member, params: []const FullSlotMsg, at: usize
+     buf[2] = @intCast(at);
+     buf[3] = @intCast((width & 0xFF) | ((ej & 0xFF) << 8) | (if (compact) @as(u32, 1 << 16) else 0));
+     for (ms, params, 0..) |m, p, i| {
+-        buf[4 + 6 * i] = m.slot;
++        buf[4 + 6 * i] = @as(i64, m.slot) | (@as(i64, p.top_k) << 16);
+         buf[5 + 6 * i] = m.anchor;
+         buf[6 + 6 * i] = @intCast(m.start);
+         buf[7 + 6 * i] = @bitCast(p.seed);
+@@ -220,10 +220,12 @@ pub fn proposeFullOf(msg: []const i64, valid: []const u64, ms_out: []Member, par
+     const emit_j: u32 = if (ej_raw > 0 and ej_raw <= width) ej_raw else width;
+     const compact: bool = ((packed_wj >> 16) & 1) != 0;
+     for (ms_out[0..k], params_out[0..k], 0..) |*m, *p, i| {
+-        const slot: u32 = @intCast(msg[4 + 6 * i]);
++        const raw_st: u64 = @bitCast(msg[4 + 6 * i]);
++        const slot: u32 = @intCast(raw_st & 0xFFFF);
++        const top_k: u32 = @intCast((raw_st >> 16) & 0xFFFF);
+         if (slot >= valid.len) return error.BadPlan;
+         m.* = .{ .slot = slot, .anchor = @intCast(msg[5 + 6 * i]), .start = @intCast(msg[6 + 6 * i]), .valid = valid[slot] };
+-        p.* = .{ .seed = @bitCast(msg[7 + 6 * i]), .temp = @bitCast(msg[8 + 6 * i]), .top_p = @bitCast(msg[9 + 6 * i]) };
++        p.* = .{ .seed = @bitCast(msg[7 + 6 * i]), .temp = @bitCast(msg[8 + 6 * i]), .top_p = @bitCast(msg[9 + 6 * i]), .top_k = top_k };
+     }
+     return .{ .ms = ms_out[0..k], .params = params_out[0..k], .at = at, .width = width, .emit_j = emit_j, .compact = compact };
+ }
+diff --git a/zig/src/families/deepseek_v41/dspark_slots.zig b/zig/src/families/deepseek_v41/dspark_slots.zig
+index 9331ceda..b848d807 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots.zig
+@@ -692,7 +692,7 @@ pub const SlotPass = struct {
+                 var fms: [4]rows.FullSlotMsg = undefined;
+                 const got = try rows.proposeFullOf(msg, x.valid, &ms, &fms);
+                 var fp: [4]FullSlotParam = undefined;
+-                for (got.params, 0..) |p, i| fp[i] = .{ .seed = p.seed, .temp = p.temp, .top_p = p.top_p, .sampled = 1 };
++                for (got.params, 0..) |p, i| fp[i] = .{ .seed = p.seed, .temp = p.temp, .top_p = p.top_p, .sampled = 1, .top_k = @intCast(p.top_k) };
+                 try x.devGroupFull(got.ms, fp[0..got.ms.len], got.at, got.width, got.emit_j, got.compact);
+                 try x.dev.?.settle();
+                 return;
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_device.zig b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+index 777b7218..893ceb82 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+@@ -32,11 +32,31 @@ fn resolveTopP(sampled: bool, top_p: f64) f64 {
+     return top_p;
+ }
+ 
++/// Whether a round launched from the device pick drew its drafts with what the ask wants (`top_p` resolved).
++/// `tryLaunch` starts rounds with a top_k of up to 64, so the value it drew with counts, not only 0.
++pub fn drewWith(p: dspark.Params, top_p: f64, fp: @import("dsv41_kernels").sampling.Functions.FullSlotParam) bool {
++    return p.sampled and p.min_p <= 0.0 and fp.top_k >= 0 and p.top_k == @as(u32, @intCast(fp.top_k)) and p.seed == fp.seed and
++        @as(u64, @bitCast(p.temperature)) == @as(u64, @bitCast(fp.temp)) and
++        @as(u64, @bitCast(top_p)) == @as(u64, @bitCast(fp.top_p));
++}
++
+ fn needsNucleus(p: @import("dsv41_kernels").sampling.Functions.FullSlotParam) bool {
+-    return p.sampled != 0 and p.top_p > 0.0 and p.top_p < 1.0;
++    return p.sampled != 0 and ((p.top_p > 0.0 and p.top_p < 1.0) or (p.top_k > 0 and p.top_k <= 64));
+ }
+ 
+ fn fullAlg(d: *const dsd.Dev, fparams: []const @import("dsv41_kernels").sampling.Functions.FullSlotParam) u8 {
++    if (d.fullTopkReady() and fparams.len > 0) {
++        var all_topk = true;
++        var max_k: i32 = 0;
++        for (fparams) |fp| {
++            if (fp.sampled == 0 or fp.top_k <= 0 or fp.top_k > 64) {
++                all_topk = false;
++                break;
++            }
++            if (fp.top_k > max_k) max_k = fp.top_k;
++        }
++        if (all_topk) return if (max_k <= 24) 3 else 4;
++    }
+     if (!d.fullNucReady()) return 1;
+     for (fparams) |fp| {
+         if (needsNucleus(fp)) return 2;
+@@ -192,7 +212,7 @@ pub fn tryLaunch(x: *SlotPass) !void {
+                 use_full = false;
+                 break;
+             };
+-            if (!am.sampled or !(si.temperature > 0.0) or si.top_k != 0 or si.min_p > 0.0) {
++            if (!am.sampled or !(si.temperature > 0.0) or si.top_k > 64 or (si.top_k > 0 and !d.fullNucReady()) or si.min_p > 0.0) {
+                 use_full = false;
+                 break;
+             }
+@@ -201,6 +221,7 @@ pub fn tryLaunch(x: *SlotPass) !void {
+                 .temp = si.temperature * x.draft_temp_scale,
+                 .top_p = resolveTopP(true, si.top_p),
+                 .sampled = 1,
++                .top_k = @intCast(si.top_k),
+             };
+         }
+     }
+@@ -343,13 +364,7 @@ pub fn takeDevice(x: *SlotPass, asks: []const iface.Ask) !bool {
+             const a = asks[i];
+             if (a.slot != dl.slots[j] or h[scr_acc + 3 * j + 1] != a.anchor or h[scr_acc + 3 * j + 2] != @as(i64, @intCast(a.start))) ok = false;
+             if (dl.full) {
+-                if (!a.params.sampled or a.params.top_k != 0 or a.params.min_p > 0.0 or
+-                    a.params.seed != dl.full_params[j].seed or
+-                    @as(u64, @bitCast(a.params.temperature)) != @as(u64, @bitCast(dl.full_params[j].temp)) or
+-                    @as(u64, @bitCast(resolveTopP(true, a.params.top_p))) != @as(u64, @bitCast(dl.full_params[j].top_p)))
+-                {
+-                    ok = false;
+-                }
++                if (!drewWith(a.params, resolveTopP(true, a.params.top_p), dl.full_params[j])) ok = false;
+             }
+         }
+     }
+@@ -409,13 +424,13 @@ pub fn devLaunchRound(x: *SlotPass, asks: []const iface.Ask) !void {
+     if (use_full) {
+         for (x.order[0..asks.len], 0..) |i, j| {
+             const a = asks[i];
+-            if (!a.params.sampled or !(a.params.temperature > 0.0) or a.params.top_k != 0 or a.params.min_p > 0.0) {
++            if (!a.params.sampled or !(a.params.temperature > 0.0) or a.params.top_k > 64 or (a.params.top_k > 0 and !d.fullNucReady()) or a.params.min_p > 0.0) {
+                 use_full = false;
+                 break;
+             }
+             const eff_p = resolveTopP(true, a.params.top_p);
+-            fp[j] = .{ .seed = a.params.seed, .temp = a.params.temperature, .top_p = eff_p, .sampled = 1 };
+-            fmsg[j] = .{ .seed = a.params.seed, .temp = a.params.temperature, .top_p = eff_p };
++            fp[j] = .{ .seed = a.params.seed, .temp = a.params.temperature, .top_p = eff_p, .sampled = 1, .top_k = @intCast(a.params.top_k) };
++            fmsg[j] = .{ .seed = a.params.seed, .temp = a.params.temperature, .top_p = eff_p, .top_k = a.params.top_k };
+         }
+     }
+     b.full = use_full;
+diff --git a/zig/src/families/deepseek_v41/sampling_kernels.zig b/zig/src/families/deepseek_v41/sampling_kernels.zig
+index aac7561d..2265072c 100644
+--- a/zig/src/families/deepseek_v41/sampling_kernels.zig
++++ b/zig/src/families/deepseek_v41/sampling_kernels.zig
+@@ -29,6 +29,8 @@ pub const Functions = struct {
+     full_chain: ?FullChain = null,
+     /// Analytic short-prefix K=64 draft nucleus kernels inside graphed FULL passes (0055/0056)
+     full_nuc: ?FullNuc = null,
++    /// Exact top_k draft fast-path kernels inside graphed FULL passes (0160 / 2x 0169)
++    full_topk: ?FullTopk = null,
+     /// Fast batched parallel GPU nucleus kernels (single combined RoCE allGather, FP32 SFU expf sum)
+     nuc_fast: ?NucFast = null,
+     /// Tier-2 exact GPU nucleus certification (Global Top-3 Keyed Gumbel + exact FP64 prefix mass)
+@@ -49,6 +51,14 @@ pub const Functions = struct {
+         nuc_merge: cuda.Function,
+     };
+ 
++    pub const FullTopk = struct {
++        topk_local: cuda.Function,
++        topk_merge: cuda.Function,
++    };
++
++    pub const ds_topk_small: usize = 24;
++    pub const ds_topk_max: usize = 64;
++
+     pub const ds_nuc_k: usize = 64;
+     pub const ds_nuc_record_bytes: usize = 560;
+     pub const ds_nuc_record_f64: usize = 70;
+@@ -59,7 +69,7 @@ pub const Functions = struct {
+         temp: f64 = 1.0,
+         top_p: f64 = 1.0,
+         sampled: i32 = 0,
+-        _pad: i32 = 0,
++        top_k: i32 = 0,
+     };
+ 
+     pub const EmcFns = struct {
+@@ -233,6 +243,11 @@ pub const Functions = struct {
+             .nuc_fin = fns_nuc[1],
+             .nuc_merge = fns_nuc[2],
+         };
++        if (m.function("dsv41_ds_topk_local") catch null) |fl| {
++            if (m.function("dsv41_ds_topk_merge") catch null) |fm| {
++                f.full_topk = .{ .topk_local = fl, .topk_merge = fm };
++            }
++        }
+         var nfs: [5]cuda.Function = undefined;
+         var nf_ok = true;
+         for (nuc_fast_syms, &nfs) |sym, *x| {
+@@ -817,6 +832,38 @@ pub const Functions = struct {
+         try cuda.launch.launch(fn_nuc.nuc_merge, .{ .grid = .{ .x = @intCast(S), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &args);
+     }
+ 
++    pub fn dsTopkLocal(f: *const Functions, s: cuda.Stream, scores: u64, V: usize, chunk_sz: usize, id0: u32, S: usize, k_out: usize, part: u64, cnt: u64, out: u64) !void {
++        const ft = f.full_topk orelse return error.NoFullNuc;
++        const chunks = std.math.divCeil(usize, V, chunk_sz) catch unreachable;
++        if (chunks == 0 or chunks > ds_nuc_max_chunks or k_out == 0 or k_out > ds_topk_max) return error.Shape;
++        var args: cuda.Args = .{};
++        args.add(scores);
++        args.add(@as(c_int, @intCast(V)));
++        args.add(@as(c_int, @intCast(chunk_sz)));
++        args.add(@as(c_int, @intCast(id0)));
++        args.add(@as(c_int, @intCast(k_out)));
++        args.add(part);
++        args.add(cnt);
++        args.add(out);
++        try cuda.launch.launch(ft.topk_local, .{ .grid = .{ .x = @intCast(chunks), .y = @intCast(S), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &args);
++    }
++
++    pub fn dsTopkMerge(f: *const Functions, s: cuda.Stream, gathered: u64, W: usize, S: usize, k_out: usize, width: usize, step_i: usize, row_pos: u64, sparams: u64, out_tok: u64, out_margin: u64) !void {
++        const ft = f.full_topk orelse return error.NoFullNuc;
++        var args: cuda.Args = .{};
++        args.add(gathered);
++        args.add(@as(c_int, @intCast(W)));
++        args.add(@as(c_int, @intCast(S)));
++        args.add(@as(c_int, @intCast(k_out)));
++        args.add(@as(c_int, @intCast(width)));
++        args.add(@as(c_int, @intCast(step_i)));
++        args.add(row_pos);
++        args.add(sparams);
++        args.add(out_tok);
++        args.add(out_margin);
++        try cuda.launch.launch(ft.topk_merge, .{ .grid = .{ .x = @intCast(S), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &args);
++    }
++
+     pub fn dsConfFinalize(f: *const Functions, s: cuda.Stream, hid: u64, cw: u64, w1: u64, row_ids: u64, out_tok: u64, D: usize, R_mk: usize, S: usize, width: usize, logit_width: usize, emit_j: usize, vocab: usize, out_conf: u64) !void {
+         const fc = f.full_chain orelse return error.NoFullChain;
+         const ej: usize = if (emit_j > 0 and emit_j <= width) emit_j else width;
+diff --git a/zig/src/families/deepseek_v41/slot_drafts_test.zig b/zig/src/families/deepseek_v41/slot_drafts_test.zig
+index 2181ac5e..286e4cf5 100644
+--- a/zig/src/families/deepseek_v41/slot_drafts_test.zig
++++ b/zig/src/families/deepseek_v41/slot_drafts_test.zig
+@@ -292,3 +292,29 @@ test "the slot passes' device start: ds_accept_rows / ds_stage_rows over the pla
+         try testing.expectEqualSlices(i32, want32[0..l32], got32[0..l32]);
+     }
+ }
++
++test "a round launched from the device pick is taken for the sampling it drew with, top_k included, and for no other" {
++    const drewWith = @import("dspark_slots_device.zig").drewWith;
++    const Drawn = @import("dsv41_kernels").sampling.Functions.FullSlotParam;
++    for ([_]u32{ 0, 1, 20, 64 }) |k| {
++        const p: dsk.Params = .{ .seed = 7, .pos0 = 1, .top_k = k, .sampled = true, .temperature = 0.7, .top_p = 0.95 };
++        const fp: Drawn = .{ .seed = 7, .temp = 0.7, .top_p = 0.95, .sampled = 1, .top_k = @intCast(k) };
++        try testing.expect(drewWith(p, 0.95, fp));
++        var q = p;
++        q.top_k = k + 1;
++        try testing.expect(!drewWith(q, 0.95, fp));
++        q = p;
++        q.seed = 8;
++        try testing.expect(!drewWith(q, 0.95, fp));
++        q = p;
++        q.temperature = 1.0;
++        try testing.expect(!drewWith(q, 0.95, fp));
++        q = p;
++        q.min_p = 0.05;
++        try testing.expect(!drewWith(q, 0.95, fp));
++        q = p;
++        q.sampled = false;
++        try testing.expect(!drewWith(q, 0.95, fp));
++        try testing.expect(!drewWith(p, 1.0, fp));
++    }
++}
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index e63878d6..40e65e98 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -173,6 +173,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_VISION_MAX_IMAGES", .scope = .dsv41, .kind = .u32, .min = 1, .max = 100, .forms = "1..100 max images/video-frames per request (default 50)" },
+     .{ .name = "TF_DSV41_VISION_MAX_ROWS", .scope = .dsv41, .kind = .u32, .min = 1024, .max = 110000, .forms = "1024..110000 max total visual tokens per request (default 40000)" },
+     .{ .name = "TF_DSV41_DS_DRAFT_NUC", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 enables analytic K=64 short-prefix draft nucleus inside graphed FULL passes for top_p<1; default 1)" },
++    .{ .name = "TF_DSV41_DRAFT_TOPK", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 enables exact top_k<=64 fast path inside graphed FULL passes; default 1)" },
+     .{ .name = "TF_DSV41_DS_NUC_GAMMA", .scope = .dsv41, .kind = .real, .forms = "a finite number >= 0 (0066 soft nucleus survival penalty gamma for uncertified K=64 draft fallback; default 0)" },
+     .{ .name = "TF_DSV41_DS_COMPACT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 enables bit-exact post-final-attention W=3->J=2 row compaction at S>=3; default 1)" },
+     .{ .name = "TF_DSV41_BUCKET_VERIFY", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 measures padded verify buckets V[*,9]/V[*,11] directly and uses bucket-aware interpolation; default 1)" },
+-- 
+2.53.0
+

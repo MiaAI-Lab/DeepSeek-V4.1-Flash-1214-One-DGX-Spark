@@ -1,0 +1,416 @@
+From 9c90f312073973b393aa2c7994f2e5190777ff3d Mon Sep 17 00:00:00 2001
+From: tool-porter <tool-porter@local>
+Date: Fri, 1 Jan 2027 00:39:46 +0200
+Subject: [PATCH] server: 0142 combine tool_choice auto with response_format
+ JSON Schema (2x 0192, #385)
+
+---
+ zig/src/server/server.zig                     |  27 +++-
+ zig/src/server/tool_grammar.zig               |  95 +++++++++++-
+ zig/src/server/tool_grammar_xgrammar_test.zig | 139 ++++++++++++++++++
+ zig/src/server/tool_required_test.zig         |  62 ++++++++
+ 4 files changed, 310 insertions(+), 13 deletions(-)
+
+diff --git a/zig/src/server/server.zig b/zig/src/server/server.zig
+index 0aa9a7f7..256b83ff 100644
+--- a/zig/src/server/server.zig
++++ b/zig/src/server/server.zig
+@@ -351,19 +351,32 @@ pub const Server = struct {
+         const required = if (f.get("tool_call_required")) |r| r.truthy() else false;
+         const one_call = if (f.get("tool_call_single")) |x| x.truthy() else false;
+         const all = has_tools and !required and (tool_grammar.autoAllEnv() catch return cx.fail(.server, "invalid TF_DSV41_TOOL_GRAMMAR: expected 0 or 1", .{}));
+-        if (has_tools and required) {
+-            try srv.admitToolChoice(cx, f, has_tools);
+-            request.structure = try tool_grammar.structure(srv, cx, tools, !one_call, thinking);
+-        } else if (has_tools and srv.info.capability(.structures) and tool_grammar.autoWanted(tools, all) and srv.grammarCompiler() != null) {
+-            // auto with a strict tool (any, TENSORFOLD_TOOL_GRAMMAR=1): text or calls; no grammar library, no grammar
+-            request.structure = try tool_grammar.optionalStructure(srv, cx, tools, all, !one_call, thinking);
+-        }
+         if (try grammar.spec(cx, f)) |s| {
+             if (!srv.info.capability(.structures)) return cx.refuse("structured output (response_format and the guided_* fields) is not supported by this engine yet");
+             if (s.text.len > grammar.max_text) return cx.fail(.request, "{s}: the grammar is {d} bytes, more than the {d} KiB a grammar may be", .{ s.field, s.text.len, grammar.max_text / 1024 });
++            if (has_tools and !required) {
++                if (try tool_grammar.optionalStructureWithFormat(srv, cx, tools, all, !one_call, thinking, s)) |st| {
++                    request.structure = st;
++                    try budgetStructure(cx, f, request);
++                    return;
++                }
++            }
++            if (has_tools and required) {
++                try srv.admitToolChoice(cx, f, has_tools);
++                request.structure = try tool_grammar.structure(srv, cx, tools, !one_call, thinking);
++            }
+             const st = try srv.compiledStructure(cx, s.kind, s.text, s.field, thinking);
+             if (request.structure) |tool| tool.free();
+             request.structure = st;
++            try budgetStructure(cx, f, request);
++            return;
++        }
++        if (has_tools and required) {
++            try srv.admitToolChoice(cx, f, has_tools);
++            request.structure = try tool_grammar.structure(srv, cx, tools, !one_call, thinking);
++        } else if (has_tools and srv.info.capability(.structures) and tool_grammar.autoWanted(tools, all) and srv.grammarCompiler() != null) {
++            // auto with a strict tool (any, TENSORFOLD_TOOL_GRAMMAR=1): text or calls; no grammar library, no grammar
++            request.structure = try tool_grammar.optionalStructure(srv, cx, tools, all, !one_call, thinking);
+         }
+         try budgetStructure(cx, f, request);
+     }
+diff --git a/zig/src/server/tool_grammar.zig b/zig/src/server/tool_grammar.zig
+index 338dfab3..18c8637c 100644
+--- a/zig/src/server/tool_grammar.zig
++++ b/zig/src/server/tool_grammar.zig
+@@ -8,7 +8,8 @@ const tool_specs = @import("tool_specs.zig");
+ const lfm2 = @import("tool_grammar_lfm2.zig");
+ const deepseek = @import("tool_grammar_deepseek.zig");
+ const inkling = @import("tool_grammar_inkling.zig");
+-const max_text = @import("grammar.zig").max_text;
++const grammar = @import("grammar.zig");
++const max_text = grammar.max_text;
+ const schema_normalize = @import("schema_normalize.zig");
+ const Server = @import("server.zig").Server;
+ const Value = json.Value;
+@@ -86,6 +87,22 @@ pub fn optionalStructure(srv: *Server, cx: *Cx, tools: []const Value, all: bool,
+     return st;
+ }
+ 
++/// An auto reply's grammar combined with structured output: calls or `spec`, never free text; null for LFM2's markup or no tools.
++pub fn optionalStructureWithFormat(srv: *Server, cx: *Cx, tools: []const Value, all: bool, parallel: bool, thinking: bool, spec: grammar.Spec) errors.Refused!?api.Structure {
++    if (tools.len == 0) return null;
++    try grammar.checkNesting(cx, spec.kind, spec.text, spec.field);
++    const rendered = try probed(srv, cx);
++    if (lfm2.isStyle(rendered, probe, key)) return null; // its call list is one grammar rule, not a tag a trigger opens
++    const s = style(rendered) orelse .json;
++    const once = try optionalWithFormat(cx, s, tools, all, false, spec);
++    try fits(cx, once);
++    const text = if (parallel) try optionalWithFormat(cx, s, tools, all, true, spec) else once;
++    const reason = try std.fmt.allocPrint(cx.a, "{s} with tools under tool_choice \"auto\" on backend '{s}'", .{ spec.field, srv.backendName() });
++    var st = try srv.compiledStructure(cx, .structural_tag, text, reason, thinking);
++    st.field = spec.field;
++    return st;
++}
++
+ /// The template's rendering of an assistant turn that calls `probe`; empty when it renders no such turn.
+ fn probed(srv: *Server, cx: *Cx) errors.Refused![]const u8 {
+     const probe_turn = (try json.parse(cx.a, "[{\"role\": \"user\", \"content\": \"x\"}, {\"role\": \"assistant\", \"content\": \"\", \"tool_calls\": [{\"id\": \"call_0\", \"type\": \"function\", \"function\": {\"name\": \"" ++ probe ++ "\", \"arguments\": \"{\\\"" ++ key ++ "\\\":\\\"v\\\"}\"}}]}]")).ok;
+@@ -162,15 +179,19 @@ fn strict(tool: Value) bool {
+ 
+ /// The structural tag's JSON text (xgrammar's form).
+ pub fn build(a: Allocator, s: Style, tools: []const Value, parallel: bool) Allocator.Error![]const u8 {
+-    const one = try anyCall(a, s, tools, true);
++    return json.stringify(a, try node(a, "structural_tag", &.{.{ "format", try buildFormat(a, s, tools, true, parallel) }}), .{ .ascii = false, .compact = true });
++}
++
++/// The call-block format node: one call (or one or more when `parallel`), optionally surrounded by short blanks.
++fn buildFormat(a: Allocator, s: Style, tools: []const Value, all: bool, parallel: bool) Allocator.Error!Value {
++    const one = try anyCall(a, s, tools, all);
+     const ws = try node(a, "regex", &.{.{ "pattern", .{ .string = blanks } }});
+     if (s == .minimax) { // one block: its invokes back to back, as the template writes parallel calls
+         var inner: std.ArrayList(Value) = .empty;
+         try inner.appendSlice(a, &.{ ws, try constant(a, mm ++ "<tool_call>\n"), one });
+         if (parallel) try inner.append(a, try node(a, "star", &.{.{ "content", one }}));
+         try inner.appendSlice(a, &.{ try constant(a, mm ++ "</tool_call>"), ws });
+-        const block = try node(a, "sequence", &.{.{ "elements", .{ .array = inner.items } }});
+-        return json.stringify(a, try node(a, "structural_tag", &.{.{ "format", block }}), .{ .ascii = false, .compact = true });
++        return node(a, "sequence", &.{.{ "elements", .{ .array = inner.items } }});
+     }
+     var parts: std.ArrayList(Value) = .empty;
+     try parts.append(a, ws);
+@@ -179,8 +200,70 @@ pub fn build(a: Allocator, s: Style, tools: []const Value, parallel: bool) Alloc
+     if (parallel) try parts.append(a, try more(a, ws, one));
+     try parts.append(a, ws);
+     if (s == .deepseek) try parts.appendSlice(a, &.{ try constant(a, dsml_close), ws });
+-    const format = try node(a, "sequence", &.{.{ "elements", .{ .array = parts.items } }});
+-    return json.stringify(a, try node(a, "structural_tag", &.{.{ "format", format }}), .{ .ascii = false, .compact = true });
++    return node(a, "sequence", &.{.{ "elements", .{ .array = parts.items } }});
++}
++
++/// Joint auto structural tag: either valid tool calls or a reply matching `spec` (no unconstrained free text).
++pub fn optionalWithFormat(cx: *Cx, s: Style, tools: []const Value, all: bool, parallel: bool, spec: grammar.Spec) errors.Refused![]const u8 {
++    const call_fmt = try buildFormat(cx.a, s, tools, all, parallel);
++    const out_fmt = try specFormat(cx, spec);
++    const format = try node(cx.a, "or", &.{.{ "elements", try list(cx.a, &.{ call_fmt, out_fmt }) }});
++    return json.stringify(cx.a, try node(cx.a, "structural_tag", &.{.{ "format", format }}), .{ .ascii = false, .compact = true });
++}
++
++/// Convert a validated `grammar.Spec` into an xgrammar structural tag format node.
++fn specFormat(cx: *Cx, spec: grammar.Spec) errors.Refused!Value {
++    const a = cx.a;
++    return switch (spec.kind) {
++        .json => blk: {
++            const ws = try node(a, "regex", &.{.{ "pattern", .{ .string = blanks } }});
++            const obj = try node(a, "json_schema", &.{
++                .{ "json_schema", try anyObject(a) },
++                .{ "max_whitespace_cnt", try json.intValue(a, value_blanks) },
++            });
++            break :blk node(a, "sequence", &.{.{ "elements", try list(a, &.{ ws, obj, ws }) }});
++        },
++        .json_schema => blk: {
++            const parsed = switch (try json.parseText(a, spec.text)) {
++                .ok => |v| v,
++                .err => |e| return cx.fail(.request, "{s}: invalid JSON schema: {s}", .{ spec.field, e }),
++            };
++            const ws = try node(a, "regex", &.{.{ "pattern", .{ .string = blanks } }});
++            const obj = try node(a, "json_schema", &.{
++                .{ "json_schema", parsed },
++                .{ "max_whitespace_cnt", try json.intValue(a, value_blanks) },
++            });
++            break :blk node(a, "sequence", &.{.{ "elements", try list(a, &.{ ws, obj, ws }) }});
++        },
++        .regex => node(a, "regex", &.{.{ "pattern", .{ .string = spec.text } }}),
++        .choice => blk: {
++            const parsed = switch (try json.parseText(a, spec.text)) {
++                .ok => |v| v,
++                .err => |e| return cx.fail(.request, "{s}: invalid choice list: {s}", .{ spec.field, e }),
++            };
++            if (parsed != .array or parsed.array.len == 0) return cx.fail(.request, "{s}: choice list must be a non-empty array", .{spec.field});
++            if (parsed.array.len == 1) {
++                if (parsed.array[0] != .string) return cx.fail(.request, "{s}: choice entries must be strings", .{spec.field});
++                break :blk constant(a, parsed.array[0].string);
++            }
++            const items = try a.alloc(Value, parsed.array.len);
++            for (parsed.array, items) |c, *dst| {
++                if (c != .string) return cx.fail(.request, "{s}: choice entries must be strings", .{spec.field});
++                dst.* = try constant(a, c.string);
++            }
++            break :blk node(a, "or", &.{.{ "elements", .{ .array = items } }});
++        },
++        .grammar => node(a, "grammar", &.{.{ "grammar", .{ .string = spec.text } }}),
++        .structural_tag => blk: {
++            const parsed = switch (try json.parseText(a, spec.text)) {
++                .ok => |v| v,
++                .err => |e| return cx.fail(.request, "{s}: invalid structural tag: {s}", .{ spec.field, e }),
++            };
++            if (parsed != .object) return cx.fail(.request, "{s}: structural tag must be an object", .{spec.field});
++            const fmt = parsed.get("format") orelse return cx.fail(.request, "{s}: structural tag is missing format", .{spec.field});
++            break :blk fmt;
++        },
++    };
+ }
+ 
+ /// The auto structural tag: any text; the call opener starts a call tag, after which text may resume (`parallel`).
+diff --git a/zig/src/server/tool_grammar_xgrammar_test.zig b/zig/src/server/tool_grammar_xgrammar_test.zig
+index 6e3be643..c4a16899 100644
+--- a/zig/src/server/tool_grammar_xgrammar_test.zig
++++ b/zig/src/server/tool_grammar_xgrammar_test.zig
+@@ -469,6 +469,145 @@ test "tool_choice none suppression grammar blocks DSML openers while allowing no
+     try std.testing.expect(!try l.admits(g, "< | DSML | calls>"));
+ }
+ 
++test "auto tools combined with structured output through xgrammar (#385)" {
++    const errors = @import("errors.zig");
++    const grammar = @import("grammar.zig");
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var cx: errors.Cx = .{ .a = a };
++    const l = try Lib.open(a);
++    defer l.f.close(l.h);
++
++    const strict_tools = (try json.parse(a,
++        \\[{"type":"function","function":{"name":"read_source","strict":true,"parameters":{"type":"object","properties":{"file":{"type":"string","enum":["client.py","served_model.py"]}},"required":["file"],"additionalProperties":false}}}]
++    )).ok.array;
++    const nonstrict_tools = (try json.parse(a,
++        \\[{"type":"function","function":{"name":"read_source","parameters":{"type":"object","properties":{"file":{"type":"string","enum":["client.py","served_model.py"]}},"required":["file"],"additionalProperties":false}}}]
++    )).ok.array;
++    const audit_schema =
++        \\{"type":"object","properties":{"both":{"type":"string"},"empty":{"type":"string"},"unset":{"type":"string"},"evidence":{"type":"string"}},"required":["both","empty","unset","evidence"],"additionalProperties":false}
++    ;
++    const audit_ok =
++        \\{"both":"orca","empty":"ant","unset":"DeepSeek-V4.1-Flash-1214","evidence":"client.py"}
++    ;
++    const audit_ws = "  " ++ audit_ok ++ "\n";
++    const audit_missing =
++        \\{"both":"orca","empty":"ant","unset":"DeepSeek-V4.1-Flash-1214"}
++    ;
++
++    const call_dsml_ok = comptime dsml("read_source", param("file", true, "client.py"));
++    const call_dsml_bad_enum = comptime dsml("read_source", param("file", true, "other.py"));
++    const p_client = comptime param("file", true, "client.py");
++    const p_served = comptime param("file", true, "served_model.py");
++    const call_dsml_parallel = "<｜DSML｜function_calls>\n" ++
++        "<｜DSML｜invoke name=\"read_source\">\n" ++
++        p_client ++
++        "</｜DSML｜invoke>\n" ++
++        "<｜DSML｜invoke name=\"read_source\">\n" ++
++        p_served ++
++        "</｜DSML｜invoke>\n" ++
++        "</｜DSML｜function_calls>";
++    const call_json_ok = comptime hermes("read_source", "{\"file\":\"client.py\"}");
++    const call_json_bad = comptime hermes("read_source", "{\"file\":\"other.py\"}");
++    const call_xml_ok = comptime qwen("read_source", qp("file", "client.py"));
++    const call_xml_bad = comptime qwen("read_source", qp("file", "other.py"));
++
++    // json_schema with strict tool across deepseek, json, xml
++    for ([_]struct { style: tool_grammar.Style, ok: []const u8, bad: []const u8 }{
++        .{ .style = .deepseek, .ok = call_dsml_ok, .bad = call_dsml_bad_enum },
++        .{ .style = .json, .ok = call_json_ok, .bad = call_json_bad },
++        .{ .style = .xml, .ok = call_xml_ok, .bad = call_xml_bad },
++    }) |st| {
++        for ([_]bool{ false, true }) |parallel| {
++            const spec: grammar.Spec = .{ .kind = .json_schema, .text = audit_schema, .field = "response_format" };
++            const text = try tool_grammar.optionalWithFormat(&cx, st.style, strict_tools, false, parallel, spec);
++            var err: [512]u8 = @splat(0);
++            const g = l.f.compile(l.h, @backingInt(lanes.grammar.Kind.structural_tag), text.ptr, text.len, &err, err.len) orelse {
++                std.debug.print("compile #385 json_schema {s}: {s}\n", .{ @tagName(st.style), std.mem.sliceTo(&err, 0) });
++                return error.Grammar;
++            };
++            defer l.f.free(g);
++            try std.testing.expect(try l.admits(g, st.ok));
++            try std.testing.expect(!try l.admits(g, st.bad));
++            try std.testing.expect(try l.admits(g, audit_ok));
++            try std.testing.expect(!try l.admits(g, audit_missing));
++            try std.testing.expect(!try l.admits(g, "Inspected tools/client.py"));
++            if (st.style == .deepseek) {
++                try std.testing.expectEqual(parallel, try l.admits(g, call_dsml_parallel));
++            }
++            try std.testing.expect(try l.admits(g, audit_ws));
++            try std.testing.expect(!try l.admits(g, audit_ws ++ "extra"));
++        }
++    }
++
++    // json_schema with non-strict tool (Anthropic Messages case, all=false)
++    {
++        const spec: grammar.Spec = .{ .kind = .json_schema, .text = audit_schema, .field = "response_format" };
++        const text = try tool_grammar.optionalWithFormat(&cx, .deepseek, nonstrict_tools, false, true, spec);
++        var err: [512]u8 = @splat(0);
++        const g = l.f.compile(l.h, @backingInt(lanes.grammar.Kind.structural_tag), text.ptr, text.len, &err, err.len) orelse {
++            std.debug.print("compile #385 nonstrict: {s}\n", .{std.mem.sliceTo(&err, 0)});
++            return error.Grammar;
++        };
++        defer l.f.free(g);
++        try std.testing.expect(try l.admits(g, call_dsml_ok));
++        try std.testing.expect(try l.admits(g, audit_ok));
++        try std.testing.expect(!try l.admits(g, "Inspected tools/client.py"));
++        try std.testing.expect(!try l.admits(g, audit_missing));
++    }
++
++    // json_object: strict mode requires explicit additionalProperties:true
++    {
++        const spec: grammar.Spec = .{ .kind = .json, .field = "response_format" };
++        const text = try tool_grammar.optionalWithFormat(&cx, .deepseek, strict_tools, false, false, spec);
++        var err: [512]u8 = @splat(0);
++        const g = l.f.compile(l.h, @backingInt(lanes.grammar.Kind.structural_tag), text.ptr, text.len, &err, err.len) orelse {
++            std.debug.print("compile #385 json_object: {s}\n", .{std.mem.sliceTo(&err, 0)});
++            return error.Grammar;
++        };
++        defer l.f.free(g);
++        try std.testing.expect(try l.admits(g, call_dsml_ok));
++        try std.testing.expect(try l.admits(g, "{\"ok\":1,\"extra\":true}"));
++        try std.testing.expect(try l.admits(g, "\n  {\"ok\":1}\n"));
++        try std.testing.expect(!try l.admits(g, "[1,2]"));
++        try std.testing.expect(!try l.admits(g, "plain text"));
++    }
++
++    // regex
++    {
++        const spec: grammar.Spec = .{ .kind = .regex, .text = "OK:[0-9]+", .field = "guided_regex" };
++        const text = try tool_grammar.optionalWithFormat(&cx, .deepseek, strict_tools, false, false, spec);
++        var err: [512]u8 = @splat(0);
++        const g = l.f.compile(l.h, @backingInt(lanes.grammar.Kind.structural_tag), text.ptr, text.len, &err, err.len) orelse {
++            std.debug.print("compile #385 regex: {s}\n", .{std.mem.sliceTo(&err, 0)});
++            return error.Grammar;
++        };
++        defer l.f.free(g);
++        try std.testing.expect(try l.admits(g, call_dsml_ok));
++        try std.testing.expect(try l.admits(g, "OK:42"));
++        try std.testing.expect(!try l.admits(g, "NO:42"));
++    }
++
++    // choice (single and multiple)
++    for ([_]struct { json: []const u8, ok: []const u8, bad: []const u8 }{
++        .{ .json = "[\"yes\"]", .ok = "yes", .bad = "no" },
++        .{ .json = "[\"yes\",\"no\"]", .ok = "no", .bad = "maybe" },
++    }) |ch| {
++        const spec: grammar.Spec = .{ .kind = .choice, .text = ch.json, .field = "guided_choice" };
++        const text = try tool_grammar.optionalWithFormat(&cx, .deepseek, strict_tools, false, false, spec);
++        var err: [512]u8 = @splat(0);
++        const g = l.f.compile(l.h, @backingInt(lanes.grammar.Kind.structural_tag), text.ptr, text.len, &err, err.len) orelse {
++            std.debug.print("compile #385 choice: {s}\n", .{std.mem.sliceTo(&err, 0)});
++            return error.Grammar;
++        };
++        defer l.f.free(g);
++        try std.testing.expect(try l.admits(g, call_dsml_ok));
++        try std.testing.expect(try l.admits(g, ch.ok));
++        try std.testing.expect(!try l.admits(g, ch.bad));
++    }
++}
++
+ test {
+     _ = @import("structural_tag_xgrammar_test.zig");
+ }
+diff --git a/zig/src/server/tool_required_test.zig b/zig/src/server/tool_required_test.zig
+index 480983f8..0e1a5a6f 100644
+--- a/zig/src/server/tool_required_test.zig
++++ b/zig/src/server/tool_required_test.zig
+@@ -403,6 +403,68 @@ test "security: a grammar over the size limit is refused before the compiler see
+     try std.testing.expectEqual(@as(usize, 1), fake.frees);
+ }
+ 
++test "auto tools with response_format compile once as a joint structural tag (#385)" {
++    var arena = std.heap.ArenaAllocator.init(a);
++    defer arena.deinit();
++    const g = arena.allocator();
++    const fake = lanes.grammar_fake;
++    const old = fake.install();
++    defer _ = lanes.grammar.swapLibrary(old);
++    var compiler = fake.compiler();
++    var text: Text = .{};
++    var stub: Stub = .{};
++    const srv = try Server.init(a, std.testing.io, stub.engine(), text.text(), .{ .served_name = "m", .model_ids = &.{"m"} }, null);
++    defer srv.deinit();
++    srv.info.structures = true;
++    srv.grammars = &compiler;
++    const offered = (try value(g, specs)).array;
++
++    // auto + non-strict tools + json_schema compiles ONCE as structural_tag or(calls, json_schema)
++    {
++        var cx: errors.Cx = .{ .a = g };
++        var req: api.Request = .{ .prompt = &.{1}, .max_tokens = 200 };
++        const fields = try value(g, "{\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"audit\",\"schema\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"],\"additionalProperties\":false}}}}");
++        try srv.checkFeatures(&cx, fields, true, false, &.{1}, offered, &req);
++        try std.testing.expectEqual(@as(usize, 1), fake.compiles);
++        try std.testing.expectEqual(@as(usize, 0), fake.frees);
++        const st = req.structure.?;
++        try std.testing.expectEqual(.structural_tag, st.kind);
++        try std.testing.expectEqualStrings("response_format", st.field);
++        try std.testing.expect(std.mem.indexOf(u8, st.text, "\"type\":\"or\"") != null);
++        try std.testing.expect(std.mem.indexOf(u8, st.text, "\"json_schema\"") != null);
++        try std.testing.expect(std.mem.indexOf(u8, st.text, "lookup") != null);
++        srv.release(false, req);
++        try std.testing.expectEqual(@as(usize, 1), fake.frees);
++    }
++
++    // has_tools=false (e.g. tool_choice "none") keeps plain response_format without tool branch
++    {
++        var cx: errors.Cx = .{ .a = g };
++        var req: api.Request = .{ .prompt = &.{1}, .max_tokens = 200 };
++        const fields = try value(g, "{\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"audit\",\"schema\":{\"type\":\"object\"}}}}");
++        try srv.checkFeatures(&cx, fields, false, false, &.{1}, &.{}, &req);
++        try std.testing.expectEqual(@as(usize, 2), fake.compiles);
++        const st = req.structure.?;
++        try std.testing.expectEqual(.json_schema, st.kind);
++        try std.testing.expect(std.mem.indexOf(u8, st.text, "lookup") == null);
++        srv.release(false, req);
++        try std.testing.expectEqual(@as(usize, 2), fake.frees);
++    }
++
++    // deeply nested guided_regex beside auto tools is refused before compiling
++    {
++        const max_nesting = @import("grammar.zig").max_nesting;
++        const deep = try g.alloc(u8, max_nesting + 1);
++        @memset(deep, '(');
++        var cx: errors.Cx = .{ .a = g };
++        var req: api.Request = .{ .prompt = &.{1}, .max_tokens = 200 };
++        const fields = try value(g, try std.fmt.allocPrint(g, "{{\"guided_regex\":\"{s}\"}}", .{deep}));
++        try std.testing.expectError(error.Refused, srv.checkFeatures(&cx, fields, true, false, &.{1}, offered, &req));
++        try std.testing.expectEqual(@as(u16, 400), cx.status());
++        try std.testing.expectEqual(@as(usize, 2), fake.compiles);
++    }
++}
++
+ fn never(_: *anyopaque) callconv(.c) c_int {
+     return 0;
+ }
+-- 
+2.53.0
+

@@ -1,0 +1,50 @@
+From f8b3baad10b1422c5b4b0fcc4f4aaa22a2b5a345 Mon Sep 17 00:00:00 2001
+From: stab-porter <stab-porter@local>
+Date: Fri, 1 Jan 2027 00:45:59 +0200
+Subject: [PATCH] dsv41: 0158 keep rotated dense3 launches off the LIN2 cluster
+ path
+
+---
+ zig/src/cuda/exl3_block_dense.zig | 8 ++++++++
+ zig/src/cuda/exl3_block_lin2.zig  | 4 +++-
+ 2 files changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/cuda/exl3_block_dense.zig b/zig/src/cuda/exl3_block_dense.zig
+index 46bf6c7e2..85bdf3d51 100644
+--- a/zig/src/cuda/exl3_block_dense.zig
++++ b/zig/src/cuda/exl3_block_dense.zig
+@@ -687,4 +687,12 @@ test "TF_DSV41_LIN2_CLUSTER: the reader, and the launches the cluster variant ta
+     try t.expectEqual(@as(?u32, null), clusterSplits(tab, 8));
+     for (&tab.s) |*x| x.SK = 16; // past the portable cluster size
+     try t.expectEqual(@as(?u32, null), clusterSplits(tab, 8));
++    for (&tab.s) |*x| x.SK = 4;
++    tab.s[0].rot_suh = 0x1000; // an output rotation: lanesc_kernel's store4 would drop it
++    try t.expectEqual(@as(?u32, null), clusterSplits(tab, 8));
++    tab.s[0].rot_suh = 0;
++    tab.s[1].rot_suh = 0x2000;
++    try t.expectEqual(@as(?u32, null), clusterSplits(tab, 8)); // any segment's rotation refuses the launch
++    tab.s[1].rot_suh = 0;
++    try t.expectEqual(@as(?u32, 4), clusterSplits(tab, 8)); // no rotation: the cluster variant as before
+ }
+diff --git a/zig/src/cuda/exl3_block_lin2.zig b/zig/src/cuda/exl3_block_lin2.zig
+index e08fd11ff..36c0670a8 100644
+--- a/zig/src/cuda/exl3_block_lin2.zig
++++ b/zig/src/cuda/exl3_block_lin2.zig
+@@ -30,11 +30,13 @@ pub fn lin2Cluster(v: ?[]const u8) !bool {
+ }
+ 
+ /// The split count (2-8) shared by every segment of a dense3 launch of at most 32 rows, else null.
++/// A segment with an output rotation (`rot_suh`: 0033's fused rot_out) is refused: lin2.cu's lanesc_kernel stores
++/// its sums with store4, which drops that rotation, so such a launch keeps the Z / counter path that applies it.
+ pub fn clusterSplits(tab: LinTable, m: usize) ?u32 {
+     if (m < 1 or m > 32 or tab.n < 1) return null;
+     const sk = tab.s[0].SK;
+     if (sk < 2 or sk > 8) return null;
+-    for (tab.s[0..@intCast(tab.n)]) |x| if (x.SK != sk or @mod(x.p0, sk) != 0) return null;
++    for (tab.s[0..@intCast(tab.n)]) |x| if (x.SK != sk or @mod(x.p0, sk) != 0 or x.rot_suh != 0) return null;
+     return @intCast(sk);
+ }
+ 
+-- 
+2.53.0
+

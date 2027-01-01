@@ -7,18 +7,57 @@
 # Local EXL3 (mul1) checkpoint path on this Spark (auto-selected from DERISKED; auto-downloaded if missing unless AUTO_DOWNLOAD=0).
 # MODEL_DIR=$HOME/models/hf/DeepSeek-V4.1-Flash-1214-One-DGX-Spark
 # AUTO_DOWNLOAD=1
+# Opt-in prepared-only boot (after an initial PREPARED_ONLY=0 boot builds prepared images + manifest.json):
+# PREPARED_ONLY=0                # 1 boots from verified /prepared images without raw checkpoint shards
+# PREPARED_KEY=                  # optional 64-hex key selector when PREPARED_DIR holds multiple prepared keys
+# PREPARED_READERS=4             # multi-reader direct-IO prepared loader threads (1, 2, 4, 8, 16; default 1)
 
-# Context & KV pool (TP=1 defaults: 1M native context, 1M shared 5-bit MLA KV pool, 4 slots).
+# Context & KV pool (TP=1 defaults: 1M native context, 1M shared FP8 MLA KV pool ~1.75 GiB, 4 slots).
 # CONTEXT=1048576
 # POOL_TOKENS=1048576
+# KV_FP4=0                       # opt-in 1: 4-bit E2M1 MLA compressed KV (1,290 B/tok vs 1,790 B/tok FP8; SWA stays FP8; ~1.26 GiB at 1M)
 # FLOOR_GIB=3.5
 # FLOOR_HARD_GIB=1.5
 # SERVE_DIP_GIB=1.0
 # MEMGUARD_GIB=1.5
 
+# Zero-rebuild host/GPU memory reclaim defaults (all enabled by default; set 0 to opt out):
+# ENGINE_MALLOC_TUNING=1         # glibc MALLOC_ARENA_MAX=2 / 128 KiB thresholds (~1.0-1.4 GiB host RAM reclaimed)
+# STREAM_LAZY=1                  # allocate stream top-k scratch only while streaming prefills run
+# DROP_CACHES=auto               # pre-launch page-cache flush (auto: best-effort, 1: warn if sudo unavailable, 0: skip)
+
+# Optional default sampling, reasoning budget, and tool-calling knobs (unset / 0 keep engine defaults):
+# THINKING_BUDGET_LOW=0          # per-effort reasoning token cap for reasoning_effort=low (0 = disabled)
+# THINKING_BUDGET_MEDIUM=0       # per-effort reasoning token cap for reasoning_effort=medium (0 = disabled)
+# LOOP_GUARD=0                   # 1: force </think> on verbatim reasoning loops
+# LOOP_GUARD_STOP=0              # 1: stop request immediately on reasoning loop
+# TOOL_GRAMMAR=0                 # 1: pass TENSORFOLD_TOOL_GRAMMAR=1 for tool_choice="auto" grammar enforcement
+# TOOL_NONE_GRAMMAR=0            # 1: pass TENSORFOLD_TOOL_NONE_GRAMMAR=1 to suppress DSML during decode under tool_choice="none"
+# TOOL_NAME_ALIAS=0              # 1: pass TENSORFOLD_TOOL_NAME_ALIAS=1 to map unambiguous unoffered DSML tool names
+# TEMPERATURE=                   # optional default --temperature (e.g. 0.6; unset = engine default 1.0)
+# TOP_P=                         # optional default --top-p in (0, 1] (e.g. 0.95)
+# TOP_K=                         # optional default --top-k >= 0 (e.g. 20; 0 disables)
+# MIN_P=                         # optional default --min-p in [0, 1] (e.g. 0.05)
+
 # Prefix KV cache / sessions across all live slots (default: on when SESSIONS=1).
 # SESSIONS=1
 # SESSION_SLOTS=1
+# SESSION_DISK=1                 # 0: RAM-only sessions (omits TF_DSV41_SESSION_DISK and /sessions mount)
+# SESSION_ASYNC=1                # 1 (engine default): background NVMe session writes with restore priority; 0: synchronous
+# SESSION_DISK_FLOOR_GIB=8       # free disk space (GiB) session store leaves untouched (0 disables check)
+# PREFILL_OWE_ALONE=0            # 0 (default): solo prefill pieces owe no debt to later joiners
+# PREFILL_OLDEST_PCT=0           # optional % (0..100) of prefill round reserved for oldest admitted prompt
+
+# Opt-in decode, prefill, and async Engram tuning knobs (unset / 0 keep R1-R6 defaults):
+# ENGRAM_ASYNC=0                 # 1: persistent parked multi-lane io_uring Engram worker pool
+# ENGRAM_IO_LANES=2              # async Engram io_uring lanes (1..8)
+# ENGRAM_IO_DEPTH=1024           # async Engram io_uring queue depth (128..4096 power of 2)
+# PREFILL_FAST=0                 # 1: bit-exact CUDA streaming index top-k (PF_IX=1); 2: adds opt-in PF_TOPP=0.85 prefill pruning
+# CED_FOLD=0                     # 1: length-guarded 128-row CED first-token fold
+# DS_COMPACT_ADAPT=0             # 1: adaptive J=2/J=3 DSpark compaction
+# Q_DECAY=0                      # 1: stale q_ema relaxation for C=1 decode
+# DRAFT_TEMP_FLOOR=0.70          # optional regime-aware draft temperature floor
+# COPY_MAX_ROWS=48               # copy-drafting window cap (16|32|48|64; clamped to ROWS_CAP)
 
 # Vision (TP=1 defaults to native embedded CUDA Vision: VISION=1, VISION_NATIVE=1, 0 MiB idle, no sidecar).
 # Supports up to 50 images/request and 40,000 visual tokens (<=1,024 tokens/image).
@@ -41,6 +80,9 @@
 # ATTIC_KEY_FILE=/etc/spark-attic/key
 # ATTIC_MIB=2044
 
-# Optional: Hugging Face cache / token (used by prepare.sh to download 1214 Engram shards 47 & 48).
+# Optional: Hugging Face cache / token (used by prepare-tp1.sh to download 1214 Engram shards 47 & 48).
 # HF_CACHE=$HOME/.cache/huggingface
 # HF_TOKEN=hf_...
+
+# Optional: native build parallelism for zig/Dockerfile (default 4; lower to 1 on a serving host).
+# BUILD_JOBS=4

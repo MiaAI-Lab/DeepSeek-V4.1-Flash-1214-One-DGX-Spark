@@ -1,0 +1,1388 @@
+From 77c37f7e2363e1fd1de998014b217368182b86ae Mon Sep 17 00:00:00 2001
+From: stab-porter <stab-porter@local>
+Date: Fri, 1 Jan 2027 00:43:36 +0200
+Subject: [PATCH] sessions: 0154 full disk costs cache not request and async
+ background NVMe writes with selective waits
+
+---
+ docs/environment-names.md                     |   2 +
+ docs/environment.md                           |   2 +
+ .../deepseek_v41/env_startup_test.zig         |   5 +-
+ .../deepseek_v41/env_validate_test.zig        |   4 +-
+ zig/src/families/deepseek_v41/kv/sess.zig     |   6 +-
+ .../deepseek_v41/request_admission_test.zig   |  59 ++++
+ .../families/deepseek_v41/sessions_gpu.zig    |  34 +-
+ zig/src/platform/environment_deepseek.zig     |   1 +
+ .../platform/environment_deepseek_test.zig    |   1 +
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ zig/src/sessions/disk.zig                     |  28 +-
+ zig/src/sessions/jobs.zig                     |  85 ++++-
+ zig/src/sessions/park_failure_test.zig        | 283 ++++++++++++++++
+ zig/src/sessions/sessions.zig                 |   1 +
+ zig/src/sessions/store.zig                    | 132 +++++++-
+ zig/src/sessions/store_test.zig               | 307 ++++++++++++++++++
+ 16 files changed, 921 insertions(+), 30 deletions(-)
+ create mode 100644 zig/src/sessions/park_failure_test.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 0ac8b4224..98fadbc7f 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -548,8 +548,10 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_SCHEMA_PROMPT` | release, tool, test | other |
+ | `TF_DSV41_SERVE_DIP_GIB` | tool, test | other |
+ | `TF_DSV41_SESSIONS` | tool, test | other |
++| `TF_DSV41_SESSION_ASYNC` | tool, test | other |
+ | `TF_DSV41_SESSION_DELTA` | tool, test | other |
+ | `TF_DSV41_SESSION_DISK` | tool, test | writes-content |
++| `TF_DSV41_SESSION_DISK_FLOOR_GIB` | tool, test | other |
+ | `TF_DSV41_SESSION_DISK_GIB` | tool, test | other |
+ | `TF_DSV41_SESSION_DISK_MIN` | tool, test | other |
+ | `TF_DSV41_SESSION_RAM_MIB` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 9309261f4..61e00192a 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -635,9 +635,11 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_SESSION_RAM_MIB` | a whole count 0..18446744073709551615 (default existing budget) |
+ | `TF_DSV41_SESSION_STAGING_MIB` | a whole session staging MiB count from 0 to 4294967295 (unset: 128; blank refused) |
+ | `TF_DSV41_SESSION_DISK_GIB` | a finite number from 0 to 17179869183 (default existing budget) |
++| `TF_DSV41_SESSION_DISK_FLOOR_GIB` | a finite number from 0 to 17179869183: free space kept on the session disk (default 8; 0 checks nothing) |
+ | `TF_DSV41_SESSION_RESIDENT_GIB` | a finite nonnegative idle-resident byte budget in GiB up to 17179869183 (unset: unlimited; 0: none idle; blank refused) |
+ | `TF_SESSIONS_DISK_URING` | 0 or 1 (0 keeps the sequential chunk preads; unset or blank: batched reads on one io_uring) |
+ | `TF_DSV41_ENGRAM_WARM` | 0 or 1 |
++| `TF_DSV41_SESSION_ASYNC` | 0 or 1 (1 writes saved sessions to NVMe in the background, 0 while the evicting request waits; unset or blank: 1) |
+ | `TF_DSV41_STALL_EXIT_S` | whole watchdog seconds from 0 to 18446744073 (unset: no stall watchdog; blank refused) |
+ | `TF_DSV41_GM_GU2` | 0 or 1 |
+ | `TF_DSV41_PF_4K` | 0 or 1 |
+diff --git a/zig/src/families/deepseek_v41/env_startup_test.zig b/zig/src/families/deepseek_v41/env_startup_test.zig
+index 982963f7b..75d4b765c 100644
+--- a/zig/src/families/deepseek_v41/env_startup_test.zig
++++ b/zig/src/families/deepseek_v41/env_startup_test.zig
+@@ -109,16 +109,17 @@ test "DeepSeek strict env: lookup and session readers preserve exact-empty defau
+         try t.expectError(error.InvalidEnvironment, lookup.Settings.fromEnv());
+     }
+     const sg = @import("sessions_gpu.zig");
+-    for ([_][:0]const u8{ "TF_DSV41_SESSION_DISK_GIB", "TF_DSV41_SESSION_DISK_MIN", "TF_DSV41_SESSION_RAM_MIB" }) |name| {
++    for ([_][:0]const u8{ "TF_DSV41_SESSION_DISK_GIB", "TF_DSV41_SESSION_DISK_FLOOR_GIB", "TF_DSV41_SESSION_DISK_MIN", "TF_DSV41_SESSION_RAM_MIB" }) |name| {
+         try t.expectEqual(@as(c_int, 0), env.setenv(name, "", 1));
+         defer _ = env.unsetenv(name);
+         const got = try sg.optionsFromEnv();
+         const defaults: sg.Options = .{};
+         try t.expectEqual(defaults.disk_budget, got.disk_budget);
++        try t.expectEqual(defaults.disk_floor, got.disk_floor);
+         try t.expectEqual(defaults.disk_min_tokens, got.disk_min_tokens);
+         try t.expectEqual(defaults.ram_bytes, got.ram_bytes);
+     }
+-    for ([_][:0]const u8{ "TF_DSV41_SESSION_DISK_GIB", "TF_DSV41_SESSION_DISK_MIN", "TF_DSV41_SESSION_RAM_MIB" }) |name| {
++    for ([_][:0]const u8{ "TF_DSV41_SESSION_DISK_GIB", "TF_DSV41_SESSION_DISK_FLOOR_GIB", "TF_DSV41_SESSION_DISK_MIN", "TF_DSV41_SESSION_RAM_MIB" }) |name| {
+         try t.expectEqual(@as(c_int, 0), env.setenv(name, " ", 1));
+         defer _ = env.unsetenv(name);
+         try t.expectError(error.InvalidEnvironment, sg.optionsFromEnv());
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 758b7d5e4..5b2954b06 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 138, 82, 45, 58 }, counts);
++    try t.expectEqual([4]usize{ 139, 82, 46, 58 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+@@ -208,7 +208,7 @@ test "DeepSeek strict env: the split registry admits lane allocation once and de
+ }
+ 
+ test "DeepSeek strict env: exact-empty readers reject nonempty whitespace but retain their defaults" {
+-    for ([_][:0]const u8{ "TF_DSV41_LOOKUP_MIN", "TF_DSV41_MAX_ROWS", "TF_DSV41_SESSION_DISK_GIB", "TF_DSV41_SESSION_DISK_MIN", "TF_DSV41_SESSION_RAM_MIB" }) |name| {
++    for ([_][:0]const u8{ "TF_DSV41_LOOKUP_MIN", "TF_DSV41_MAX_ROWS", "TF_DSV41_SESSION_DISK_GIB", "TF_DSV41_SESSION_DISK_FLOOR_GIB", "TF_DSV41_SESSION_DISK_MIN", "TF_DSV41_SESSION_RAM_MIB" }) |name| {
+         try t.expectEqual(@as(?u64, null), try e.parse(name, null));
+         try check(name, "", true);
+         for ([_][]const u8{ " ", "\t", " \t\r\n" }) |raw| try check(name, raw, false);
+diff --git a/zig/src/families/deepseek_v41/kv/sess.zig b/zig/src/families/deepseek_v41/kv/sess.zig
+index f005bfb4c..3706021df 100644
+--- a/zig/src/families/deepseek_v41/kv/sess.zig
++++ b/zig/src/families/deepseek_v41/kv/sess.zig
+@@ -17,15 +17,15 @@ pub fn admit(store: *sessions.Store, hit: ?sessions.store.Hit, prompt: u64, max_
+     const pool = store.pool;
+     const need = pool.needPages(prompt, max_new, capacity, slack);
+     if (need > pool.npages) return error.RequestTooLarge;
+-    // a RAM hit's full pages are shared, not new
+-    const shared: u32 = if (hit) |h| (if (h.ram) @intCast(h.pos / pool.page) else 0) else 0;
++    // a RAM hit's full pages are shared, not new; one on its way to NVMe may have left RAM by the time it is restored
++    const shared: u32 = if (hit) |h| (if (h.ram and store.entry(h.id).extra.job == null) @intCast(h.pos / pool.page) else 0) else 0;
+     const want = need - @min(need, shared) + extra;
+     if (pool.available() >= want) return .{ .need = need, .want = want };
+     if (try store.planSpill(want, held, spills)) return .{ .need = need, .want = want };
+     // A non-page-aligned RAM hit owns one partial tail page (`ceil` vs `floor` shared). When `need` fills the
+     // pool, keeping `hit` pinned in RAM leaves `want - 1` free pages and deadlocks forever; allow admitting by
+     // spilling any other holders of that tail page so restore can adopt it in place and drop `hit` from RAM.
+-    if (extra == 0) if (hit) |h| if (h.ram and h.pos % pool.page != 0) {
++    if (extra == 0) if (hit) |h| if (h.ram and store.entry(h.id).extra.job == null and h.pos % pool.page != 0) {
+         var held_count: usize = 0;
+         for (held) |id| if (id == h.id) {
+             held_count += 1;
+diff --git a/zig/src/families/deepseek_v41/request_admission_test.zig b/zig/src/families/deepseek_v41/request_admission_test.zig
+index 69f935882..942e6e32e 100644
+--- a/zig/src/families/deepseek_v41/request_admission_test.zig
++++ b/zig/src/families/deepseek_v41/request_admission_test.zig
+@@ -223,3 +223,62 @@ test "pool growth: non-page-aligned RAM hit reclaims partial tail page instead o
+     _ = try slot.releaseAll();
+     try t.expectEqual(@as(u32, 1024), pool.available());
+ }
++
++test "a resume from an entry on its way to NVMe is admitted with pages of its own" {
++    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
++    const a = t.allocator;
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
++    defer a.free(root);
++    const Blank = struct {
++        var here: u8 = 0;
++        fn bytes(_: *anyopaque) u64 {
++            return 1;
++        }
++        fn blobs(_: *anyopaque, g: std.mem.Allocator) ![]sessions.disk.Blob {
++            return g.alloc(sessions.disk.Blob, 0);
++        }
++        fn release(_: *anyopaque) void {}
++        fn value() sessions.store.Bounded {
++            return .{ .ptr = &here, .logical_bytes = 1, .vtable = &.{ .nbytes = bytes, .blobs = blobs, .release = release } };
++        }
++    };
++    var pool = try sessions.Pool.init(a, .{ .families = &fams, .page = 16 }, 512, 1, 0);
++    defer pool.deinit();
++    var host = try sessions.HostPool.init(a, &pool);
++    defer host.deinit();
++    const disk = try sessions.disk.Disk.open(a, t.io, .{ .root = root, .compat = @splat(3), .rank = 0, .world = 1, .chunk = 64 << 10, .staging = 2, .lanes = 1, .min_tokens = 1 });
++    defer disk.close();
++    var store = try sessions.Store.init(a, t.io, &pool, host.store(), disk, .{ .ram_bytes = 1, .skip_covered = false, .async_io = true });
++    defer store.deinit();
++    const slot = try pool.newSlot(512);
++    // a chat's turn of 200 tokens, then its next of 300 on the same pages: the first one goes to NVMe
++    var ids: [300]i32 = undefined;
++    for (&ids, 0..) |*x, i| x.* = @intCast(i);
++    try slot.ensure(ids.len);
++    const first = (try store.save(slot, Blank.value(), ids[0..200], 41, 0)).?;
++    const second = (try store.save(slot, Blank.value(), &ids, 41, 0)).?;
++    _ = try slot.releaseAll();
++    try t.expect(store.entry(first).ram and store.entry(first).extra.job != null);
++    try t.expectEqual(@as(u32, 13), pool.available()); // the second turn's 19 pages hold all of the first's 13
++    // another continuation of the first turn: 21 pages, of which 12 would be shared were the entry to stay in RAM
++    var prompt: [201]i32 = undefined;
++    @memcpy(prompt[0..200], ids[0..200]);
++    prompt[200] = 9999;
++    const hit = (try store.find(41, &prompt)).?;
++    try t.expectEqual(first, hit.id);
++    var spills: std.ArrayList(u32) = .empty;
++    defer spills.deinit(a);
++    const plan = try kv.sess.admit(&store, hit, prompt.len, 64, slot.capacity, &.{hit.id}, 0, &spills);
++    try t.expectEqual(plan.need, plan.want);
++    try t.expectEqualSlices(u32, &.{second}, spills.items); // the write in flight frees none: the second turn holds its pages
++    for (spills.items) |id| _ = try store.evict(id);
++    try store.settleAll();
++    try t.expect(!store.entry(first).ram);
++    slot.reserve(plan.need);
++    var got = (try store.settle(try store.beginRestore(hit.id, slot))).?;
++    got.deinit(a);
++    try slot.ensure(prompt.len + 64 + kv.sess.slack); // the whole reservation is there
++    _ = try slot.releaseAll();
++}
+diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
+index d6fcaeb02..a5181bf11 100644
+--- a/zig/src/families/deepseek_v41/sessions_gpu.zig
++++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
+@@ -28,6 +28,8 @@ pub const Options = struct {
+     disk: ?[]const u8 = null,
+     disk_budget: u64 = 64 << 30,
+     disk_min_tokens: u64 = 1024,
++    /// TF_DSV41_SESSION_DISK_FLOOR_GIB (default 8): free space the tier leaves on its filesystem
++    disk_floor: u64 = 8 << 30,
+     /// TF_SESSIONS_DISK_URING (default 1): batched ids reads on one io_uring
+     uring: bool = true,
+     /// TF_DSV41_SESSION_RESIDENT / _RESIDENT_GIB: idle chats and bytes kept in RAM (null: unlimited; 0: none idle)
+@@ -38,6 +40,9 @@ pub const Options = struct {
+     staging_mib: u32 = 128,
+     skip_covered: bool = false,
+     delta: bool = false,
++    /// TF_DSV41_SESSION_ASYNC (default 1): NVMe writes run on the tier thread and no request waits for them, unless it
++    /// needs their pool pages; 0 writes them where the plan evicts
++    async_io: bool = true,
+     /// TF_DSV41_SESSION_SLOTS=1: the store with several live slots too (default off)
+     several: bool = false,
+ };
+@@ -48,7 +53,7 @@ fn flag(name: [:0]const u8) !bool {
+ 
+ /// The store's policy from the family's options: an unset residency stays unlimited, as sessions.Policy reads null.
+ fn policy(o: Options) sessions.store.Policy {
+-    return .{ .ram_bytes = o.ram_bytes, .chats = o.resident, .resident_bytes = o.resident_bytes, .skip_covered = o.skip_covered, .delta = o.delta };
++    return .{ .ram_bytes = o.ram_bytes, .chats = o.resident, .resident_bytes = o.resident_bytes, .skip_covered = o.skip_covered, .delta = o.delta, .async_io = o.async_io };
+ }
+ 
+ test "the default session options keep idle chats unlimited; an explicit 0 keeps none" {
+@@ -66,6 +71,7 @@ pub fn optionsFromEnv() !Options {
+     o.disk = try @import("sys").environment.path("TF_DSV41_SESSION_DISK", @import("sys").environment.Process.get(.{}, "TF_DSV41_SESSION_DISK"));
+     if (try @import("sys").environment.read(?f64, "TF_DSV41_SESSION_DISK_GIB", null)) |v| o.disk_budget = @intFromFloat(v * (1 << 30));
+     o.disk_min_tokens = try @import("sys").environment.read(u64, "TF_DSV41_SESSION_DISK_MIN", o.disk_min_tokens);
++    if (try @import("sys").environment.read(?f64, "TF_DSV41_SESSION_DISK_FLOOR_GIB", null)) |v| o.disk_floor = @intFromFloat(v * (1 << 30));
+     o.uring = try @import("sys").environment.read(bool, "TF_SESSIONS_DISK_URING", o.uring);
+     o.resident = try @import("sys").environment.read(?u32, "TF_DSV41_SESSION_RESIDENT", o.resident);
+     if (try @import("sys").environment.read(?f64, "TF_DSV41_SESSION_RESIDENT_GIB", null)) |v| o.resident_bytes = @intFromFloat(v * (1 << 30));
+@@ -73,6 +79,7 @@ pub fn optionsFromEnv() !Options {
+     o.staging_mib = try @import("sys").environment.read(u32, "TF_DSV41_SESSION_STAGING_MIB", o.staging_mib);
+     o.skip_covered = try flag("TF_DSV41_SESSION_SKIP_COVERED");
+     o.delta = try flag("TF_DSV41_SESSION_DELTA");
++    o.async_io = try @import("sys").environment.read(bool, "TF_DSV41_SESSION_ASYNC", o.async_io);
+     o.several = try flag("TF_DSV41_SESSION_SLOTS");
+     return o;
+ }
+@@ -187,12 +194,16 @@ pub const Sessions = struct {
+             var full: [32]u8 = undefined;
+             h.final(&full);
+             // the staging set (TF_DSV41_SESSION_STAGING_MIB) in 8 MiB chunks: a park's or restore's host transient
+-            s.disk = try sessions.Disk.open(gpa, io, .{ .root = root, .compat = full[0..16].*, .rank = kx.rank, .world = kx.world, .budget = o.disk_budget, .fresh_start = false, .min_tokens = o.disk_min_tokens, .staging = @max(2, o.staging_mib / 8), .chunk = 8 << 20, .uring = o.uring });
++            s.disk = try sessions.Disk.open(gpa, io, .{ .root = root, .compat = full[0..16].*, .rank = kx.rank, .world = kx.world, .budget = o.disk_budget, .floor = o.disk_floor, .fresh_start = false, .min_tokens = o.disk_min_tokens, .staging = @max(2, o.staging_mib / 8), .chunk = 8 << 20, .uring = o.uring });
+         }
+         errdefer if (s.disk) |dd| dd.close();
+         s.store = try Store.init(gpa, io, &kx.pool, kx.dev.store(), s.disk, policy(o));
+         errdefer s.store.deinit();
+-        if (f.comm.world() > 1) s.agreement = try graphs.Agreement.init(f.runner.d, f.comm, f.runner.stream);
++        if (f.comm.world() > 1) {
++            s.agreement = try graphs.Agreement.init(f.runner.d, f.comm, f.runner.stream);
++            const x = s.agreement.?.agree();
++            s.store.agree = .{ .ctx = x.ctx, .all = x.all };
++        }
+         if (s.disk != null) {
+             const kept = if (s.agreement) |*a| try s.store.reconcileSplit(a.peer()) else try s.store.reconcile();
+             if (!quiet and kept > 0 and f.comm.rank() == 0) std.log.scoped(.dsv41).info("sessions: reconciled {d} saved conversations from NVMe", .{kept});
+@@ -375,12 +386,16 @@ pub const Sessions = struct {
+ 
+     // -- the operations (every rank, the leader's order) ----
+ 
++    /// Parks in flight that a save leaves behind without waiting: each keeps its entry's bounded state in RAM.
++    const most_parks = 4;
++
+     /// An entry for the slot's committed ids (null: a duplicate), then the slot's pages go back (the entry holds them).
+     pub fn save(s: *Sessions) !?u32 {
+         const h = &s.hist[s.cur()];
+         if (h.items.len != s.f.slot.pos or s.f.slot.pending != null) return error.BadWindow;
+         try s.f.sendSess(.save, 0);
+         if (h.items.len == 0) return null;
++        try s.store.settleReady(most_parks);
+         const snap = try s.snapshot();
+         var bounded = snap.bounded();
+         bounded.logical_bytes = snap.measure;
+@@ -389,8 +404,6 @@ pub const Sessions = struct {
+             return e;
+         };
+         try s.reset();
+-        // the residency budget past the save: the least recently used chats parked (streamed) or dropped
+-        try s.store.settleAll();
+         return id;
+     }
+ 
+@@ -401,6 +414,7 @@ pub const Sessions = struct {
+         if (pf.state(s.f).mode == .replay and s.f.slot.ced.hi != s.f.slot.pos) return error.BadWindow;
+         try s.f.sendSess(.prompt, 0);
+         if (h.items.len == 0) return null;
++        try s.store.settleReady(most_parks);
+         const snap = try s.snapshot();
+         var bounded = snap.bounded();
+         bounded.logical_bytes = snap.measure;
+@@ -408,7 +422,6 @@ pub const Sessions = struct {
+             Snap.release(snap);
+             return e;
+         };
+-        try s.store.settleAll();
+         return id;
+     }
+ 
+@@ -465,18 +478,21 @@ pub const Sessions = struct {
+     fn resumeHit(s: *Sessions, prompt: []const u32, hit: ?sessions.store.Hit) !Resumed {
+         const h = hit orelse return .{};
+         const n = prompt.len;
++        const ram = s.store.entry(h.id).ram; // now: the admission may have settled its park since the plan
+         // out of RAM no tokens are indexed: the history is the prompt's prefix
+-        const ids: ?[]const u32 = if (s.store.entry(h.id).ram) null else prompt[0..@intCast(h.pos)];
++        const ids: ?[]const u32 = if (ram) null else prompt[0..@intCast(h.pos)];
+         const want: fwd.Forward.Want = .{ .pos = h.pos, .key = s.store.entry(h.id).key };
+         try s.f.sendRestore(h.id, want, ids);
+         if (!try s.restoreAs(h.id, want, ids)) return .{ .damaged = true };
+-        std.log.scoped(.dsv41).info("sessions: slot {d} resumed {d} of {d} prompt tokens from {s}", .{ s.cur(), h.pos, n, if (h.ram) "RAM" else "NVMe" });
++        std.log.scoped(.dsv41).info("sessions: slot {d} resumed {d} of {d} prompt tokens from {s}", .{ s.cur(), h.pos, n, if (ram) "RAM" else "NVMe" });
+         return .{ .at = h.pos };
+     }
+ 
+     fn applyAdmit(s: *Sessions, need: u32, spills: []const u32) !void {
+         for (spills) |id| _ = try s.store.evict(id);
+-        try s.store.settleAll();
++        // planSpill counted the pages of every entry on its way out: free only once those parks settled. A write whose
++        // pages this request does not need goes on in the background
++        try s.store.settleFor(need);
+         s.stats.spills += spills.len;
+         s.kx.slot.reserve(need);
+     }
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index c43969a60..8e5b92637 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -78,6 +78,7 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_SESSION_RAM_MIB", .scope = .dsv41, .kind = .u64, .empty_default_only = true, .forms = "a whole count 0..18446744073709551615 (default existing budget)" },
+             .{ .name = "TF_DSV41_SESSION_STAGING_MIB", .scope = .dsv41, .kind = .u32, .blank_default = false, .forms = "a whole session staging MiB count from 0 to 4294967295 (unset: 128)" },
+             .{ .name = "TF_DSV41_SESSION_DISK_GIB", .scope = .dsv41, .kind = .real, .max = 17179869183, .empty_default_only = true, .forms = "a finite number from 0 to 17179869183 (default existing budget)" },
++            .{ .name = "TF_DSV41_SESSION_DISK_FLOOR_GIB", .scope = .dsv41, .kind = .real, .max = 17179869183, .empty_default_only = true, .forms = "a finite number from 0 to 17179869183: free space kept on the session disk (default 8; 0 checks nothing)" },
+             .{ .name = "TF_DSV41_SESSION_RESIDENT_GIB", .scope = .dsv41, .kind = .real, .max = 17179869183, .blank_default = false, .forms = "a finite nonnegative idle-resident byte budget in GiB (unset: unlimited; 0: none idle)" },
+             .{ .name = "TF_SESSIONS_DISK_URING", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1 (0 keeps the sequential chunk preads; unset or blank: batched reads on one io_uring)" },
+             .{ .name = "TF_DSV41_ENGRAM_WARM", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+diff --git a/zig/src/platform/environment_deepseek_test.zig b/zig/src/platform/environment_deepseek_test.zig
+index 1ef884017..c90a3012e 100644
+--- a/zig/src/platform/environment_deepseek_test.zig
++++ b/zig/src/platform/environment_deepseek_test.zig
+@@ -86,6 +86,7 @@ test "DeepSeek runtime: every new declaration has a valid value and a named star
+         .{ "TF_DSV41_SESSION_RAM_MIB", "1" },
+         .{ "TF_DSV41_SESSION_STAGING_MIB", "1" },
+         .{ "TF_DSV41_SESSION_DISK_GIB", "1" },
++        .{ "TF_DSV41_SESSION_DISK_FLOOR_GIB", "1" },
+         .{ "TF_DSV41_SESSION_RESIDENT_GIB", "1" },
+         .{ "TF_SESSIONS_DISK_URING", "0" },
+         .{ "TF_DSV41_ENGRAM_WARM", "1" },
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index a7e1ea0eb..ac659bd56 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -108,6 +108,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_MEMORY_GUARD_HYSTERESIS_MIB", .scope = .dsv41, .kind = .u64, .forms = "whole MiB exit hysteresis band" },
+     .{ .name = "TF_DSV41_SESSION_SKIP_COVERED", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_SESSION_DELTA", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_SESSION_ASYNC", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1 (1 writes saved sessions to NVMe in the background, 0 while the evicting request waits; unset or blank: 1)" },
+     .{ .name = "TF_DSV41_SESSION_SLOTS", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ENGRAM_QD", .scope = .dsv41, .kind = .u32, .forms = "a whole reader-thread count from 0 to 4294967295 (0 reads serially)" },
+     .{ .name = "TF_DSV41_ENGRAM_READERS", .scope = .dsv41, .kind = .u32, .max = 32, .forms = "a whole reader-thread count from 0 to 32 (0 reads serially)" },
+diff --git a/zig/src/sessions/disk.zig b/zig/src/sessions/disk.zig
+index d5a30e0b8..83149d4c1 100644
+--- a/zig/src/sessions/disk.zig
++++ b/zig/src/sessions/disk.zig
+@@ -25,6 +25,17 @@ pub const logicalOf = disk_pages.logicalOf;
+ 
+ pub const none = std.math.maxInt(u32);
+ 
++/// Bytes an unprivileged writer may still take on `fd`'s filesystem (null: unknown, so no floor applies).
++fn freeBytes(fd: linux.fd_t) ?u64 {
++    // struct statfs of the 64-bit asm-generic ABI (x86_64 and aarch64)
++    const Statfs = extern struct { type: i64, bsize: i64, blocks: u64, bfree: u64, bavail: u64, files: u64, ffree: u64, fsid: [2]i32, namelen: i64, frsize: i64, flags: i64, spare: [4]i64 };
++    comptime std.debug.assert(@sizeOf(Statfs) == 120);
++    var st: Statfs = undefined;
++    if (linux.errno(linux.syscall2(.fstatfs, @as(usize, @intCast(fd)), @intFromPtr(&st))) != .SUCCESS) return null;
++    if (st.bsize <= 0) return null;
++    return st.bavail *| @as(u64, @intCast(st.bsize));
++}
++
+ pub const Options = struct {
+     root: []const u8,
+     compat: Digest,
+@@ -32,6 +43,8 @@ pub const Options = struct {
+     world: u32 = 1,
+     /// Logical charges in split worlds, physical bytes otherwise; this is not a filesystem quota.
+     budget: u64 = 64 << 30,
++    /// free bytes the filesystem keeps: a park that would leave less is refused before it writes (0: no check)
++    floor: u64 = 0,
+     /// entries shorter than this are dropped, not parked
+     min_tokens: u64 = 1024,
+     /// O_DIRECT where the filesystem takes it (buffered with the page cache dropped otherwise)
+@@ -234,6 +247,7 @@ pub const Disk = struct {
+         if (@import("builtin").os.tag != .linux) return error.UnsupportedPlatform;
+         var lay = try d.plan(src);
+         defer lay.deinit(d.gpa);
++        if (d.opts.floor > 0) if (freeBytes(d.dir.handle)) |free| if (free < lay.head.total +| d.opts.floor) return error.NoSpaceLeft;
+         var tb: [48]u8 = undefined;
+         var fb: [48]u8 = undefined;
+         const tmp = fileName(src.key, "tmp", &tb);
+@@ -281,6 +295,14 @@ pub const Disk = struct {
+         return lay.head.total;
+     }
+ 
++    /// Unlinks a written file the index never registered (another rank's write of the same entry failed).
++    pub fn discard(d: *Disk, key: Digest) void {
++        if (@import("builtin").os.tag != .linux) return;
++        std.debug.assert(d.by_key.get(key) == null);
++        var nb: [48]u8 = undefined;
++        _ = linux.unlinkat(d.dir.handle, fileName(key, "tfs", &nb), 0);
++    }
++
+     fn blobOf(src: *const WriteSrc, s: *const Seg) Blob {
+         for (src.blobs) |b| if (std.mem.eql(u8, b.name, s.nameOf())) return b;
+         unreachable;
+@@ -576,8 +598,12 @@ pub const Disk = struct {
+ 
+     /// Deletes least recently used files without dependents while over budget; their keys go to out.
+     pub fn trim(d: *Disk, out: *std.ArrayList(Digest)) !void {
++        return d.trimTo(d.opts.budget, out);
++    }
++
++    pub fn trimTo(d: *Disk, limit: u64, out: *std.ArrayList(Digest)) !void {
+         var id = d.oldest;
+-        while (d.used > d.opts.budget and id != none) {
++        while (d.used > limit and id != none) {
+             const next = d.recs.items[id].newer;
+             if (d.recs.items[id].refs == 0) {
+                 const key = d.recs.items[id].key;
+diff --git a/zig/src/sessions/jobs.zig b/zig/src/sessions/jobs.zig
+index 49238f5fc..bf1acb55e 100644
+--- a/zig/src/sessions/jobs.zig
++++ b/zig/src/sessions/jobs.zig
+@@ -127,6 +127,47 @@ pub const Runner = struct {
+         while (!j.done()) r.finished.waitUncancelable(r.io, &r.mutex);
+     }
+ 
++    /// Whether queued job `prev` must run before queued restore `cand` (same entry or a park writing a key `cand` reads).
++    fn blocksRestore(prev: *const Job, cand: *const Job) bool {
++        if (prev.entry == cand.entry) return true;
++        if (prev.kind == .park) {
++            for (cand.extents) |ext| {
++                if (std.mem.eql(u8, &ext.key, &prev.src.key)) return true;
++            }
++        }
++        return false;
++    }
++
++    /// Selects the next job to run from `queue[head..]`: the earliest queued `.restore` that no earlier queued job
++    /// touches, else `head`. Caller holds `mutex` and `head < queue.items.len`.
++    fn nextIndex(r: *const Runner) usize {
++        var i = r.head;
++        while (i < r.queue.items.len) : (i += 1) {
++            const cand = r.queue.items[i];
++            if (cand.kind != .restore) continue;
++            var blocked = false;
++            for (r.queue.items[r.head..i]) |prev| {
++                if (blocksRestore(prev, cand)) {
++                    blocked = true;
++                    break;
++                }
++            }
++            if (!blocked) return i;
++        }
++        return r.head;
++    }
++
++    /// Pops the next job while preserving relative FIFO order of any skipped queued parks. Caller holds `mutex`.
++    fn popNext(r: *Runner) *Job {
++        const pick = r.nextIndex();
++        const picked = r.queue.items[pick];
++        if (pick > r.head) {
++            std.mem.copyBackwards(*Job, r.queue.items[r.head + 1 .. pick + 1], r.queue.items[r.head..pick]);
++        }
++        r.head += 1;
++        return picked;
++    }
++
+     fn loop(r: *Runner) void {
+         while (true) {
+             const j = blk: {
+@@ -134,8 +175,7 @@ pub const Runner = struct {
+                 defer r.mutex.unlock(r.io);
+                 while (r.head == r.queue.items.len and !r.stop) r.work.waitUncancelable(r.io, &r.mutex);
+                 if (r.head == r.queue.items.len) return;
+-                r.head += 1;
+-                break :blk r.queue.items[r.head - 1];
++                break :blk r.popNext();
+             };
+             j.run(r.disk, r.io);
+             r.mutex.lockUncancelable(r.io);
+@@ -144,3 +184,44 @@ pub const Runner = struct {
+         }
+     }
+ };
++
++test "runner popNext prioritizes non-conflicting restores while preserving park FIFO and key/entry barriers" {
++    const testing = std.testing;
++    const gpa = testing.allocator;
++    var dummy_disk: Disk = undefined;
++    var r = Runner.init(gpa, testing.io, &dummy_disk);
++    defer r.deinit();
++
++    const k1: @import("prefix.zig").Digest = @splat(1);
++    const k2: @import("prefix.zig").Digest = @splat(2);
++    const k3: @import("prefix.zig").Digest = @splat(3);
++    const k4: @import("prefix.zig").Digest = @splat(4);
++    const k9: @import("prefix.zig").Digest = @splat(9);
++
++    var p1: Job = .{ .kind = .park, .entry = 1 };
++    p1.src.key = k1;
++    var p2: Job = .{ .kind = .park, .entry = 2 };
++    p2.src.key = k2;
++    var p3: Job = .{ .kind = .park, .entry = 3 };
++    p3.src.key = k3;
++    var ext9 = [_]disk_mod.Extent{.{ .key = k9, .first_page = 0, .lo = 0, .hi = 1 }};
++    var r_free: Job = .{ .kind = .restore, .entry = 9, .extents = &ext9 };
++    var ext_k2 = [_]disk_mod.Extent{.{ .key = k2, .first_page = 0, .lo = 0, .hi = 1 }};
++    var r_same_key: Job = .{ .kind = .restore, .entry = 10, .extents = &ext_k2 };
++    var ext4 = [_]disk_mod.Extent{.{ .key = k4, .first_page = 0, .lo = 0, .hi = 1 }};
++    var r_same_entry: Job = .{ .kind = .restore, .entry = 3, .extents = &ext4 };
++
++    try r.queue.appendSlice(gpa, &.{ &p1, &p2, &p3, &r_same_key, &r_same_entry, &r_free });
++    // r_same_key is blocked by p2 (same key k2), r_same_entry is blocked by p3 (same entry 3),
++    // so r_free jumps ahead of all three parks first.
++    try testing.expectEqual(&r_free, r.popNext());
++    // Remaining queue preserves exact FIFO order: [p1, p2, p3, r_same_key, r_same_entry].
++    try testing.expectEqual(&p1, r.popNext());
++    try testing.expectEqual(&p2, r.popNext());
++    // Now p2 is gone, so r_same_key is unblocked and jumps ahead of p3!
++    try testing.expectEqual(&r_same_key, r.popNext());
++    // r_same_entry is still blocked by p3, so p3 runs next, then r_same_entry.
++    try testing.expectEqual(&p3, r.popNext());
++    try testing.expectEqual(&r_same_entry, r.popNext());
++    try testing.expectEqual(r.queue.items.len, r.head);
++}
+diff --git a/zig/src/sessions/park_failure_test.zig b/zig/src/sessions/park_failure_test.zig
+new file mode 100644
+index 000000000..1b1b2483c
+--- /dev/null
++++ b/zig/src/sessions/park_failure_test.zig
+@@ -0,0 +1,283 @@
++//! A full disk costs a cache entry, never the request: two ranks on threads, real files, one rank's disk refusing.
++
++const std = @import("std");
++const testing = std.testing;
++const pm = @import("pool.zig");
++const sm = @import("store.zig");
++const dm = @import("disk.zig");
++const Want = @import("restore.zig").Want;
++const HostPool = @import("pagestore.zig").HostPool;
++const PageStore = @import("pagestore.zig").PageStore;
++const fams = [_]pm.Family{.{ .name = "comp.2", .ratio = 2, .row_bytes = 584, .split = true }};
++const world = 2;
++const rows = 512;
++const full = std.math.maxInt(u64) / 2; // a free-space floor no disk meets: every write is refused as on a full one
++
++/// What the last rank's parks run into: a full disk, a deleted session folder, or an unreadable page (no disk fault).
++const Fault = enum { full, folder, page };
++
++/// The host pool, its reads refused while armed.
++const Pages = struct {
++    in: PageStore,
++    armed: bool = false,
++
++    fn read(ptr: *anyopaque, fam: u32, pages: []const u32, dst: []u8) anyerror!void {
++        const p: *Pages = @ptrCast(@alignCast(ptr));
++        if (p.armed) return error.PageUnreadable;
++        return p.in.read(fam, pages, dst);
++    }
++    fn write(ptr: *anyopaque, fam: u32, pages: []const u32, src: []const u8) anyerror!void {
++        const p: *Pages = @ptrCast(@alignCast(ptr));
++        return p.in.write(fam, pages, src);
++    }
++    fn copyPage(ptr: *anyopaque, fam: u32, src: u32, dst: u32) anyerror!void {
++        const p: *Pages = @ptrCast(@alignCast(ptr));
++        return p.in.copyPage(fam, src, dst);
++    }
++    fn fence(ptr: *anyopaque) anyerror!u64 {
++        const p: *Pages = @ptrCast(@alignCast(ptr));
++        return p.in.fence();
++    }
++    fn waitFence(ptr: *anyopaque, token: u64) anyerror!void {
++        const p: *Pages = @ptrCast(@alignCast(ptr));
++        return p.in.waitFence(token);
++    }
++    fn publish(ptr: *anyopaque) anyerror!void {
++        const p: *Pages = @ptrCast(@alignCast(ptr));
++        return p.in.publish();
++    }
++    fn store(p: *Pages) PageStore {
++        return .{ .ptr = p, .vtable = &.{ .read = read, .write = write, .copyPage = copyPage, .fence = fence, .waitFence = waitFence, .publish = publish } };
++    }
++};
++
++/// The ranks' votes, each round AND-ed once every rank voted (lockstep.zig's host test, in one process).
++const Votes = struct {
++    seen: [128][world]std.atomic.Value(u8) = @splat(@splat(.init(0))),
++    ranks: [world]Rank = undefined,
++    const Rank = struct { v: *Votes, me: u32, round: u32 = 0 };
++
++    fn all(ctx: *anyopaque, ok: bool) anyerror!bool {
++        const k: *Rank = @ptrCast(@alignCast(ctx));
++        const r = k.round;
++        if (r == k.v.seen.len) return error.TooManyRounds;
++        k.round += 1;
++        k.v.seen[r][k.me].store(if (ok) 1 else 2, .release);
++        var every = true;
++        for (&k.v.seen[r]) |*x| {
++            var waited: u32 = 0;
++            while (x.load(.acquire) == 0) : (waited += 1) {
++                if (waited == 10_000) return error.Timeout; // a rank that never votes: the test fails, not hangs
++                std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
++            }
++            every = every and x.load(.acquire) == 1;
++        }
++        return every;
++    }
++};
++
++const State = struct {
++    fn nbytes(_: *anyopaque) u64 {
++        return 1000;
++    }
++    fn blobs(_: *anyopaque, g: std.mem.Allocator) anyerror![]dm.Blob {
++        return g.alloc(dm.Blob, 0);
++    }
++    fn release(_: *anyopaque) void {}
++    var here: u8 = 0;
++    fn bounded() sm.Bounded {
++        return .{ .ptr = &here, .logical_bytes = 1000, .vtable = &.{ .nbytes = nbytes, .blobs = blobs, .release = release } };
++    }
++};
++
++const Ran = struct {
++    err: ?anyerror = null,
++    /// after the outage and after the recovery: what each rank holds, which must be the same everywhere
++    failures: u64 = 0,
++    live: [2]u32 = .{ 0, 0 },
++    used: [2]u64 = .{ 0, 0 },
++    files: [2]u32 = .{ 0, 0 },
++    hits: [2]u32 = .{ 0, 0 },
++};
++
++fn prompt(chat: u32) [rows]i32 {
++    var ids: [rows]i32 = undefined;
++    for (&ids, 0..) |*x, i| x.* = @intCast(chat * 10_000 + i);
++    return ids;
++}
++
++fn count(d: *dm.Disk) !u32 {
++    var it = d.dir.iterate();
++    var n: u32 = 0;
++    while (try it.next(testing.io)) |_| n += 1;
++    return n;
++}
++
++fn rank(me: u32, root: []const u8, votes: ?*Votes, fault: Fault, async_io: bool, out: *Ran) !void {
++    const gpa = testing.allocator;
++    var p = try pm.Pool.init(gpa, .{ .families = &fams, .page = 256 }, 64 * 256, if (votes == null) 1 else world, me);
++    defer p.deinit();
++    var h = try HostPool.init(gpa, &p);
++    defer h.deinit();
++    const d = try dm.Disk.open(gpa, testing.io, .{ .root = root, .compat = @splat(7), .rank = me, .world = p.world, .chunk = 1 << 20, .staging = 3, .lanes = 1, .min_tokens = 1 });
++    defer d.close();
++    var pages: Pages = .{ .in = h.store() };
++    // room for one entry's bounded state: every save evicts the one before it to the disk
++    var s = try sm.Store.init(gpa, testing.io, &p, pages.store(), d, .{ .ram_bytes = 1000, .delta = false, .async_io = async_io });
++    defer s.deinit();
++    if (votes) |v| s.agree = .{ .ctx = &v.ranks[me], .all = Votes.all };
++    const slot = try p.newSlot(8 * 256);
++    defer _ = slot.releaseAll() catch {};
++    const last = p.world - 1; // the failing rank: the other one's writes go through
++    for (0..12) |chat| {
++        if (chat == 3 or chat == 8) try s.settleAll(); // the fault comes and goes with no write in flight
++        if (chat == 3 and me == last) switch (fault) {
++            .full => d.opts.floor = full,
++            .folder => try deleteFolder(root, me),
++            .page => pages.armed = true,
++        };
++        if (chat == 8) {
++            if (fault == .folder) return; // no write of this process finds the folder again
++            d.opts.floor = 0;
++            pages.armed = false;
++        }
++        try slot.ensure(rows);
++        const ids = prompt(@intCast(chat));
++        _ = try s.save(slot, State.bounded(), &ids, 1, 0); // the request: never failed by its evictions
++        if (async_io and chat != 7 and chat != 11) try s.settleReady(2) else try s.settleAll();
++        _ = try slot.releaseAll();
++        const at: usize = switch (chat) {
++            7 => 0,
++            11 => 1,
++            else => continue,
++        };
++        out.failures = s.stats.park_failures;
++        out.used[at] = d.used;
++        if (fault != .folder) out.files[at] = try count(d);
++        for (s.index.entries.items) |e| if (e.live) {
++            out.live[at] += 1;
++        };
++        for (0..chat + 1) |c| {
++            const old = prompt(@intCast(c));
++            var q: [rows + 1]i32 = undefined;
++            @memcpy(q[0..rows], &old);
++            q[rows] = 5;
++            if (try s.find(1, &q)) |hit| {
++                try testing.expectEqual(@as(u64, rows), hit.pos);
++                out.hits[at] |= @as(u32, 1) << @intCast(c);
++            }
++        }
++    }
++    try testing.expectEqual(@as(usize, 0), s.pending.items.len);
++}
++
++fn deleteFolder(root: []const u8, me: u32) !void {
++    var dir = try std.Io.Dir.openDirAbsolute(testing.io, root, .{});
++    defer dir.close(testing.io);
++    var b: [32]u8 = undefined;
++    try dir.deleteTree(testing.io, try std.fmt.bufPrint(&b, "0707070707070707/rank{d}", .{me}));
++}
++
++fn run(me: u32, root: []const u8, votes: ?*Votes, fault: Fault, async_io: bool, out: *Ran) void {
++    rank(me, root, votes, fault, async_io, out) catch |e| {
++        out.err = e;
++    };
++}
++
++/// Every rank on its own thread, the last one failing; no rank's save may wait for a vote that never comes.
++fn ranks(fault: Fault, async_io: bool) ![world]Ran {
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
++    defer testing.allocator.free(root);
++    var votes: Votes = .{};
++    for (&votes.ranks, 0..) |*k, i| k.* = .{ .v = &votes, .me = @intCast(i) };
++    var out: [world]Ran = @splat(.{});
++    var threads: [world]std.Thread = undefined;
++    for (&threads, &out, 0..) |*t, *o, i| t.* = try std.Thread.spawn(.{}, run, .{ @as(u32, @intCast(i)), root, &votes, fault, async_io, o });
++    for (threads) |t| t.join();
++    for (out) |o| if (o.err) |e| return e;
++    return out;
++}
++
++test "a full disk on one rank drops the entry on every rank, fails no save, and the tier recovers" {
++    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
++    for ([_]bool{ false, true }) |async_io| {
++        const out = try ranks(.full, async_io);
++        try testing.expectEqual(out[0], out[1]); // indexes, files, budgets and hits alike: no rank ran ahead of the other
++        try testing.expectEqual(@as(u64, 5), out[0].failures); // the parks of chats 2 to 6
++        for (0..2) |at| try testing.expectEqual(out[0].files[at], out[0].live[at] - 1); // all but the RAM entry on file, no strays
++        try testing.expect(out[0].hits[0] >> 7 & 1 == 1); // the newest chat, in RAM
++        try testing.expectEqual(@as(u32, 0), out[0].hits[0] >> 2 & 0b11111); // the refused ones are misses, not broken hits
++        try testing.expectEqual(@as(u32, 0b11111), out[0].hits[1] >> 7); // with space again, chats 7 to 11 are all kept
++    }
++}
++
++test "one rank's deleted folder or unreadable page is voted like a full disk: no rank waits, all hold the same" {
++    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
++    for ([_]Fault{ .folder, .page, .folder, .page }, 0..) |fault, i| {
++        const out = try ranks(fault, i >= 2);
++        try testing.expectEqual(out[0], out[1]);
++        try testing.expectEqual(@as(u64, 5), out[0].failures);
++        try testing.expectEqual(@as(u32, 0), out[0].hits[0] >> 2 & 0b11111);
++        if (fault == .page) try testing.expectEqual(@as(u32, 0b11111), out[0].hits[1] >> 7);
++    }
++}
++
++test "background writes: a planned resume whose entry's own write then fails is a miss, not another entry" {
++    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
++    const gpa = testing.allocator;
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
++    defer gpa.free(root);
++    var p = try pm.Pool.init(gpa, .{ .families = &fams, .page = 256 }, 64 * 256, 1, 0);
++    defer p.deinit();
++    var h = try HostPool.init(gpa, &p);
++    defer h.deinit();
++    const d = try dm.Disk.open(gpa, testing.io, .{ .root = root, .compat = @splat(7), .chunk = 1 << 20, .staging = 3, .lanes = 1, .min_tokens = 1, .floor = full });
++    defer d.close();
++    var s = try sm.Store.init(gpa, testing.io, &p, h.store(), d, .{ .ram_bytes = 1000, .delta = false, .async_io = true });
++    defer s.deinit();
++    const slot = try p.newSlot(8 * 256);
++    defer _ = slot.releaseAll() catch {};
++    for (0..2) |chat| {
++        try slot.ensure(rows);
++        _ = try s.save(slot, State.bounded(), &prompt(@intCast(chat)), 1, 0);
++        _ = try slot.releaseAll();
++    }
++    // the admission's order: the hit planned while its write is in flight, that write settled, then the entry named
++    const ids = prompt(0) ++ [_]i32{5};
++    const hit = (try s.find(1, &ids)).?;
++    try testing.expect(hit.ram and s.entry(hit.id).extra.job != null);
++    const want: Want = .{ .pos = hit.pos, .key = s.entry(hit.id).key };
++    try want.check(&s.index, hit.id);
++    try s.settleAll();
++    try testing.expectEqualSlices(u8, &want.key, &s.entry(hit.id).key); // what the leader sends still names the lost one
++    try testing.expectError(error.NotTheEntry, want.check(&s.index, hit.id)); // refused on every rank: a prefill from 0
++    try s.forgetDamaged(hit.id, want);
++    try testing.expectEqual(@as(?sm.Hit, null), try s.find(1, &ids));
++    try testing.expectEqual(@as(u32, 1), s.ram_count); // the newer chat is untouched
++}
++
++test "a single rank still returns an error that is not its disk's" {
++    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
++    defer testing.allocator.free(root);
++    var out: Ran = .{};
++    try testing.expectError(error.PageUnreadable, rank(0, root, null, .page, false, &out));
++}
++
++test "a full disk on a single rank drops the entry and fails no save" {
++    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
++    defer testing.allocator.free(root);
++    var out: Ran = .{};
++    try rank(0, root, null, .full, false, &out);
++    try testing.expectEqual(@as(u64, 5), out.failures);
++    try testing.expectEqual(@as(u32, 0b11111), out.hits[1] >> 7);
++}
+diff --git a/zig/src/sessions/sessions.zig b/zig/src/sessions/sessions.zig
+index 3306a4aa0..d969bba12 100644
+--- a/zig/src/sessions/sessions.zig
++++ b/zig/src/sessions/sessions.zig
+@@ -38,4 +38,5 @@ test {
+     _ = reconcile_split;
+     _ = @import("disk_test.zig");
+     _ = @import("store_test.zig");
++    _ = @import("park_failure_test.zig");
+ }
+diff --git a/zig/src/sessions/store.zig b/zig/src/sessions/store.zig
+index fb587c1a4..f997774a7 100644
+--- a/zig/src/sessions/store.zig
++++ b/zig/src/sessions/store.zig
+@@ -86,11 +86,26 @@ pub const Stats = struct {
+     delta_parks: u64 = 0,
+     drops: u64 = 0,
+     covered_drops: u64 = 0,
++    park_failures: u64 = 0, // parks some rank's disk refused: the entry dropped on every rank
+     chat_evictions: u64 = 0,
+     park_ns: u64 = 0,
+     restore_ns: u64 = 0,
+ };
+ 
++/// Every rank's verdict AND-ed, every rank in the plan's order (null: one rank, its own verdict).
++pub const Agree = struct {
++    ctx: *anyopaque,
++    all: *const fn (ctx: *anyopaque, ok: bool) anyerror!bool,
++};
++
++/// Disk faults cost a cache entry, not the request. One rank returns any other error; several vote on all (settle).
++fn diskFault(err: anyerror) bool {
++    return switch (err) {
++        error.NoSpaceLeft, error.WriteFailed, error.OpenFailed, error.FileNotFound, error.SyncFailed, error.RenameFailed => true,
++        else => false,
++    };
++}
++
+ pub const Store = struct {
+     gpa: std.mem.Allocator,
+     io: Io,
+@@ -100,6 +115,8 @@ pub const Store = struct {
+     disk: ?*Disk,
+     /// heap-held: the tier thread keeps its address
+     runner: ?*jobs.Runner = null,
++    /// several ranks: a park's verdict agreed, so one rank's full disk drops the entry on all of them
++    agree: ?Agree = null,
+     policy: Policy,
+     clock: u64 = 0,
+     bounded_total: u64 = 0,
+@@ -334,7 +351,13 @@ pub const Store = struct {
+                 if (j.src.base) |b| d.get(b).?.refs -= 1;
+                 const e = s.index.get(j.entry);
+                 e.extra.job = null;
+-                if (j.err) |err| return err; // the entry stays in RAM; the .tmp is gone
++                // any error is voted, none returned: the others wait for this vote, and hold what this rank would undo
++                const written = if (s.agree) |a| try a.all(a.ctx, j.err == null) else j.err == null;
++                if (!written) {
++                    if (s.agree == null and !diskFault(j.err.?)) return j.err.?; // it stays in RAM; the .tmp is gone
++                    try s.parkFailed(d, j);
++                    return null;
++                }
+                 _ = try d.register(&j.src, j.size);
+                 e.extra.file = true;
+                 s.stats.parks += 1;
+@@ -369,6 +392,22 @@ pub const Store = struct {
+         }
+     }
+ 
++    /// A park some rank's disk refused: the entry is dropped on every rank alike (kept, it would be evicted and fail
++    /// again at every later save), a file only this rank wrote is unlinked, and the least recently used files make room.
++    fn parkFailed(s: *Store, d: *Disk, j: *const Job) !void {
++        if (j.err == null) d.discard(j.src.key);
++        s.stats.park_failures += 1;
++        const odd = if (j.err) |e| !diskFault(e) else false; // not the disk's: said every time
++        if (!@import("builtin").is_test and (odd or s.stats.park_failures == 1 or s.stats.park_failures % 64 == 0))
++            std.log.warn("sessions: rank {d}: an entry of {d} tokens was not written to NVMe ({s}); it is dropped on every rank and the request goes on ({d} so far)", .{ d.opts.rank, j.src.pos, if (j.err) |e| @errorName(e) else "another rank refused it", s.stats.park_failures });
++        // logical bytes, alike on every rank: the tier trims the same files everywhere
++        const room = 2 * @import("disk_charge.zig").charge(&j.src, @max(2, s.pool.world), 0);
++        const e = s.index.get(j.entry);
++        if (d.get(e.key) == null) e.extra.file = false;
++        try s.drop(j.entry);
++        try s.trimDiskTo(@min(d.opts.budget, d.used -| room));
++    }
++
+     /// Settles every pending job in submission order (one rank, or the plan's "settle all").
+     pub fn settleAll(s: *Store) !void {
+         while (s.pending.items.len > 0) {
+@@ -379,6 +418,46 @@ pub const Store = struct {
+         }
+     }
+ 
++    /// Settles pending jobs in submission order until `need` pages are free or none is left. Every rank holds the same
++    /// pages and the same jobs, so every rank stops after the same one.
++    pub fn settleFor(s: *Store, need: u32) !void {
++        while (s.pending.items.len > 0 and s.pool.available() < need) {
++            if (try s.settle(s.pending.items[0])) |r| {
++                var rr = r;
++                rr.deinit(s.gpa);
++            }
++        }
++    }
++
++    /// Settles, in submission order, the parks every rank has finished and returns without waiting for the others; only
++    /// past `most` in flight does it wait for the oldest. One vote a job, so every rank settles the same ones at the
++    /// same point of the plan. Without a tier thread nothing is ever pending here.
++    pub fn settleReady(s: *Store, most: usize) !void {
++        while (s.pending.items.len > 0) {
++            const j = s.pending.items[0];
++            if (s.pending.items.len <= most) {
++                const ready = if (s.agree) |a| try a.all(a.ctx, j.done()) else j.done();
++                if (!ready) return;
++            }
++            if (try s.settle(j)) |r| {
++                var rr = r;
++                rr.deinit(s.gpa);
++            }
++        }
++    }
++
++    const Parking = struct { bytes: u64 = 0, entries: u32 = 0 };
++
++    /// Bounded bytes and entries that leave RAM once their parks settle.
++    fn parking(s: *Store) Parking {
++        var x: Parking = .{};
++        for (s.pending.items) |j| if (j.kind == .park) {
++            x.entries += 1;
++            if (s.index.get(j.entry).extra.bounded) |b| x.bytes += b.vtable.nbytes(b.ptr);
++        };
++        return x;
++    }
++
+     fn usedOf(x: *const Extra) u64 {
+         return x.used;
+     }
+@@ -462,10 +541,13 @@ pub const Store = struct {
+         return null;
+     }
+ 
+-    /// Evicts least recently used RAM entries past the bounded-state budget.
++    /// Evicts least recently used RAM entries past the bounded-state budget; an entry whose park is in flight counts as
++    /// gone, or the first one over the budget would take every other entry with it.
+     pub fn trimRam(s: *Store, keep: u32) !void {
+         var id = s.oldest;
+-        while (s.bounded_total > s.policy.ram_bytes and s.ram_count > 1 and id != none) {
++        while (id != none) {
++            const going = s.parking();
++            if (s.bounded_total - going.bytes <= s.policy.ram_bytes or s.ram_count - going.entries <= 1) break;
+             const next = s.index.get(id).extra.newer;
+             if (id != keep and s.index.get(id).extra.job == null) _ = try s.evict(id);
+             id = next;
+@@ -474,10 +556,15 @@ pub const Store = struct {
+ 
+     /// Files the NVMe budget deleted leave the index (a RAM entry with that key stays, unwritten again).
+     fn trimDisk(s: *Store) !void {
++        const d = s.disk orelse return;
++        try s.trimDiskTo(d.opts.budget);
++    }
++
++    fn trimDiskTo(s: *Store, limit: u64) !void {
+         const d = s.disk orelse return;
+         var gone: std.ArrayList(Digest) = .empty;
+         defer gone.deinit(s.gpa);
+-        try d.trim(&gone);
++        try d.trimTo(limit, &gone);
+         for (gone.items) |k| if (s.index.lookup(k)) |id| {
+             const e = s.index.get(id);
+             e.extra.file = false;
+@@ -527,7 +614,11 @@ pub const Store = struct {
+             if (!s.index.get(c.leaf).ram or !s.idleLeaf(c.leaf)) continue;
+             members.clearRetainingCapacity();
+             _ = try s.index.members(c.leaf, &members, usedOf);
+-            _ = try s.evict(c.leaf);
++            const j = try s.evict(c.leaf);
++            // the byte budget reads the pool, where a parked chat's pages count until its park settles
++            if (pol.resident_bytes != null) if (j) |x| {
++                _ = try s.settle(x);
++            };
+             // deepest first: a member more RAM entries extend than this chat's leaf is a branch point, as is all above
+             const own: u32 = if (s.index.get(c.leaf).ram) 1 else 0;
+             for (members.items) |m| {
+@@ -548,26 +639,37 @@ pub const Store = struct {
+     }
+ 
+     /// RAM entries to let go of (coldest first, never keep) so need pages are free: [] if they are, null if impossible.
++    /// Pages of parks in flight count as free: the caller settles them (`settleFor`) before it takes the pages.
+     pub fn planSpill(s: *Store, need: u32, keep: []const u32, out: *std.ArrayList(u32)) !bool {
+         out.clearRetainingCapacity();
+         var avail = s.pool.available();
+         if (avail >= need) return true;
+         var left: std.AutoHashMapUnmanaged(u32, u16) = .empty;
+         defer left.deinit(s.gpa);
++        for (s.pending.items) |j| if (j.kind == .park) {
++            avail += try s.freed(&left, j.entry);
++        };
+         var id = s.oldest;
+         while (id != none and avail < need) : (id = s.index.get(id).extra.newer) {
+             if (std.mem.indexOfScalar(u32, keep, id) != null or s.index.get(id).extra.job != null) continue;
+             try out.append(s.gpa, id);
+-            for (s.index.get(id).extra.pages) |pg| {
+-                const g = try left.getOrPut(s.gpa, pg);
+-                if (!g.found_existing) g.value_ptr.* = s.pool.refs[pg];
+-                g.value_ptr.* -= 1;
+-                if (g.value_ptr.* == 0) avail += 1; // split: a page of the scarcer residue may count for less; the check below decides
+-            }
++            avail += try s.freed(&left, id);
+         }
+         return avail >= need;
+     }
+ 
++    /// Pages nothing holds once entry `id` lets go too, after the entries `left` already counted.
++    fn freed(s: *Store, left: *std.AutoHashMapUnmanaged(u32, u16), id: u32) !u32 {
++        var n: u32 = 0;
++        for (s.index.get(id).extra.pages) |pg| {
++            const g = try left.getOrPut(s.gpa, pg);
++            if (!g.found_existing) g.value_ptr.* = s.pool.refs[pg];
++            g.value_ptr.* -= 1;
++            if (g.value_ptr.* == 0) n += 1; // split: a page of the scarcer residue may count for less; planSpill's result decides
++        }
++        return n;
++    }
++
+     /// Plans spills assuming `hit_id`'s unshared partial tail page will be adopted in place by the restoring slot
+     /// (with `hit_id` dropped from RAM after restore). Exact per residue mod `pool.world`, preventing a 1-page
+     /// deadlock when `need_pages` fills the pool on a non-page-aligned RAM snapshot.
+@@ -587,6 +689,14 @@ pub const Store = struct {
+ 
+         var left: std.AutoHashMapUnmanaged(u32, u16) = .empty;
+         defer left.deinit(s.gpa);
++        for (s.pending.items) |j| if (j.kind == .park) {
++            for (s.index.get(j.entry).extra.pages) |pg| {
++                const g = try left.getOrPut(s.gpa, pg);
++                if (!g.found_existing) g.value_ptr.* = p.refs[pg];
++                g.value_ptr.* -= 1;
++                if (g.value_ptr.* == 0) free_by[pg % p.world] += 1;
++            }
++        };
+         var id = s.oldest;
+         while (id != none) : (id = s.index.get(id).extra.newer) {
+             if (std.mem.indexOfScalar(u32, keep, id) != null or s.index.get(id).extra.job != null) continue;
+diff --git a/zig/src/sessions/store_test.zig b/zig/src/sessions/store_test.zig
+index 03d408d58..b79764342 100644
+--- a/zig/src/sessions/store_test.zig
++++ b/zig/src/sessions/store_test.zig
+@@ -356,6 +356,313 @@ test "zero chat or byte budgets evict idle residency while null remains unlimite
+     try testing.expectEqual(@as(u64, 0), r.store.resident().bytes);
+ }
+ 
++/// Votes as scripted, then "every rank says yes": a peer whose write is still running, without a peer.
++const Script = struct {
++    says: []const bool,
++    asked: usize = 0,
++
++    fn all(ctx: *anyopaque, ok: bool) anyerror!bool {
++        const v: *Script = @ptrCast(@alignCast(ctx));
++        defer v.asked += 1;
++        return ok and (v.asked >= v.says.len or v.says[v.asked]);
++    }
++};
++
++/// Saves a chat of `pages` pages and frees the slot, with no settle point after it.
++fn put(gpa: std.mem.Allocator, r: *Rank, s: *Slot, chat: u32, pages: usize) !u32 {
++    const ids = try chatIds(gpa, chat, pages * page);
++    defer gpa.free(ids);
++    try s.ensure(ids.len);
++    r.write(s, chat, 0);
++    const id = (try r.store.save(s, try HostBounded.make(gpa, chat, ids.len), ids, 1, 0)).?;
++    _ = try s.releaseAll();
++    return id;
++}
++
++test "background writes: a save over the RAM budget evicts one entry, not all of them" {
++    const gpa = testing.allocator;
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmpRoot(gpa, &tmp, "background-trim");
++    defer gpa.free(root);
++    var r: Rank = undefined;
++    try r.init(gpa, root, 1, 0, .{ .ram_bytes = 3 * 3000, .async_io = true });
++    defer r.deinit();
++    const s = try r.pool.newSlot(64 * page);
++    for (1..7) |chat| {
++        _ = try put(gpa, &r, s, @intCast(chat), 4);
++        // nothing settled yet: what is in flight plus the budget's three
++        try testing.expectEqual(chat -| 3, r.store.pending.items.len);
++        try testing.expectEqual(@as(u32, @intCast(chat)), r.store.ram_count);
++    }
++    try r.store.settleAll();
++    try testing.expectEqual(@as(u64, 3), r.store.stats.parks);
++    try testing.expectEqual(@as(u32, 3), r.store.ram_count);
++    try testing.expectEqual(@as(u64, 3 * 3000), r.store.bounded_total);
++    // the oldest three resume from NVMe bit for bit, the newest three from RAM
++    for (1..7) |chat| {
++        const ids = try chatIds(gpa, @intCast(chat), 4 * page + 1);
++        defer gpa.free(ids);
++        const hit = (try r.store.find(1, ids)).?;
++        try testing.expectEqual(chat > 3, hit.ram);
++        if (hit.ram) continue;
++        var got = (try r.store.settle(try r.store.beginRestore(hit.id, s))).?;
++        got.deinit(gpa);
++        try r.check(s, @intCast(chat), hit.pos);
++        _ = try s.releaseAll();
++    }
++}
++
++test "background writes: settleReady waits for no one below its bound, and only for the oldest above it" {
++    const gpa = testing.allocator;
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmpRoot(gpa, &tmp, "background-settle");
++    defer gpa.free(root);
++    var r: Rank = undefined;
++    try r.init(gpa, root, 1, 0, .{ .ram_bytes = 3000, .async_io = true });
++    defer r.deinit();
++    const s = try r.pool.newSlot(64 * page);
++    try r.store.settleReady(0); // nothing in flight: no vote
++    for (1..5) |chat| _ = try put(gpa, &r, s, @intCast(chat), 2);
++    try testing.expectEqual(@as(usize, 3), r.store.pending.items.len);
++    for (r.store.pending.items) |j| r.store.runner.?.wait(j); // this rank has written all three
++    var peer: Script = .{ .says = &.{false} };
++    r.store.agree = .{ .ctx = &peer, .all = Script.all };
++    try r.store.settleReady(3); // the peer has not finished the first: nothing settles, on either rank
++    try testing.expectEqual(@as(usize, 3), r.store.pending.items.len);
++    try testing.expectEqual(@as(usize, 1), peer.asked);
++    peer = .{ .says = &.{ true, false } };
++    try r.store.settleReady(2); // over the bound: the oldest settles (its write voted), the peer still writes the next
++    try testing.expectEqual(@as(usize, 2), r.store.pending.items.len);
++    try testing.expectEqual(@as(usize, 2), peer.asked);
++    peer = .{ .says = &.{} };
++    try r.store.settleReady(4); // both ranks done with the rest: a readiness vote and a write vote each
++    try testing.expectEqual(@as(usize, 0), r.store.pending.items.len);
++    try testing.expectEqual(@as(usize, 4), peer.asked);
++    try testing.expectEqual(@as(u64, 3), r.store.stats.parks);
++}
++
++test "background writes: an admission counts the pages of writes in flight before it lets another entry go" {
++    const gpa = testing.allocator;
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmpRoot(gpa, &tmp, "background-spill");
++    defer gpa.free(root);
++    var r: Rank = undefined;
++    try r.init(gpa, root, 1, 0, .{ .ram_bytes = 2 * 3000, .async_io = true });
++    defer r.deinit();
++    const s = try r.pool.newSlot(64 * page);
++    _ = try put(gpa, &r, s, 1, 10);
++    const second = try put(gpa, &r, s, 2, 10);
++    _ = try put(gpa, &r, s, 3, 10); // over the budget: chat 1 is on its way to NVMe, its pages still held
++    try testing.expectEqual(@as(usize, 1), r.store.pending.items.len);
++    const free = r.pool.available();
++    var out: std.ArrayList(u32) = .empty;
++    defer out.deinit(gpa);
++    try testing.expect(try r.store.planSpill(free + 10, &.{}, &out));
++    try testing.expectEqual(@as(usize, 0), out.items.len);
++    try testing.expect(try r.store.planSpill(free + 11, &.{}, &out));
++    try testing.expectEqualSlices(u32, &.{second}, out.items);
++    try testing.expect(!try r.store.planSpill(free + 31, &.{}, &out));
++    try r.store.settleAll();
++    try testing.expectEqual(free + 10, r.pool.available());
++}
++
++/// Deterministic PageStore gate: pauses one park in `waitFence` and logs every park/restore order on the tier thread.
++const GatedPageStore = struct {
++    const PageStore = @import("pagestore.zig").PageStore;
++    const Event = struct { kind: @import("jobs.zig").Kind, token: u64 };
++
++    inner: PageStore,
++    io: std.Io,
++    mutex: std.Io.Mutex = .init,
++    cond: std.Io.Condition = .init,
++    next_token: u64 = 0,
++    gate_token: u64 = 0,
++    entered_gate: bool = false,
++    release_gate: bool = false,
++    log: [16]Event = undefined,
++    log_len: usize = 0,
++
++    fn store(g: *GatedPageStore) PageStore {
++        return .{ .ptr = g, .vtable = &vt };
++    }
++
++    const vt: PageStore.VTable = .{
++        .read = read,
++        .write = write,
++        .copyPage = copyPage,
++        .fence = fence,
++        .waitFence = waitFence,
++        .publish = publish,
++    };
++
++    fn read(ptr: *anyopaque, fam: u32, pages: []const u32, dst: []u8) anyerror!void {
++        const g: *GatedPageStore = @ptrCast(@alignCast(ptr));
++        return g.inner.read(fam, pages, dst);
++    }
++
++    fn write(ptr: *anyopaque, fam: u32, pages: []const u32, src: []const u8) anyerror!void {
++        const g: *GatedPageStore = @ptrCast(@alignCast(ptr));
++        return g.inner.write(fam, pages, src);
++    }
++
++    fn copyPage(ptr: *anyopaque, fam: u32, src: u32, dst: u32) anyerror!void {
++        const g: *GatedPageStore = @ptrCast(@alignCast(ptr));
++        return g.inner.copyPage(fam, src, dst);
++    }
++
++    fn fence(ptr: *anyopaque) anyerror!u64 {
++        const g: *GatedPageStore = @ptrCast(@alignCast(ptr));
++        g.mutex.lockUncancelable(g.io);
++        defer g.mutex.unlock(g.io);
++        g.next_token += 1;
++        return g.next_token;
++    }
++
++    fn waitFence(ptr: *anyopaque, token: u64) anyerror!void {
++        const g: *GatedPageStore = @ptrCast(@alignCast(ptr));
++        g.mutex.lockUncancelable(g.io);
++        if (g.gate_token != 0 and token == g.gate_token) {
++            g.entered_gate = true;
++            g.cond.broadcast(g.io);
++            while (!g.release_gate) g.cond.waitUncancelable(g.io, &g.mutex);
++        }
++        g.log[g.log_len] = .{ .kind = .park, .token = token };
++        g.log_len += 1;
++        g.mutex.unlock(g.io);
++        return g.inner.waitFence(0);
++    }
++
++    fn publish(ptr: *anyopaque) anyerror!void {
++        const g: *GatedPageStore = @ptrCast(@alignCast(ptr));
++        g.mutex.lockUncancelable(g.io);
++        g.log[g.log_len] = .{ .kind = .restore, .token = 0 };
++        g.log_len += 1;
++        g.mutex.unlock(g.io);
++        return g.inner.publish();
++    }
++
++    fn armNextPark(g: *GatedPageStore) u64 {
++        g.mutex.lockUncancelable(g.io);
++        defer g.mutex.unlock(g.io);
++        g.gate_token = g.next_token + 1;
++        g.entered_gate = false;
++        g.release_gate = false;
++        g.log_len = 0;
++        return g.gate_token;
++    }
++
++    fn waitGateEntered(g: *GatedPageStore) void {
++        g.mutex.lockUncancelable(g.io);
++        defer g.mutex.unlock(g.io);
++        while (!g.entered_gate) g.cond.waitUncancelable(g.io, &g.mutex);
++    }
++
++    fn openGate(g: *GatedPageStore) void {
++        g.mutex.lockUncancelable(g.io);
++        defer g.mutex.unlock(g.io);
++        g.release_gate = true;
++        g.cond.broadcast(g.io);
++    }
++};
++
++test "background writes: a queued restore jumps ahead of queued parks on the single tier thread" {
++    const gpa = testing.allocator;
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmpRoot(gpa, &tmp, "background-restore-prio");
++    defer gpa.free(root);
++
++    var r: Rank = undefined;
++    r.pool = try Pool.init(gpa, .{ .families = &fams, .page = page }, 96 * page, 1, 0);
++    errdefer r.pool.deinit();
++    r.host = try HostPool.init(gpa, &r.pool);
++    errdefer r.host.deinit();
++    r.disk = try disk_mod.Disk.open(gpa, testing.io, .{ .root = root, .compat = @splat(7), .rank = 0, .world = 1, .chunk = 64 << 10, .staging = 4, .lanes = 2, .min_tokens = 1 });
++    errdefer r.disk.close();
++    var gated: GatedPageStore = .{ .inner = r.host.store(), .io = testing.io };
++    r.store = try Store.init(gpa, testing.io, &r.pool, gated.store(), r.disk, .{ .ram_bytes = 3000, .async_io = true });
++    defer r.deinit();
++
++    const s = try r.pool.newSlot(64 * page);
++    // 1. Seed one entry (chat 10) on NVMe and settle it out of RAM.
++    const disk_id = try put(gpa, &r, s, 10, 4);
++    _ = try r.store.evict(disk_id);
++    try r.store.settleAll();
++    try testing.expect(!r.store.entry(disk_id).ram and r.store.entry(disk_id).extra.file);
++
++    // Seed one resident entry (chat 1) so the next 4 saves each push one entry over the 1-entry RAM budget.
++    const first_resident = try put(gpa, &r, s, 1, 4);
++    try testing.expectEqual(@as(usize, 0), r.store.pending.items.len);
++
++    // 2. Arm the gate on the first background park (chat 1), enqueue it, and wait until the single worker thread
++    //    is actively running it inside waitFence.
++    const tok0 = gated.armNextPark();
++    _ = try put(gpa, &r, s, 2, 4); // evicts chat 1 -> park #1 (tok0)
++    gated.waitGateEntered();
++
++    // 3. While park #1 is paused on the worker thread, enqueue 3 more parks (#2, #3, #4) followed by a restore.
++    _ = try put(gpa, &r, s, 3, 4); // evicts chat 2 -> park #2 (tok0 + 1)
++    _ = try put(gpa, &r, s, 4, 4); // evicts chat 3 -> park #3 (tok0 + 2)
++    _ = try put(gpa, &r, s, 5, 4); // evicts chat 4 -> park #4 (tok0 + 3)
++    try testing.expectEqual(@as(usize, 4), r.store.pending.items.len);
++    try testing.expect(r.store.entry(first_resident).ram and r.store.entry(first_resident).extra.job != null);
++
++    const rj = try r.store.beginRestore(disk_id, s);
++    try testing.expectEqual(@as(usize, 5), r.store.pending.items.len);
++
++    // 4. Release park #1 and wait for the restore to settle: it must run immediately after park #1, BEFORE parks #2..#4.
++    gated.openGate();
++    var got = (try r.store.settle(rj)).?;
++    defer got.deinit(gpa);
++    try testing.expectEqual(@as(u8, @truncate(10 *% 17 +% (4 * page))), got.blobs[0].bytes[0]);
++    try r.check(s, 10, 4 * page);
++    _ = try s.releaseAll();
++
++    // 5. Settle the remaining 4 parks and verify the complete execution order: park #1, restore, park #2, #3, #4.
++    try r.store.settleAll();
++    try testing.expectEqual(@as(usize, 0), r.store.pending.items.len);
++    try testing.expectEqual(@as(usize, 5), gated.log_len);
++    try testing.expectEqual(@as(@import("jobs.zig").Kind, .park), gated.log[0].kind);
++    try testing.expectEqual(tok0, gated.log[0].token);
++    try testing.expectEqual(@as(@import("jobs.zig").Kind, .restore), gated.log[1].kind);
++    try testing.expectEqual(@as(@import("jobs.zig").Kind, .park), gated.log[2].kind);
++    try testing.expectEqual(tok0 + 1, gated.log[2].token);
++    try testing.expectEqual(@as(@import("jobs.zig").Kind, .park), gated.log[3].kind);
++    try testing.expectEqual(tok0 + 2, gated.log[3].token);
++    try testing.expectEqual(@as(@import("jobs.zig").Kind, .park), gated.log[4].kind);
++    try testing.expectEqual(tok0 + 3, gated.log[4].token);
++    try testing.expectEqual(@as(u64, 5), r.store.stats.parks);
++    try testing.expectEqual(@as(u64, 1), r.store.stats.hits_disk);
++    // Only chat 5 (4 pages) remains in RAM; all other pages returned cleanly to the pool.
++    try testing.expectEqual(@as(u32, 1), r.store.ram_count);
++    try testing.expectEqual(@as(u32, 96 - 4), r.pool.available());
++}
++
++test "background writes: an admission waits for the writes whose pages it needs, and for no other" {
++    const gpa = testing.allocator;
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmpRoot(gpa, &tmp, "background-need");
++    defer gpa.free(root);
++    var r: Rank = undefined;
++    try r.init(gpa, root, 1, 0, .{ .ram_bytes = 3000, .async_io = true });
++    defer r.deinit();
++    const s = try r.pool.newSlot(64 * page);
++    for (1..5) |chat| _ = try put(gpa, &r, s, @intCast(chat), 10);
++    try testing.expectEqual(@as(usize, 3), r.store.pending.items.len);
++    const free = r.pool.available();
++    try r.store.settleFor(free); // enough pages already: no write is waited for
++    try testing.expectEqual(@as(usize, 3), r.store.pending.items.len);
++    try r.store.settleFor(free + 11); // the oldest frees 10, the next one the rest
++    try testing.expectEqual(@as(usize, 1), r.store.pending.items.len);
++    try testing.expectEqual(free + 20, r.pool.available());
++    try r.store.settleFor(free + 1000); // more than there is: every write settles, then it ends
++    try testing.expectEqual(@as(usize, 0), r.store.pending.items.len);
++}
++
+ /// One rank of the trim scenario: chats of 3, 5 and 7 pages through a small tier (odd counts: the ranks' files differ).
+ fn trimScenario(gpa: std.mem.Allocator, root: []const u8, world: u32, rank: u32, trace: *std.ArrayList(u64)) !void {
+     var r: Rank = undefined;
+-- 
+2.53.0
+

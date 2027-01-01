@@ -1,0 +1,1725 @@
+From dd496c9221148ff8497f70753df9713e57e8ca3a Mon Sep 17 00:00:00 2001
+From: perf-porter <perf-porter@local>
+Date: Fri, 1 Jan 2027 00:45:56 +0200
+Subject: [PATCH] dsv41: 0165 opt-in 4-bit E2M1 MLA compressed KV
+ (TF_DSV41_KV_FP4=1, 2x 0184)
+
+
+diff --git a/zig/kernels/cuda/deepseek_v41/attn_cuda.cu b/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
+index e9f0d2e12e..b023ebdd26 100644
+--- a/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
++++ b/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
+@@ -78,6 +78,25 @@ __device__ __forceinline__ uint32_t deq2(uint32_t two, float s0, float s1) {
+     return *reinterpret_cast<const uint32_t*>(&b);
+ }
+ 
++// 4-bit MLA compressed KV (384 B row: 224 B E2M1 NoPE nibbles + 128 B BF16 RoPE + 28 B E4M3 scales + 4 B pad)
++constexpr int FP4_ROPE_OFF = 224;
++constexpr int FP4_SC_OFF = 352;
++
++__device__ __forceinline__ float e2m1_f32(uint32_t nib) {
++    const uint32_t m = nib & 7u;
++    const uint32_t mag = (m <= 1u) ? (m * 0x3F000000u) : (((126u + (m >> 1)) << 23) | ((m & 1u) << 22));
++    return __uint_as_float(mag | ((nib & 8u) << 28));
++}
++__device__ __forceinline__ float e4m3_scale_f32(uint32_t c) {
++    const uint16_t hbits = static_cast<uint16_t>((c & 0x7Fu) << 7);
++    const __half h = *reinterpret_cast<const __half*>(&hbits);
++    return __fmul_rn(__half2float(h), 256.0f);
++}
++__device__ __forceinline__ uint32_t deq2_fp4(uint32_t n0, uint32_t n1, float s0, float s1) {
++    const __nv_bfloat162 b = __floats2bfloat162_rn(__fmul_rn(e2m1_f32(n0), s0), __fmul_rn(e2m1_f32(n1), s1));
++    return *reinterpret_cast<const uint32_t*>(&b);
++}
++
+ // a byte offset x of row `key` in the staged rows: 8-byte pieces swizzled within groups of 8 (bank-conflict free)
+ __device__ __forceinline__ int swz(int key, int x) {
+     const int ch = x >> 3;
+@@ -104,6 +123,14 @@ __device__ __forceinline__ uint32_t pair_k(const uint8_t* sm, int key, int k) {
+     }
+     return *reinterpret_cast<const uint32_t*>(sm + SM_KV + swz(key, NOPE + 2 * (k - NOPE)));
+ }
++__device__ __forceinline__ uint32_t pair_k_fp4(const uint8_t* sm, int key, int k) {
++    if (k < NOPE) {
++        const uint32_t b = sm[SM_KV + swz(key, k >> 1)];
++        const float s = e4m3_scale_f32(sm[SM_KV + swz(key, FP4_SC_OFF + (k >> 4))]);
++        return deq2_fp4(b & 0xFu, b >> 4, s, s);
++    }
++    return *reinterpret_cast<const uint32_t*>(sm + SM_KV + swz(key, FP4_ROPE_OFF + 2 * (k - NOPE)));
++}
+ 
+ // value (key, n) of the staged rows as a bf16 bit pattern / its e4m3 byte (PV's B operand: k along the keys)
+ __device__ __forceinline__ uint32_t pair_n(const uint8_t* sm, int k0, int k1, int n) {
+@@ -115,6 +142,19 @@ __device__ __forceinline__ uint32_t pair_n(const uint8_t* sm, int k0, int k1, in
+     return *reinterpret_cast<const uint16_t*>(sm + SM_KV + swz(k0, x)) |
+            (static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(sm + SM_KV + swz(k1, x))) << 16);
+ }
++__device__ __forceinline__ uint32_t pair_n_fp4(const uint8_t* sm, int k0, int k1, int n) {
++    if (n < NOPE) {
++        const int sh = (n & 1) * 4;
++        const uint32_t n0 = (sm[SM_KV + swz(k0, n >> 1)] >> sh) & 0xFu;
++        const uint32_t n1 = (sm[SM_KV + swz(k1, n >> 1)] >> sh) & 0xFu;
++        const float s0 = e4m3_scale_f32(sm[SM_KV + swz(k0, FP4_SC_OFF + (n >> 4))]);
++        const float s1 = e4m3_scale_f32(sm[SM_KV + swz(k1, FP4_SC_OFF + (n >> 4))]);
++        return deq2_fp4(n0, n1, s0, s1);
++    }
++    const int x = FP4_ROPE_OFF + 2 * (n - NOPE);
++    return *reinterpret_cast<const uint16_t*>(sm + SM_KV + swz(k0, x)) |
++           (static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(sm + SM_KV + swz(k1, x))) << 16);
++}
+ 
+ __device__ __forceinline__ void cp8(uint32_t dst, const void* src, bool ok) {
+     asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;" :: "r"(dst), "l"(src), "r"(ok ? 8 : 0));
+@@ -168,8 +208,9 @@ __device__ void merge(const Args& a, uint8_t* sm, int r, int hb) {
+         const float top = fmaxf(m, sink);
+         const float af = m == -INFINITY ? 0.f : texp(__fsub_rn(m, top));
+         const float e = sink == -INFINITY ? 0.f : texp(__fsub_rn(sink, top));
+-        fa[tid] = af;
+-        fd[tid] = __fmaf_rn(l, af, e);
++        const float den = __fmaf_rn(l, af, e);
++        fa[tid] = den > 0.f ? af : 0.f;
++        fd[tid] = den > 0.f ? den : 1.f;
+     }
+     __syncthreads();
+     const int at = row_pos<ROWS>(a, r);
+@@ -253,18 +294,28 @@ __device__ __forceinline__ void attn_body(Args a) {
+         }
+     }
+     __syncthreads();
+-    {                                                            // the rows: 72 value pieces + 1 scale piece a key
++    const bool comp_fp4 = (c < NCOMP) && ((a.flags & 4) != 0);
++    {                                                            // the rows: 72 value pieces + 1 scale piece a key (or 48 pieces for 384 B FP4)
+         const bool comp = c < NCOMP;
+         const uint8_t* V = comp ? a.cv : a.sv;
+         const uint8_t* S = comp ? a.csc : a.ssc;
+         const long long vs = comp ? a.cvs : a.svs, ss = comp ? a.css : a.sss;
+         const uint32_t base = static_cast<uint32_t>(__cvta_generic_to_shared(sm));
+-        for (int i = tid; i < CH * 73; i += NT) {
+-            const int key = i / 73, pc = i % 73, row = phys[key];
+-            const bool ok = row >= 0;
+-            const long long rr = ok ? row : 0;
+-            if (pc < 72) cp8(base + SM_KV + swz(key, pc * 8), V + rr * vs + pc * 8, ok);
+-            else cp8(base + SM_SC + key * SB, S + rr * ss, ok);
++        if (comp_fp4) {
++            for (int i = tid; i < CH * 48; i += NT) {
++                const int key = i / 48, pc = i % 48, row = phys[key];
++                const bool ok = row >= 0;
++                const long long rr = ok ? row : 0;
++                cp8(base + SM_KV + swz(key, pc * 8), V + rr * vs + pc * 8, ok);
++            }
++        } else {
++            for (int i = tid; i < CH * 73; i += NT) {
++                const int key = i / 73, pc = i % 73, row = phys[key];
++                const bool ok = row >= 0;
++                const long long rr = ok ? row : 0;
++                if (pc < 72) cp8(base + SM_KV + swz(key, pc * 8), V + rr * vs + pc * 8, ok);
++                else cp8(base + SM_SC + key * SB, S + rr * ss, ok);
++            }
+         }
+         asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;" ::: "memory");
+     }
+@@ -275,12 +326,22 @@ __device__ __forceinline__ void attn_body(Args a) {
+     {
+         const int kA = 32 * ta + 8 * n8 + g, kB = kA + 64;
+         const uint4* qf = reinterpret_cast<const uint4*>(sm + SM_Q);
++        if (comp_fp4) {
+ #pragma unroll 4
+-        for (int s = 0; s < 32; ++s) {
+-            const uint4 af = qf[s * 32 + lane];
+-            const int k0 = klo<KW>(s, t), k1 = khi<KW>(s, t);
+-            mma(sv[0], af, pair_k(sm, kA, k0), pair_k(sm, kA, k1));
+-            mma(sv[1], af, pair_k(sm, kB, k0), pair_k(sm, kB, k1));
++            for (int s = 0; s < 32; ++s) {
++                const uint4 af = qf[s * 32 + lane];
++                const int k0 = klo<KW>(s, t), k1 = khi<KW>(s, t);
++                mma(sv[0], af, pair_k_fp4(sm, kA, k0), pair_k_fp4(sm, kA, k1));
++                mma(sv[1], af, pair_k_fp4(sm, kB, k0), pair_k_fp4(sm, kB, k1));
++            }
++        } else {
++#pragma unroll 4
++            for (int s = 0; s < 32; ++s) {
++                const uint4 af = qf[s * 32 + lane];
++                const int k0 = klo<KW>(s, t), k1 = khi<KW>(s, t);
++                mma(sv[0], af, pair_k(sm, kA, k0), pair_k(sm, kA, k1));
++                mma(sv[1], af, pair_k(sm, kB, k0), pair_k(sm, kB, k1));
++            }
+         }
+     }
+     float* tmax = reinterpret_cast<float*>(sm + SM_TMAX);
+@@ -369,10 +430,18 @@ __device__ __forceinline__ void attn_body(Args a) {
+         for (int step = 0; step < 2; ++step) {
+             const uint4 af = reinterpret_cast<const uint4*>(pf)[(tile * 2 + step) * 32 + lane];
+             const int k0 = 32 * tile + klo<KW>(step, t), k1 = 32 * tile + khi<KW>(step, t);
++            if (comp_fp4) {
+ #pragma unroll
+-            for (int j = 0; j < 8; ++j) {
+-                const int n = 64 * j + 8 * warp + g;
+-                mma(acc[j], af, pair_n(sm, k0, k0 + 1, n), pair_n(sm, k1, k1 + 1, n));
++                for (int j = 0; j < 8; ++j) {
++                    const int n = 64 * j + 8 * warp + g;
++                    mma(acc[j], af, pair_n_fp4(sm, k0, k0 + 1, n), pair_n_fp4(sm, k1, k1 + 1, n));
++                }
++            } else {
++#pragma unroll
++                for (int j = 0; j < 8; ++j) {
++                    const int n = 64 * j + 8 * warp + g;
++                    mma(acc[j], af, pair_n(sm, k0, k0 + 1, n), pair_n(sm, k1, k1 + 1, n));
++                }
+             }
+         }
+     }
+@@ -484,6 +553,303 @@ inline cudaError_t dispatch(const Args& a, int kw, bool rows, bool has_hi, cudaS
+     }
+ }
+ 
++// ---- Single-CTA fused prefill attention for 4-bit MLA compressed KV (TF_DSV41_KV_FP4=1) ----
++// Grid (R, H / 16, 1), block 256, dynamic SMEM 40,960 B (2 CTAs/SM), zero partial scratch.
++struct PfFp4Args {
++    const uint16_t* q;                            // [R, H, 512] bf16 (RoPE'd)
++    const uint8_t* cv; const uint8_t* csc; long long cvs, css;
++    const int* tok; long long ts; const int* cnt;
++    const uint8_t* sv; const uint8_t* ssc; long long svs, sss;
++    const int* lo;
++    const int* pos;
++    const int* pt;
++    const float* sink; const float* cs; long long csst;
++    uint16_t* out;                                // [groups, OR, hg * 512] bf16 (group-major, matches Triton _fused)
++    int R, H, ring, psh, hg, OR;
++};
++static_assert(sizeof(PfFp4Args) == 176, "dsv41_attn::PfFp4Args ABI");
++
++constexpr int PF_SM_Q    = 0;                     // 16,384 B
++constexpr int PF_SM_KV   = 16384;                 // 32 * 576 = 18,432 B (same base as SM_KV!)
++constexpr int PF_SM_SC   = 34816;                 // 32 * 8   = 256 B (SWA FP8 scales)
++constexpr int PF_SM_S    = 35072;                 // 4 * 32 * 4 * 4 = 2,048 B (split-K=2 S half-sums)
++constexpr int PF_SM_P    = 37120;                 // 2 * 32 * 16 = 1,024 B (P A fragments for 1 tile)
++constexpr int PF_SM_TMAX = 38144;                 // 4 * 16 * 4 = 256 B
++constexpr int PF_SM_WSUM = 38400;                 // 4 * 16 * 4 = 256 B
++constexpr int PF_SM_ROW  = 38656;                 // 5 * 16 * 4 = 320 B (m, l, nm, alpha, active)
++constexpr int PF_SM_PHYS = 38976;                 // 32 * 4 = 128 B
++constexpr int PF_SMEM    = 40960;
++static_assert(PF_SM_KV == SM_KV && PF_SM_PHYS + 128 <= PF_SMEM, "pf_fused_fp4 SMEM");
++
++__device__ __forceinline__ uint32_t pf_pair_k_fp8(const uint8_t* sm, int key, int k) {
++    if (k < NOPE) {
++        const uint32_t two = *reinterpret_cast<const uint16_t*>(sm + PF_SM_KV + swz(key, k));
++        const float s = pow2b(sm[PF_SM_SC + key * SB + (k >> 6)]);
++        return deq2(two, s, s);
++    }
++    return *reinterpret_cast<const uint32_t*>(sm + PF_SM_KV + swz(key, NOPE + 2 * (k - NOPE)));
++}
++__device__ __forceinline__ uint32_t pf_pair_n_fp8(const uint8_t* sm, int k0, int k1, int n) {
++    if (n < NOPE) {
++        const uint32_t two = sm[PF_SM_KV + swz(k0, n)] | (static_cast<uint32_t>(sm[PF_SM_KV + swz(k1, n)]) << 8);
++        return deq2(two, pow2b(sm[PF_SM_SC + k0 * SB + (n >> 6)]), pow2b(sm[PF_SM_SC + k1 * SB + (n >> 6)]));
++    }
++    const int x = NOPE + 2 * (n - NOPE);
++    return *reinterpret_cast<const uint16_t*>(sm + PF_SM_KV + swz(k0, x)) |
++           (static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(sm + PF_SM_KV + swz(k1, x))) << 16);
++}
++
++template <bool IS_FP4>
++__device__ __forceinline__ void pf_tile_step(uint8_t* sm, float (&acc)[8][4]) {
++    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
++    const int n8 = warp & 3, ta = warp >> 2;
++    const int* phys = reinterpret_cast<const int*>(sm + PF_SM_PHYS);
++    const uint4* qf = reinterpret_cast<const uint4*>(sm + PF_SM_Q);
++    float* sm_s = reinterpret_cast<float*>(sm + PF_SM_S);
++    float* tmax = reinterpret_cast<float*>(sm + PF_SM_TMAX);
++    float* wsum = reinterpret_cast<float*>(sm + PF_SM_WSUM);
++    float* rowv = reinterpret_cast<float*>(sm + PF_SM_ROW); // [0..15] m, [16..31] l, [32..47] nm, [48..63] alpha, [64..79] act
++    const float NINF = -INFINITY;
++
++    float sv[4] = {0.f, 0.f, 0.f, 0.f};
++    const int kA = 8 * n8 + g;
++    const int s0 = ta * 16;
++#pragma unroll 4
++    for (int s = s0; s < s0 + 16; ++s) {
++        const uint4 af = qf[s * 32 + lane];
++        const int k0 = klo<4>(s, t), k1 = khi<4>(s, t);
++        if constexpr (IS_FP4) {
++            mma(sv, af, pair_k_fp4(sm, kA, k0), pair_k_fp4(sm, kA, k1));
++        } else {
++            mma(sv, af, pf_pair_k_fp8(sm, kA, k0), pf_pair_k_fp8(sm, kA, k1));
++        }
++    }
++    if (ta == 1) {
++        float* dst = sm_s + (n8 * 32 + lane) * 4;
++        dst[0] = sv[0]; dst[1] = sv[1]; dst[2] = sv[2]; dst[3] = sv[3];
++    }
++    __syncthreads();
++    bool v0 = false, v1 = false;
++    if (ta == 0) {
++        const float* src = sm_s + (n8 * 32 + lane) * 4;
++        sv[0] = __fadd_rn(sv[0], src[0]);
++        sv[1] = __fadd_rn(sv[1], src[1]);
++        sv[2] = __fadd_rn(sv[2], src[2]);
++        sv[3] = __fadd_rn(sv[3], src[3]);
++        const int kc = 8 * n8 + 2 * t;
++        v0 = phys[kc] >= 0;
++        v1 = phys[kc + 1] >= 0;
++        sv[0] = v0 ? __fmul_rn(sv[0], __int_as_float(0x3D3504F3)) : NINF;
++        sv[1] = v1 ? __fmul_rn(sv[1], __int_as_float(0x3D3504F3)) : NINF;
++        sv[2] = v0 ? __fmul_rn(sv[2], __int_as_float(0x3D3504F3)) : NINF;
++        sv[3] = v1 ? __fmul_rn(sv[3], __int_as_float(0x3D3504F3)) : NINF;
++        float m0 = fmaxf(sv[0], sv[1]), m1 = fmaxf(sv[2], sv[3]);
++        m0 = fmaxf(m0, __shfl_xor_sync(FULL, m0, 2));
++        m0 = fmaxf(m0, __shfl_xor_sync(FULL, m0, 1));
++        m1 = fmaxf(m1, __shfl_xor_sync(FULL, m1, 2));
++        m1 = fmaxf(m1, __shfl_xor_sync(FULL, m1, 1));
++        if (t == 0) {
++            tmax[n8 * 16 + g] = m0;
++            tmax[n8 * 16 + g + 8] = m1;
++        }
++    }
++    __syncthreads();
++    if (tid < BMQ) {
++        const float tm = fmaxf(fmaxf(tmax[tid], tmax[16 + tid]), fmaxf(tmax[32 + tid], tmax[48 + tid]));
++        const float m = rowv[tid];
++        const bool act = tm != NINF;
++        const float nm = act ? fmaxf(m, tm) : m;
++        const float al = act ? (m == NINF ? 0.f : texp(__fsub_rn(m, nm))) : 1.f;
++        rowv[tid] = nm;
++        rowv[32 + tid] = nm;
++        rowv[48 + tid] = al;
++        rowv[64 + tid] = act ? 1.f : 0.f;
++    }
++    __syncthreads();
++    uint32_t* pf = reinterpret_cast<uint32_t*>(sm + PF_SM_P);
++    if (ta == 0) {
++        float p[4];
++        for (int e = 0; e < 4; ++e) {
++            const int row = g + (e >> 1) * 8;
++            const bool act = rowv[64 + row] != 0.f;
++            const bool vld = (e & 1) ? v1 : v0;
++            p[e] = (vld && act) ? texp(__fsub_rn(sv[e], rowv[32 + row])) : 0.f;
++        }
++        float a0 = __fadd_rn(p[0], p[1]), a1 = __fadd_rn(p[2], p[3]);
++        a0 = __fadd_rn(a0, __shfl_xor_sync(FULL, a0, 2));
++        a0 = __fadd_rn(a0, __shfl_xor_sync(FULL, a0, 1));
++        a1 = __fadd_rn(a1, __shfl_xor_sync(FULL, a1, 2));
++        a1 = __fadd_rn(a1, __shfl_xor_sync(FULL, a1, 1));
++        if (t == 0) {
++            wsum[n8 * 16 + g] = a0;
++            wsum[n8 * 16 + g + 8] = a1;
++        }
++        int step, tq, hi;
++        frag_of<4>(8 * n8 + 2 * t, step, tq, hi);
++        const __nv_bfloat162 lo2 = __floats2bfloat162_rn(p[0], p[1]), hi2 = __floats2bfloat162_rn(p[2], p[3]);
++        uint32_t* f = pf + (step * 32 + g * 4 + tq) * 4;
++        f[2 * hi] = *reinterpret_cast<const uint32_t*>(&lo2);
++        f[2 * hi + 1] = *reinterpret_cast<const uint32_t*>(&hi2);
++    }
++    __syncthreads();
++    if (tid < BMQ) {
++        const float sum = __fadd_rn(__fadd_rn(wsum[tid], wsum[32 + tid]), __fadd_rn(wsum[16 + tid], wsum[48 + tid]));
++        rowv[16 + tid] = __fmaf_rn(rowv[16 + tid], rowv[48 + tid], sum);
++    }
++    const float al0 = rowv[48 + g], al1 = rowv[48 + g + 8];
++#pragma unroll
++    for (int j = 0; j < 8; ++j) {
++        acc[j][0] = __fmul_rn(acc[j][0], al0);
++        acc[j][1] = __fmul_rn(acc[j][1], al0);
++        acc[j][2] = __fmul_rn(acc[j][2], al1);
++        acc[j][3] = __fmul_rn(acc[j][3], al1);
++    }
++    for (int step = 0; step < 2; ++step) {
++        const uint4 af = reinterpret_cast<const uint4*>(pf)[step * 32 + lane];
++        const int k0 = klo<4>(step, t), k1 = khi<4>(step, t);
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++            const int n = 64 * j + 8 * warp + g;
++            if constexpr (IS_FP4) {
++                mma(acc[j], af, pair_n_fp4(sm, k0, k0 + 1, n), pair_n_fp4(sm, k1, k1 + 1, n));
++            } else {
++                mma(acc[j], af, pf_pair_n_fp8(sm, k0, k0 + 1, n), pf_pair_n_fp8(sm, k1, k1 + 1, n));
++            }
++        }
++    }
++    __syncthreads();
++}
++
++extern "C" __global__ void __launch_bounds__(NT, 2) pf_fused_fp4_kernel(const PfFp4Args a) {
++    extern __shared__ __align__(16) uint8_t pf_sm[];
++    uint8_t* const sm = pf_sm;
++    const int r = blockIdx.x, hb = blockIdx.y;
++    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
++    const int H = a.H;
++    {
++        const uint16_t* qb = a.q + (static_cast<long long>(r) * H + hb * BMQ) * D;
++        for (int i = tid; i < 32 * 32; i += NT) {
++            const int s = i >> 5, ln = i & 31, gg = ln >> 2, tt = ln & 3;
++            const int k0 = klo<4>(s, tt), k1 = khi<4>(s, tt);
++            uint4 f;
++            f.x = *reinterpret_cast<const uint32_t*>(qb + gg * D + k0);
++            f.y = *reinterpret_cast<const uint32_t*>(qb + (gg + 8) * D + k0);
++            f.z = *reinterpret_cast<const uint32_t*>(qb + gg * D + k1);
++            f.w = *reinterpret_cast<const uint32_t*>(qb + (gg + 8) * D + k1);
++            reinterpret_cast<uint4*>(sm + PF_SM_Q)[i] = f;
++        }
++    }
++    float* rowv = reinterpret_cast<float*>(sm + PF_SM_ROW);
++    if (tid < BMQ) {
++        rowv[tid] = -INFINITY;
++        rowv[16 + tid] = 0.f;
++    }
++    __syncthreads();
++    float acc[8][4];
++#pragma unroll
++    for (int j = 0; j < 8; ++j)
++        for (int e = 0; e < 4; ++e) acc[j][e] = 0.f;
++    int* phys = reinterpret_cast<int*>(sm + PF_SM_PHYS);
++    const uint32_t base = static_cast<uint32_t>(__cvta_generic_to_shared(sm));
++
++    // 1. Compressed FP4 tiles (32 keys per tile, 384 B/row)
++    const int ncomp = a.cnt[r];
++    for (int t0 = 0; t0 < ncomp; t0 += 32) {
++        if (tid < 32) {
++            int row = -1;
++            const int idx = t0 + tid;
++            if (idx < ncomp) {
++                const int tk = a.tok[static_cast<long long>(r) * a.ts + idx];
++                if (tk >= 0) {
++                    row = tk;
++                    if (a.psh > 0) row = (a.pt[tk >> a.psh] << a.psh) + (tk & ((1 << a.psh) - 1));
++                }
++            }
++            phys[tid] = row;
++        }
++        __syncthreads();
++        for (int i = tid; i < 32 * 48; i += NT) {
++            const int key = i / 48, pc = i % 48, row = phys[key];
++            const bool ok = row >= 0;
++            const long long rr = ok ? row : 0;
++            cp8(base + PF_SM_KV + swz(key, pc * 8), a.cv + rr * a.cvs + pc * 8, ok);
++        }
++        asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;" ::: "memory");
++        __syncthreads();
++        pf_tile_step<true>(sm, acc);
++    }
++
++    // 2. SWA FP8 window tiles (4 tiles of 32 keys = 128 keys)
++    const int hi = a.pos[0] + r;
++    const int lo_r = max(a.lo[r], hi - (WINDOW - 1));
++    for (int tile = 0; tile < 4; ++tile) {
++        if (tid < 32) {
++            const int p = hi - (WINDOW - 1) + tile * 32 + tid;
++            phys[tid] = (p >= lo_r && p >= 0) ? (p % a.ring) : -1;
++        }
++        __syncthreads();
++        for (int i = tid; i < 32 * 73; i += NT) {
++            const int key = i / 73, pc = i % 73, row = phys[key];
++            const bool ok = row >= 0;
++            const long long rr = ok ? row : 0;
++            if (pc < 72) cp8(base + PF_SM_KV + swz(key, pc * 8), a.sv + rr * a.svs + pc * 8, ok);
++            else cp8(base + PF_SM_SC + key * SB, a.ssc + rr * a.sss, ok);
++        }
++        asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;" ::: "memory");
++        __syncthreads();
++        pf_tile_step<false>(sm, acc);
++    }
++
++    // 3. Sink normalization + inverse RoPE + group-major BF16 store
++    float* fa = rowv + 32;
++    float* fd = rowv + 48;
++    if (tid < BMQ) {
++        const int h = hb * BMQ + tid;
++        const float m = rowv[tid], l = rowv[16 + tid];
++        const float sink = a.sink[h];
++        const float top = fmaxf(m, sink);
++        const float af = m == -INFINITY ? 0.f : texp(__fsub_rn(m, top));
++        const float e = sink == -INFINITY ? 0.f : texp(__fsub_rn(sink, top));
++        const float den = __fmaf_rn(l, af, e);
++        fa[tid] = den > 0.f ? af : 0.f;
++        fd[tid] = den > 0.f ? den : 1.f;
++    }
++    __syncthreads();
++    const float* csr = a.cs + static_cast<long long>(hi) * a.csst;
++    const int hg = a.hg;
++    const long long or_stride = static_cast<long long>(a.OR);
++    const int h0 = hb * BMQ + g, h1 = h0 + 8;
++    const int gi0 = h0 / hg, lh0 = h0 - gi0 * hg;
++    const int gi1 = h1 / hg, lh1 = h1 - gi1 * hg;
++    uint16_t* dst0 = a.out + ((gi0 * or_stride + r) * hg + lh0) * D;
++    uint16_t* dst1 = a.out + ((gi1 * or_stride + r) * hg + lh1) * D;
++    const float af0 = fa[g], fd0 = fd[g], af1 = fa[g + 8], fd1 = fd[g + 8];
++#pragma unroll
++    for (int j = 0; j < 8; ++j) {
++        const int d = 64 * j + 8 * warp + 2 * t;
++        const int p = d >> 1;
++        const float c = p >= 224 ? csr[p - 224] : 1.f, sn = p >= 224 ? csr[32 + p - 224] : 0.f;
++        {
++            const float x0 = div_full(__fmul_rn(acc[j][0], af0), fd0);
++            const float x1 = div_full(__fmul_rn(acc[j][1], af0), fd0);
++            const __nv_bfloat16 b0 = __float2bfloat16_rn(__fmaf_rn(x0, c, __fmul_rn(x1, sn)));
++            const __nv_bfloat16 b1 = __float2bfloat16_rn(__fmaf_rn(x1, c, -__fmul_rn(x0, sn)));
++            *reinterpret_cast<uint32_t*>(dst0 + d) =
++                static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(&b0)) |
++                (static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(&b1)) << 16);
++        }
++        {
++            const float x0 = div_full(__fmul_rn(acc[j][2], af1), fd1);
++            const float x1 = div_full(__fmul_rn(acc[j][3], af1), fd1);
++            const __nv_bfloat16 b0 = __float2bfloat16_rn(__fmaf_rn(x0, c, __fmul_rn(x1, sn)));
++            const __nv_bfloat16 b1 = __float2bfloat16_rn(__fmaf_rn(x1, c, -__fmul_rn(x0, sn)));
++            *reinterpret_cast<uint32_t*>(dst1 + d) =
++                static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(&b0)) |
++                (static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(&b1)) << 16);
++        }
++    }
++}
++
+ }  // namespace dsv41_attn
+ 
+ #ifndef DSV41_ATTN_NO_TORCH      // the compile test builds the kernels alone (nvcc, no torch headers)
+diff --git a/zig/kernels/cuda/deepseek_v41/attn_split.cuh b/zig/kernels/cuda/deepseek_v41/attn_split.cuh
+index fe73578f1d..68dd6f06b2 100644
+--- a/zig/kernels/cuda/deepseek_v41/attn_split.cuh
++++ b/zig/kernels/cuda/deepseek_v41/attn_split.cuh
+@@ -69,6 +69,16 @@ __device__ __forceinline__ uint32_t spair_k(const uint8_t* sm, int key, int ck,
+     }
+     return *reinterpret_cast<const uint32_t*>(sm + G::SM_KS + swz16(key, NOPE + 2 * (k - NOPE), VB));
+ }
++template <int P>
++__device__ __forceinline__ uint32_t spair_k_fp4(const uint8_t* sm, int key, int k) {
++    using G = Split<P>;
++    if (k < NOPE) {
++        const uint32_t b = sm[G::SM_KS + swz16(key, k >> 1, VB)];
++        const float s = e4m3_scale_f32(sm[G::SM_KS + swz16(key, FP4_SC_OFF + (k >> 4), VB)]);
++        return deq2_fp4(b & 0xFu, b >> 4, s, s);
++    }
++    return *reinterpret_cast<const uint32_t*>(sm + G::SM_KS + swz16(key, FP4_ROPE_OFF + 2 * (k - NOPE), VB));
++}
+ 
+ // P > 1: S's B operands dequantized once into bf16 pairs, word k / 2 of S row `key` at w ^ bsw(key): conflict-free
+ template <int KW> __device__ __forceinline__ int bsw(int key) {
+@@ -93,6 +103,21 @@ __device__ __forceinline__ uint32_t spair_n(const uint8_t* sm, int k0, int k1, i
+     return *reinterpret_cast<const uint16_t*>(sm + G::SM_KP + swz16(k0, x, G::SLB)) |
+            (static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(sm + G::SM_KP + swz16(k1, x, G::SLB))) << 16);
+ }
++template <int P>
++__device__ __forceinline__ uint32_t spair_n_fp4(const uint8_t* sm, int k0, int k1, int n) {
++    using G = Split<P>;
++    if (n < NOPE) {
++        const int sh = (n & 1) * 4;
++        const uint32_t n0 = (sm[G::SM_KP + swz16(k0, n >> 1, VB)] >> sh) & 0xFu;
++        const uint32_t n1 = (sm[G::SM_KP + swz16(k1, n >> 1, VB)] >> sh) & 0xFu;
++        const float s0 = e4m3_scale_f32(sm[G::SM_KP + swz16(k0, FP4_SC_OFF + (n >> 4), VB)]);
++        const float s1 = e4m3_scale_f32(sm[G::SM_KP + swz16(k1, FP4_SC_OFF + (n >> 4), VB)]);
++        return deq2_fp4(n0, n1, s0, s1);
++    }
++    const int x = FP4_ROPE_OFF + 2 * (n - NOPE);
++    return *reinterpret_cast<const uint16_t*>(sm + G::SM_KP + swz16(k0, x, VB)) |
++           (static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(sm + G::SM_KP + swz16(k1, x, VB))) << 16);
++}
+ 
+ // P > 1: PV's B pairs dequantized once, word (key pair kp, column x) at x ^ vsw(kp): conflict-free
+ template <int KW> __device__ __forceinline__ int vsw(int kp) { return (KW == 4 ? (kp >> 1) & 3 : kp & 3) << 3; }
+@@ -375,6 +400,56 @@ __device__ __forceinline__ uint32_t spair_n2_remote(const uint8_t* sm, int rk0,
+            (static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(sm + G::SM_RS + swz16(rk1, x, G::SLB))) << 16);
+ }
+ 
++__device__ __forceinline__ uint32_t spair_k2_fp4(const uint8_t* sm, int key, int k) {
++    using G = Split<2>;
++    if (k < NOPE) {
++        const uint32_t b = sm[G::SM_LF + swz16(key, k >> 1, VB)];
++        const float s = e4m3_scale_f32(sm[G::SM_LF + swz16(key, FP4_SC_OFF + (k >> 4), VB)]);
++        return deq2_fp4(b & 0xFu, b >> 4, s, s);
++    }
++    return *reinterpret_cast<const uint32_t*>(sm + G::SM_LF + swz16(key, FP4_ROPE_OFF + 2 * (k - NOPE), VB));
++}
++
++__device__ __forceinline__ uint32_t spair_n2_local_fp4(const uint8_t* sm, int lk0, int lk1, int n) {
++    using G = Split<2>;
++    if (n < NOPE) {
++        const int sh = (n & 1) * 4;
++        const uint32_t n0 = (sm[G::SM_LF + swz16(lk0, n >> 1, VB)] >> sh) & 0xFu;
++        const uint32_t n1 = (sm[G::SM_LF + swz16(lk1, n >> 1, VB)] >> sh) & 0xFu;
++        const float s0 = e4m3_scale_f32(sm[G::SM_LF + swz16(lk0, FP4_SC_OFF + (n >> 4), VB)]);
++        const float s1 = e4m3_scale_f32(sm[G::SM_LF + swz16(lk1, FP4_SC_OFF + (n >> 4), VB)]);
++        return deq2_fp4(n0, n1, s0, s1);
++    }
++    const int x = FP4_ROPE_OFF + 2 * (n - NOPE);
++    return *reinterpret_cast<const uint16_t*>(sm + G::SM_LF + swz16(lk0, x, VB)) |
++           (static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(sm + G::SM_LF + swz16(lk1, x, VB))) << 16);
++}
++
++__device__ __forceinline__ uint32_t spair_n2_remote_fp4(const uint8_t* sm, int rk0, int rk1, int n, int k) {
++    using G = Split<2>;
++    if (k == 0) {
++        const int sh = (n & 1) * 4;
++        const uint32_t n0 = (sm[G::SM_RS + swz16(rk0, n >> 1, G::SLB)] >> sh) & 0xFu;
++        const uint32_t n1 = (sm[G::SM_RS + swz16(rk1, n >> 1, G::SLB)] >> sh) & 0xFu;
++        const float s0 = e4m3_scale_f32(sm[G::SM_RS + swz16(rk0, 128 + (n >> 4), G::SLB)]);
++        const float s1 = e4m3_scale_f32(sm[G::SM_RS + swz16(rk1, 128 + (n >> 4), G::SLB)]);
++        return deq2_fp4(n0, n1, s0, s1);
++    }
++    if (n < NOPE) {
++        const int sh = (n & 1) * 4;
++        const int off = (n - 256) >> 1;
++        const int sc_off = 240 + ((n - 256) >> 4);
++        const uint32_t n0 = (sm[G::SM_RS + swz16(rk0, off, G::SLB)] >> sh) & 0xFu;
++        const uint32_t n1 = (sm[G::SM_RS + swz16(rk1, off, G::SLB)] >> sh) & 0xFu;
++        const float s0 = e4m3_scale_f32(sm[G::SM_RS + swz16(rk0, sc_off, G::SLB)]);
++        const float s1 = e4m3_scale_f32(sm[G::SM_RS + swz16(rk1, sc_off, G::SLB)]);
++        return deq2_fp4(n0, n1, s0, s1);
++    }
++    const int x = 96 + 2 * (n - NOPE);
++    return *reinterpret_cast<const uint16_t*>(sm + G::SM_RS + swz16(rk0, x, G::SLB)) |
++           (static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(sm + G::SM_RS + swz16(rk1, x, G::SLB))) << 16);
++}
++
+ template <int KW, bool ROWS, bool HAS_HI, bool PART>
+ __device__ __forceinline__ void split2_body(const Args& a, uint8_t* sm) {
+     using G = Split<2>;
+@@ -438,6 +513,7 @@ __device__ __forceinline__ void split2_body(const Args& a, uint8_t* sm) {
+         phys[tid] = row;
+     }
+     __syncthreads();
++    const bool comp_fp4 = (c < NCOMP) && ((a.flags & 4) != 0);
+     {
+         const bool comp = c < NCOMP;
+         const uint8_t* V = comp ? a.cv : a.sv;
+@@ -445,22 +521,44 @@ __device__ __forceinline__ void split2_body(const Args& a, uint8_t* sm) {
+         const long long vs = comp ? a.cvs : a.svs, ss = comp ? a.css : a.sss;
+         const bool v16 = ((reinterpret_cast<uintptr_t>(V) | static_cast<uintptr_t>(vs)) & 15) == 0;
+         const uint32_t base = static_cast<uint32_t>(__cvta_generic_to_shared(sm));
+-        const int x0 = col2byte(G::W * k), nsl = (col2byte(G::W * k + G::W) - x0) / 16;
+         const int local_off = G::KS * k;
+-        for (int i = tid; i < G::KS * (VB / 16); i += NT) {
+-            const int key = i / (VB / 16), pc = i % (VB / 16), row = phys[local_off + key];
+-            const long long rr = row >= 0 ? row : 0;
+-            stage_piece(base, G::SM_LF, key, VB, pc, V + rr * vs + pc * 16, row >= 0, v16);
+-        }
+         const int remote_off = G::KS * (1 - k);
+-        for (int i = tid; i < G::KS * nsl; i += NT) {
+-            const int key = i / nsl, pc = i % nsl, row = phys[remote_off + key];
+-            const long long rr = row >= 0 ? row : 0;
+-            stage_piece(base, G::SM_RS, key, G::SLB, pc, V + rr * vs + x0 + pc * 16, row >= 0, v16);
+-        }
+-        for (int key = tid; key < CH; key += NT) {
+-            const int row = phys[key];
+-            cp8(base + G::SM_SC + key * SB, S + (row >= 0 ? row : 0) * ss, row >= 0);
++        if (comp_fp4) {
++            for (int i = tid; i < G::KS * 24; i += NT) {
++                const int key = i / 24, pc = i % 24, row = phys[local_off + key];
++                const long long rr = row >= 0 ? row : 0;
++                stage_piece(base, G::SM_LF, key, VB, pc, V + rr * vs + pc * 16, row >= 0, v16);
++            }
++            if (k == 0) {
++                for (int i = tid; i < G::KS * 9; i += NT) {
++                    const int key = i / 9, pc = i % 9, row = phys[remote_off + key];
++                    const long long rr = row >= 0 ? row : 0;
++                    const int src_off = pc < 8 ? pc * 16 : FP4_SC_OFF;
++                    stage_piece(base, G::SM_RS, key, G::SLB, pc, V + rr * vs + src_off, row >= 0, v16);
++                }
++            } else {
++                for (int i = tid; i < G::KS * 16; i += NT) {
++                    const int key = i / 16, pc = i % 16, row = phys[remote_off + key];
++                    const long long rr = row >= 0 ? row : 0;
++                    stage_piece(base, G::SM_RS, key, G::SLB, pc, V + rr * vs + 128 + pc * 16, row >= 0, v16);
++                }
++            }
++        } else {
++            const int x0 = col2byte(G::W * k), nsl = (col2byte(G::W * k + G::W) - x0) / 16;
++            for (int i = tid; i < G::KS * (VB / 16); i += NT) {
++                const int key = i / (VB / 16), pc = i % (VB / 16), row = phys[local_off + key];
++                const long long rr = row >= 0 ? row : 0;
++                stage_piece(base, G::SM_LF, key, VB, pc, V + rr * vs + pc * 16, row >= 0, v16);
++            }
++            for (int i = tid; i < G::KS * nsl; i += NT) {
++                const int key = i / nsl, pc = i % nsl, row = phys[remote_off + key];
++                const long long rr = row >= 0 ? row : 0;
++                stage_piece(base, G::SM_RS, key, G::SLB, pc, V + rr * vs + x0 + pc * 16, row >= 0, v16);
++            }
++            for (int key = tid; key < CH; key += NT) {
++                const int row = phys[key];
++                cp8(base + G::SM_SC + key * SB, S + (row >= 0 ? row : 0) * ss, row >= 0);
++            }
+         }
+         asm volatile("cp.async.commit_group;" ::: "memory");
+     }
+@@ -479,11 +577,20 @@ __device__ __forceinline__ void split2_body(const Args& a, uint8_t* sm) {
+     const uint4* qf = reinterpret_cast<const uint4*>(sm + G::SM_Q);
+     const int lk = 32 * ltile + 8 * n8 + g;
+     const int ck = G::KS * k + lk;
++    if (comp_fp4) {
++#pragma unroll 4
++        for (int s = 0; s < 32; ++s) {
++            const uint4 af = qf[s * 32 + lane];
++            const int k0 = klo<KW>(s, t), k1 = khi<KW>(s, t);
++            mma(sv, af, spair_k2_fp4(sm, lk, k0), spair_k2_fp4(sm, lk, k1));
++        }
++    } else {
+ #pragma unroll 4
+-    for (int s = 0; s < 32; ++s) {
+-        const uint4 af = qf[s * 32 + lane];
+-        const int k0 = klo<KW>(s, t), k1 = khi<KW>(s, t);
+-        mma(sv, af, spair_k2(sm, lk, ck, k0), spair_k2(sm, lk, ck, k1));
++        for (int s = 0; s < 32; ++s) {
++            const uint4 af = qf[s * 32 + lane];
++            const int k0 = klo<KW>(s, t), k1 = khi<KW>(s, t);
++            mma(sv, af, spair_k2(sm, lk, ck, k0), spair_k2(sm, lk, ck, k1));
++        }
+     }
+     const int kc = 32 * tile + 8 * n8 + 2 * t;
+     const bool v0 = phys[kc] >= 0, v1 = phys[kc + 1] >= 0;
+@@ -589,15 +696,29 @@ __device__ __forceinline__ void split2_body(const Args& a, uint8_t* sm) {
+             const int dk0 = klo<KW>(step, t), dk1 = khi<KW>(step, t);
+             const int ck0 = 32 * tl + dk0, ck1 = 32 * tl + dk1;
+             const int rk0 = base_key + dk0, rk1 = base_key + dk1;
++            if (comp_fp4) {
+ #pragma unroll
+-            for (int j = 0; j < G::J; ++j) {
+-                const int n = 64 * (G::J * k + j) + 8 * warp + g;
+-                if (is_local) {
+-                    mma(acc[j], af, spair_n2_local(sm, rk0, rk0 + 1, ck0, ck0 + 1, n),
+-                        spair_n2_local(sm, rk1, rk1 + 1, ck1, ck1 + 1, n));
+-                } else {
+-                    mma(acc[j], af, spair_n2_remote(sm, rk0, rk0 + 1, ck0, ck0 + 1, n, x0),
+-                        spair_n2_remote(sm, rk1, rk1 + 1, ck1, ck1 + 1, n, x0));
++                for (int j = 0; j < G::J; ++j) {
++                    const int n = 64 * (G::J * k + j) + 8 * warp + g;
++                    if (is_local) {
++                        mma(acc[j], af, spair_n2_local_fp4(sm, rk0, rk0 + 1, n),
++                            spair_n2_local_fp4(sm, rk1, rk1 + 1, n));
++                    } else {
++                        mma(acc[j], af, spair_n2_remote_fp4(sm, rk0, rk0 + 1, n, k),
++                            spair_n2_remote_fp4(sm, rk1, rk1 + 1, n, k));
++                    }
++                }
++            } else {
++#pragma unroll
++                for (int j = 0; j < G::J; ++j) {
++                    const int n = 64 * (G::J * k + j) + 8 * warp + g;
++                    if (is_local) {
++                        mma(acc[j], af, spair_n2_local(sm, rk0, rk0 + 1, ck0, ck0 + 1, n),
++                            spair_n2_local(sm, rk1, rk1 + 1, ck1, ck1 + 1, n));
++                    } else {
++                        mma(acc[j], af, spair_n2_remote(sm, rk0, rk0 + 1, ck0, ck0 + 1, n, x0),
++                            spair_n2_remote(sm, rk1, rk1 + 1, ck1, ck1 + 1, n, x0));
++                    }
+                 }
+             }
+         }
+@@ -713,6 +834,7 @@ __global__ void __launch_bounds__(NT, 1) split_kernel(Args a) {
+         phys[tid] = row;
+     }
+     __syncthreads();
++    const bool comp_fp4 = (c < NCOMP) && ((a.flags & 4) != 0);
+     {                                                            // the rows in flight before q's fragments
+         const bool comp = c < NCOMP;
+         const uint8_t* V = comp ? a.cv : a.sv;
+@@ -720,22 +842,51 @@ __global__ void __launch_bounds__(NT, 1) split_kernel(Args a) {
+         const long long vs = comp ? a.cvs : a.svs, ss = comp ? a.css : a.sss;
+         const bool v16 = ((reinterpret_cast<uintptr_t>(V) | static_cast<uintptr_t>(vs)) & 15) == 0;
+         const uint32_t base = static_cast<uint32_t>(__cvta_generic_to_shared(sm));
+-        const int x0 = col2byte(G::W * k), nsl = (col2byte(G::W * k + G::W) - x0) / 16;   // the slice's pieces a key
+-        for (int i = tid; i < CH * nsl; i += NT) {
+-            const int key = i / nsl, pc = i % nsl, row = phys[key];
+-            const long long rr = row >= 0 ? row : 0;
+-            stage_piece(base, G::SM_KP, key, G::SLB, pc, V + rr * vs + x0 + pc * 16, row >= 0, v16);
+-        }
+-        if (P > 1) {                                             // the S tiles' whole rows
+-            for (int i = tid; i < G::KS * (VB / 16); i += NT) {
+-                const int key = i / (VB / 16), pc = i % (VB / 16), row = phys[G::KS * k + key];
++        if (comp_fp4) {
++            if constexpr (P == 1) {
++                static_assert(G::SM_KS == G::SM_KP, "P=1 must alias SM_KS and SM_KP");
++                for (int i = tid; i < CH * 24; i += NT) {
++                    const int key = i / 24, pc = i % 24, row = phys[key];
++                    const long long rr = row >= 0 ? row : 0;
++                    stage_piece(base, G::SM_KP, key, VB, pc, V + rr * vs + pc * 16, row >= 0, v16);
++                }
++            } else {
++                static_assert(P == 4, "generic FP4 split staging expects P == 4 (P == 2 uses split2_body)");
++                // P == 4: k in 0..2 loads 4 value pieces + 1 scale piece (80 B <= 192 B); k == 3 loads 10 value + 1 scale (176 B <= 192 B)
++                const int nval = (k == 3) ? 10 : 4;
++                const int ntot = nval + 1;
++                const int voff = k * 64;
++                const int soff = (k < 2) ? FP4_SC_OFF : (FP4_SC_OFF + 16);
++                for (int i = tid; i < CH * ntot; i += NT) {
++                    const int key = i / ntot, pc = i % ntot, row = phys[key];
++                    const long long rr = row >= 0 ? row : 0;
++                    const int src_off = (pc < nval) ? (voff + pc * 16) : soff;
++                    stage_piece(base, G::SM_KP, key, G::SLB, pc, V + rr * vs + src_off, row >= 0, v16);
++                }
++                for (int i = tid; i < G::KS * 24; i += NT) {
++                    const int key = i / 24, pc = i % 24, row = phys[G::KS * k + key];
++                    const long long rr = row >= 0 ? row : 0;
++                    stage_piece(base, G::SM_KS, key, VB, pc, V + rr * vs + pc * 16, row >= 0, v16);
++                }
++            }
++        } else {
++            const int x0 = col2byte(G::W * k), nsl = (col2byte(G::W * k + G::W) - x0) / 16;   // the slice's pieces a key
++            for (int i = tid; i < CH * nsl; i += NT) {
++                const int key = i / nsl, pc = i % nsl, row = phys[key];
+                 const long long rr = row >= 0 ? row : 0;
+-                stage_piece(base, G::SM_KS, key, VB, pc, V + rr * vs + pc * 16, row >= 0, v16);
++                stage_piece(base, G::SM_KP, key, G::SLB, pc, V + rr * vs + x0 + pc * 16, row >= 0, v16);
++            }
++            if (P > 1) {                                             // the S tiles' whole rows
++                for (int i = tid; i < G::KS * (VB / 16); i += NT) {
++                    const int key = i / (VB / 16), pc = i % (VB / 16), row = phys[G::KS * k + key];
++                    const long long rr = row >= 0 ? row : 0;
++                    stage_piece(base, G::SM_KS, key, VB, pc, V + rr * vs + pc * 16, row >= 0, v16);
++                }
++            }
++            for (int key = tid; key < CH; key += NT) {
++                const int row = phys[key];
++                cp8(base + G::SM_SC + key * SB, S + (row >= 0 ? row : 0) * ss, row >= 0);
+             }
+-        }
+-        for (int key = tid; key < CH; key += NT) {
+-            const int row = phys[key];
+-            cp8(base + G::SM_SC + key * SB, S + (row >= 0 ? row : 0) * ss, row >= 0);
+         }
+         asm volatile("cp.async.commit_group;" ::: "memory");
+     }
+@@ -743,12 +894,24 @@ __global__ void __launch_bounds__(NT, 1) split_kernel(Args a) {
+     for (int u = 0; u < 32 * 32 / NT; ++u) reinterpret_cast<uint4*>(sm + G::SM_Q)[tid + u * NT] = qv[u];
+     asm volatile("cp.async.wait_group 0;" ::: "memory");
+     __syncthreads();
+-    if (P > 1) {                                                 // S's operands -> bf16 pairs, 4 k a step (deq2)
++    if (P > 1) {                                                 // S's operands -> bf16 pairs, 4 k a step
+         uint32_t* kb = reinterpret_cast<uint32_t*>(sm + G::SM_KB);
+         for (int i = tid; i < G::KS * (D / 4); i += NT) {
+             const int key = i / (D / 4), k4 = (i % (D / 4)) * 4, w = k4 >> 1;
+             uint32_t w0, w1;
+-            if (k4 < NOPE) {
++            if (comp_fp4) {
++                if (k4 < NOPE) {
++                    const uint32_t b0 = sm[G::SM_KS + swz16(key, k4 >> 1, VB)];
++                    const uint32_t b1 = sm[G::SM_KS + swz16(key, (k4 >> 1) + 1, VB)];
++                    const float sc = e4m3_scale_f32(sm[G::SM_KS + swz16(key, FP4_SC_OFF + (k4 >> 4), VB)]);
++                    w0 = deq2_fp4(b0 & 0xFu, b0 >> 4, sc, sc);
++                    w1 = deq2_fp4(b1 & 0xFu, b1 >> 4, sc, sc);
++                } else {
++                    const uint2 b = *reinterpret_cast<const uint2*>(sm + G::SM_KS + swz16(key, FP4_ROPE_OFF + 2 * (k4 - NOPE), VB));
++                    w0 = b.x;
++                    w1 = b.y;
++                }
++            } else if (k4 < NOPE) {
+                 const uint32_t b = *reinterpret_cast<const uint32_t*>(sm + G::SM_KS + swz16(key, k4, VB));
+                 const float sc = pow2b(sm[G::SM_SC + (key + G::KS * k) * SB + (k4 >> 6)]);
+                 w0 = deq2(b & 0xffffu, sc, sc);
+@@ -790,7 +953,11 @@ __global__ void __launch_bounds__(NT, 1) split_kernel(Args a) {
+ #pragma unroll
+             for (int j = 0; j < G::NPW; ++j) {
+                 if (P == 1) {
+-                    mma(sv[j], af, spair_k<P>(sm, lk[j], lk[j], k0), spair_k<P>(sm, lk[j], lk[j], k1));
++                    if (comp_fp4) {
++                        mma(sv[j], af, spair_k_fp4<P>(sm, lk[j], k0), spair_k_fp4<P>(sm, lk[j], k1));
++                    } else {
++                        mma(sv[j], af, spair_k<P>(sm, lk[j], lk[j], k0), spair_k<P>(sm, lk[j], lk[j], k1));
++                    }
+                 } else {
+                     mma(sv[j], af, sbf_k<KW, P>(sm, lk[j], k0), sbf_k<KW, P>(sm, lk[j], k1));
+                 }
+@@ -821,12 +988,36 @@ __global__ void __launch_bounds__(NT, 1) split_kernel(Args a) {
+             st_peer(tmax + e, q, __float_as_uint(tmax[e]));
+         }
+         cl_arrive();
+-        const int x0 = col2byte(G::W * k);                       // meanwhile: PV's B pairs, the fp8 slice -> bf16,
+-        uint32_t* vb = reinterpret_cast<uint32_t*>(sm + G::SM_VB);   // 4 columns a step (deq2 per column)
++        const int x0 = col2byte(G::W * k);                       // meanwhile: PV's B pairs, the fp8/fp4 slice -> bf16,
++        uint32_t* vb = reinterpret_cast<uint32_t*>(sm + G::SM_VB);   // 4 columns a step
+         for (int i = tid; i < (CH / 2) * (G::W / 4); i += NT) {
+             const int kp = i / (G::W / 4), x = (i % (G::W / 4)) * 4, n = G::W * k + x, k0 = 2 * kp, k1 = k0 + 1;
+             uint32_t o[4];
+-            if (n < NOPE) {
++            if (comp_fp4) {
++                if (n < NOPE) {
++                    const int boff = x >> 1;
++                    const int sc_base = (k == 3) ? 160 : 64;
++                    const int sc_off = sc_base + ((n >> 4) & 15);
++                    const uint32_t b00 = sm[G::SM_KP + swz16(k0, boff, G::SLB)];
++                    const uint32_t b01 = sm[G::SM_KP + swz16(k0, boff + 1, G::SLB)];
++                    const uint32_t b10 = sm[G::SM_KP + swz16(k1, boff, G::SLB)];
++                    const uint32_t b11 = sm[G::SM_KP + swz16(k1, boff + 1, G::SLB)];
++                    const float s0 = e4m3_scale_f32(sm[G::SM_KP + swz16(k0, sc_off, G::SLB)]);
++                    const float s1 = e4m3_scale_f32(sm[G::SM_KP + swz16(k1, sc_off, G::SLB)]);
++                    o[0] = deq2_fp4(b00 & 0xFu, b10 & 0xFu, s0, s1);
++                    o[1] = deq2_fp4(b00 >> 4, b10 >> 4, s0, s1);
++                    o[2] = deq2_fp4(b01 & 0xFu, b11 & 0xFu, s0, s1);
++                    o[3] = deq2_fp4(b01 >> 4, b11 >> 4, s0, s1);
++                } else {
++                    const int roff = 32 + 2 * (n - NOPE);
++                    const uint2 a0 = *reinterpret_cast<const uint2*>(sm + G::SM_KP + swz16(k0, roff, G::SLB));
++                    const uint2 a1 = *reinterpret_cast<const uint2*>(sm + G::SM_KP + swz16(k1, roff, G::SLB));
++                    o[0] = (a0.x & 0xffffu) | (a1.x << 16);
++                    o[1] = (a0.x >> 16) | (a1.x & 0xffff0000u);
++                    o[2] = (a0.y & 0xffffu) | (a1.y << 16);
++                    o[3] = (a0.y >> 16) | (a1.y & 0xffff0000u);
++                }
++            } else if (n < NOPE) {
+                 const uint32_t b0 = *reinterpret_cast<const uint32_t*>(sm + G::SM_KP + swz16(k0, n - x0, G::SLB));
+                 const uint32_t b1 = *reinterpret_cast<const uint32_t*>(sm + G::SM_KP + swz16(k1, n - x0, G::SLB));
+                 const float s0 = pow2b(sm[G::SM_SC + k0 * SB + (n >> 6)]), s1 = pow2b(sm[G::SM_SC + k1 * SB + (n >> 6)]);
+@@ -933,7 +1124,11 @@ __global__ void __launch_bounds__(NT, 1) split_kernel(Args a) {
+             for (int j = 0; j < G::J; ++j) {
+                 const int n = 64 * (G::J * k + j) + 8 * warp + g;
+                 if (P == 1) {
+-                    mma(acc[j], af, spair_n<P>(sm, k0, k0 + 1, n, x0), spair_n<P>(sm, k1, k1 + 1, n, x0));
++                    if (comp_fp4) {
++                        mma(acc[j], af, spair_n_fp4<P>(sm, k0, k0 + 1, n), spair_n_fp4<P>(sm, k1, k1 + 1, n));
++                    } else {
++                        mma(acc[j], af, spair_n<P>(sm, k0, k0 + 1, n, x0), spair_n<P>(sm, k1, k1 + 1, n, x0));
++                    }
+                 } else {
+                     const uint32_t* vb = reinterpret_cast<const uint32_t*>(sm + G::SM_VB);
+                     const int x = n - G::W * k;
+diff --git a/zig/kernels/cuda/deepseek_v41/kv_glue.cu b/zig/kernels/cuda/deepseek_v41/kv_glue.cu
+index f5f7591060..26932513b7 100644
+--- a/zig/kernels/cuda/deepseek_v41/kv_glue.cu
++++ b/zig/kernels/cuda/deepseek_v41/kv_glue.cu
+@@ -1,6 +1,7 @@
+ // Locally owned SWA KV glue, bit-exact with AOT Triton _rms/_kv_store: K=512 bf16, fp32 RMS weight, one CTA a row.
+ #include <cuda_runtime.h>
+ #include <cuda_bf16.h>
++#include <cuda_fp16.h>
+ #include <cuda_fp8.h>
+ #include <cstdint>
+ #include <cstddef>
+@@ -15,6 +16,31 @@ struct Args {
+ static_assert(sizeof(Args) == 112 && offsetof(Args, x_stride) == 64 && offsetof(Args, inv_k) == 96,
+               "Zig/CUDA KV glue ABI");
+ 
++struct CompFp4Args {
++    uint64_t lat, cs, v, s, pos, pt, sl;
++    int64_t l_stride, cs_stride, v_stride, s_stride, pts;
++    int32_t ratio, psh, rows, _pad;
++};
++static_assert(sizeof(CompFp4Args) == 112 && offsetof(CompFp4Args, l_stride) == 56 && offsetof(CompFp4Args, ratio) == 96,
++              "Zig/CUDA CompFp4Args ABI");
++
++// Nearest E2M1 magnitude (0..7), round-to-nearest-even (matches compress.metal tf_c_e2m1).
++__device__ __forceinline__ uint32_t f32_to_e2m1_mag(float m) {
++    if (m <= 0.25f) return 0u;
++    if (m < 0.75f) return 1u;
++    if (m <= 1.25f) return 2u;
++    if (m < 1.75f) return 3u;
++    if (m <= 2.5f) return 4u;
++    if (m < 3.5f) return 5u;
++    return (m <= 5.0f) ? 6u : 7u;
++}
++
++__device__ __forceinline__ float e4m3_pos_f32(uint32_t code) {
++    const uint16_t hbits = static_cast<uint16_t>((code & 0x7Fu) << 7);
++    const __half h = *reinterpret_cast<const __half*>(&hbits);
++    return __fmul_rn(__half2float(h), 256.0f);
++}
++
+ // Matches the AOT _rms tree: 4 contiguous bf16 a thread, ((a0+a1)+a2)+a3, xor 16..1, (w0+w2)+(w1+w3), fp64 tail.
+ __device__ __forceinline__ double row_rn(const __nv_bfloat16* xr, float inv_k, float eps) {
+     __shared__ double ws[4];
+@@ -124,3 +150,68 @@ extern "C" __global__ void __launch_bounds__(128) kv_norm_store(const dsv41_kv_g
+         }
+     }
+ }
++
++// 4-bit MLA compressed KV store (TF_DSV41_KV_FP4=1):
++// 384 B row = 224 B E2M1 NoPE nibbles (28 groups of 16) + 128 B lossless BF16 RoPE + 28 B E4M3 scales + 4 B zero pad.
++// Grid (R), block 128 (8 half-warps of 16 threads), zero shared memory.
++extern "C" __global__ void __launch_bounds__(128) kv_store_comp_fp4(const dsv41_kv_glue::CompFp4Args a) {
++    using namespace dsv41_kv_glue;
++    const int t = threadIdx.x, hw = t >> 4, hl = t & 15;
++    const int64_t r = blockIdx.x;
++    const int64_t sl = a.rows ? reinterpret_cast<const int64_t*>(a.sl)[r] : 0;
++    if (sl < 0) return;
++    const int q = a.rows ? static_cast<int>(reinterpret_cast<const int64_t*>(a.pos)[r])
++                         : static_cast<int>(static_cast<uint32_t>(*reinterpret_cast<const int32_t*>(a.pos))
++                                            + static_cast<uint32_t>(r));
++    if (q < 0) return;
++    int cpos = q;
++    int dest = q;
++    if (a.ratio == 2) {
++        if (((q + 1) & 1) != 0) return;
++        cpos = q - 1;
++        dest = q >> 1;
++    }
++    int64_t row = dest;
++    if (a.psh > 0) {
++        const auto* ptr = reinterpret_cast<const int32_t*>(a.pt) + (a.rows ? sl * a.pts : 0);
++        const int page = ptr[dest >> a.psh];
++        if (page < 0) return;
++        row = (static_cast<int64_t>(page) << a.psh) + (dest & ((1 << a.psh) - 1));
++    }
++    const auto* xr = reinterpret_cast<const __nv_bfloat16*>(a.lat) + r * a.l_stride;
++    const auto* cs = reinterpret_cast<const float*>(a.cs) + static_cast<int64_t>(cpos) * a.cs_stride;
++    auto* v_dst = reinterpret_cast<uint8_t*>(a.v) + row * a.v_stride;
++    auto* s_dst = reinterpret_cast<uint8_t*>(a.s) + row * a.s_stride;
++#pragma unroll
++    for (int iter = 0; iter < 4; ++iter) {
++        const int g = iter * 8 + hw;
++        if (g < 28) {
++            const float val = __bfloat162float(xr[g * 16 + hl]);
++            float amax = fabsf(val);
++#pragma unroll
++            for (int o = 8; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
++            const float sv = fminf(fmaxf(amax, 6.0f * (1.0f / 512.0f)) * (1.0f / 6.0f), 448.0f);
++            const uint8_t sc_byte = e4m3_rne(sv);
++            const float sc = e4m3_pos_f32(sc_byte);
++            // Exact IEEE rounded quotient avoids reciprocal-multiply midpoint flips (e.g. 9.375 / 1.875 == 5.0)
++            const float q_mag = sc > 0.0f ? fminf(__fdiv_rn(fabsf(val), sc), 6.0f) : 0.0f;
++            const uint32_t nib = f32_to_e2m1_mag(q_mag) | (signbit(val) ? 8u : 0u);
++            const uint32_t partner = __shfl_xor_sync(0xffffffffu, nib, 1);
++            if ((hl & 1) == 0) v_dst[g * 8 + (hl >> 1)] = static_cast<uint8_t>(nib | (partner << 4));
++            if (hl == 0) s_dst[g] = sc_byte;
++        } else {
++            if (hl < 8) {
++                const int p = (g - 28) * 8 + hl;
++                const float even = __bfloat162float(xr[448 + 2 * p]);
++                const float odd = __bfloat162float(xr[448 + 2 * p + 1]);
++                const float c = cs[p], sn = cs[32 + p];
++                const float ne = __fmaf_rn(even, c, -__fmul_rn(odd, sn));
++                const float no = __fmaf_rn(even, sn, __fmul_rn(odd, c));
++                auto* rope = reinterpret_cast<__nv_bfloat16*>(v_dst + 224);
++                rope[2 * p] = __float2bfloat16_rn(ne);
++                rope[2 * p + 1] = __float2bfloat16_rn(no);
++            }
++            if (g == 28 && hl < 4) s_dst[28 + hl] = 0;
++        }
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/batch_graph.zig b/zig/src/families/deepseek_v41/batch_graph.zig
+index cb83eb5d78..e3e5df72f8 100644
+--- a/zig/src/families/deepseek_v41/batch_graph.zig
++++ b/zig/src/families/deepseek_v41/batch_graph.zig
+@@ -99,7 +99,7 @@ pub fn exchange(b: *Batch, r: *run.Runner, c: *const calls.Call) !void {
+         .rslot = b.tab.dev.ptr + rowtab.rslot32Offset(b.cap),
+         .psh = @intCast(x[6].arg.i),
+         .base = try r.tensorAddr(x[1].arg.t),
+-        .row_bytes = block.Pool.row_bytes,
++        .row_bytes = kx.compRowBytes(),
+         .world = kx.world,
+         .send = try r.tensorAddr(x[3].arg.t),
+         .tok = try r.tensorAddr(x[5].arg.t),
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 75c736d5dc..0c24176fbb 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -170,14 +170,29 @@ pub const Pool = struct {
+     /// pages a slot's table holds
+     pts: i64,
+     split: bool = false,
++    /// TF_DSV41_KV_FP4=1: 4-bit MLA compressed KV (384 B/row: 224 B E2M1 NoPE + 128 B BF16 RoPE + 32 B E4M3 scales)
++    fp4: bool = false,
+     /// TF_DSV41_KV_SPLIT_EARLY: an index layer's exchange right after its selection (side stream), beside the q group
+     early: bool = false,
+     /// split's union cap (TF_DSV41_KV_SPLIT_UNION_MIB): the prefill receive buffer's bytes
+     union_cap: i64 = 128 << 20,
+     pub const page: i64 = 256;
+     pub const row_bytes: i64 = 584;
++    pub const fp4_row_bytes: i64 = 384;
+     pub const ik_bytes: i64 = 132;
+ 
++    pub fn compRowBytes(p: Pool) i64 {
++        return if (p.fp4) fp4_row_bytes else row_bytes;
++    }
++
++    pub fn compValBytes(p: Pool) i64 {
++        return if (p.fp4) 352 else 576;
++    }
++
++    pub fn compScaleBytes(p: Pool) i64 {
++        return if (p.fp4) 32 else 8;
++    }
++
+     /// log2 of a family's rows a page
+     pub fn shift(ratio: i64) i64 {
+         return std.math.log2_int(u64, @intCast(@divExact(page, ratio)));
+diff --git a/zig/src/families/deepseek_v41/block_attn.zig b/zig/src/families/deepseek_v41/block_attn.zig
+index 616086c6dd..498c989c31 100644
+--- a/zig/src/families/deepseek_v41/block_attn.zig
++++ b/zig/src/families/deepseek_v41/block_attn.zig
+@@ -39,10 +39,18 @@ pub fn pos(e: *Emitter) !Arg {
+     return e.buf("w.pos", .{}, .i32, &.{1});
+ }
+ 
+-/// The KV store (_kv_store): the SWA ring or a compressed family (split KV: only the rows this rank owns).
++/// The KV store (_kv_store, or comp_store_fp4 when TF_DSV41_KV_FP4=1 on compressed layers).
+ pub fn kvStore(e: *Emitter, lat: Arg, src: u32, ratio: i64) !void {
+     const rows = try e.pool(src, ratio);
+     const pg = try e.paging(ratio, true);
++    if (ratio > 0) if (e.o.pool) |p| if (p.fp4) {
++        try e.ext("tf_dsv41_kv_glue_v1.comp_store_fp4", &.{
++            lat,              try e.ropeTable(), rows[0],           rows[1],           try e.pos(), pg.pt,           .none,
++            .{ .i = e.cfg.head_dim }, .{ .i = 64 }, .{ .i = pg.vs }, .{ .i = pg.ss }, .{ .i = 0 }, .{ .i = ratio }, .{ .i = pg.psh },
++            .{ .b = false },
++        });
++        return;
++    };
+     try e.triton("_kv_store", .{ e.n, 1, 1 }, &.{
+         .{ .name = "LAT", .arg = lat },                                                          .{ .name = "l_stride", .arg = .{ .i = e.cfg.head_dim } },
+         .{ .name = "CS", .arg = try e.ropeTable() },                                             .{ .name = "cs_stride", .arg = .{ .i = 64 } },
+@@ -60,15 +68,19 @@ pub fn paging(e: *Emitter, ratio: i64, store: bool) !Paging {
+     const p = e.o.pool orelse return .{ .pt = .none, .psh = 0, .vs = 576, .ss = 8 };
+     if (ratio == 0) return .{ .pt = .none, .psh = 0, .vs = 576, .ss = 8 };
+     const tab: []const u8 = if (store and p.split) "s.kv.ct" else "s.kv.pt";
+-    return .{ .pt = try e.buf("{s}", .{tab}, .i32, &.{p.pts}), .psh = Pool.shift(ratio), .vs = Pool.row_bytes, .ss = Pool.row_bytes };
++    const rb = p.compRowBytes();
++    return .{ .pt = try e.buf("{s}", .{tab}, .i32, &.{p.pts}), .psh = Pool.shift(ratio), .vs = rb, .ss = rb };
+ }
+ 
+-/// A layer's KV rows (576 B) and scales (8 B): SWA ring, contiguous compressed rows, or the pool's 584 B records.
++/// A layer's KV rows and scales: SWA ring (576+8 B), contiguous compressed rows, or the pool's 584 B (FP8) / 384 B (FP4) records.
+ pub fn pool(e: *Emitter, L: u32, ratio: i64) ![2]Arg {
+     if (ratio > 0) if (e.o.pool) |p| {
+         const rows = p.comp_pages * @divExact(Pool.page, ratio);
+         const role: calls.Role = .{ .buf = try e.fmt("s.kv.comp.L{d}", .{L}) };
+-        return .{ try e.view(role, .u8, &.{ rows, 576 }, &.{ Pool.row_bytes, 1 }, 0), try e.view(role, .u8, &.{ rows, 8 }, &.{ Pool.row_bytes, 1 }, 576) };
++        const rb = p.compRowBytes();
++        const vb = p.compValBytes();
++        const sb = p.compScaleBytes();
++        return .{ try e.view(role, .u8, &.{ rows, vb }, &.{ rb, 1 }, 0), try e.view(role, .u8, &.{ rows, sb }, &.{ rb, 1 }, vb) };
+     };
+     const rows: i64 = if (ratio == 0) 2 * @as(i64, e.cfg.window) else @divFloor(e.o.limit, ratio) + 1;
+     const kind = if (ratio == 0) "swa" else "comp";
+@@ -89,11 +101,15 @@ pub fn received(e: *Emitter, src: u32, ratio: i64) !Received {
+     const n = e.n;
+     const K: i64 = e.cfg.index_topk;
+     const W: i64 = e.o.world;
+-    const sent: i64 = if (n <= 16) n * K else @divFloor(p.union_cap, (W + 1) * Pool.row_bytes);
++    const rb = p.compRowBytes();
++    const vb = p.compValBytes();
++    const sb = p.compScaleBytes();
++    const small = n <= 16 or e.o.rows;
++    const sent: i64 = if (small) n * K else @divFloor(p.union_cap, (W + 1) * rb);
+     const recv: calls.Role = .{ .buf = "w.kx.recv" };
+     return .{
+-        .cv = try e.view(recv, .u8, &.{ W * sent, 576 }, &.{ Pool.row_bytes, 1 }, 0),
+-        .cs = try e.view(recv, .u8, &.{ W * sent, 8 }, &.{ Pool.row_bytes, 1 }, 576),
++        .cv = try e.view(recv, .u8, &.{ W * sent, vb }, &.{ rb, 1 }, 0),
++        .cs = try e.view(recv, .u8, &.{ W * sent, sb }, &.{ rb, 1 }, vb),
+         .tok = try e.buf("w.kx.tok", .{}, .i32, &.{ n, K }),
+     };
+ }
+@@ -103,22 +119,25 @@ pub fn exchange(e: *Emitter, src: u32, ratio: i64, sel: Arg) !Received {
+     const n = e.n;
+     const K: i64 = e.cfg.index_topk;
+     const W: i64 = e.o.world;
++    const rb = p.compRowBytes();
++    const vb = p.compValBytes();
++    const sb = p.compScaleBytes();
+     // row windows exchange dense at any rows, as the reference does
+     const small = n <= 16 or e.o.rows;
+     // dense: every rank sends R x K rows; union: (W + 1) x M rows under the cap
+-    const sent: i64 = if (small) n * K else @divFloor(p.union_cap, (W + 1) * Pool.row_bytes);
+-    const recv = try e.buf("w.kx.recv", .{}, .u8, &.{ W * sent, Pool.row_bytes });
++    const sent: i64 = if (small) n * K else @divFloor(p.union_cap, (W + 1) * rb);
++    const recv = try e.buf("w.kx.recv", .{}, .u8, &.{ W * sent, rb });
+     const tok = try e.buf("w.kx.tok", .{}, .i32, &.{ n, K });
+-    const comp = try e.buf("s.kv.comp.L{d}", .{src}, .u8, &.{ p.comp_pages * @divExact(Pool.page, ratio), Pool.row_bytes });
++    const comp = try e.buf("s.kv.comp.L{d}", .{src}, .u8, &.{ p.comp_pages * @divExact(Pool.page, ratio), rb });
+     try e.glue(if (small) "kx_dense" else "kx_union", &.{
+         sel,                                        comp,
+-        try e.buf("s.kv.ct", .{}, .i32, &.{p.pts}), try e.buf("w.kx.send", .{}, .u8, &.{ sent, Pool.row_bytes }),
++        try e.buf("s.kv.ct", .{}, .i32, &.{p.pts}), try e.buf("w.kx.send", .{}, .u8, &.{ sent, rb }),
+         recv,                                       tok,
+         .{ .i = Pool.shift(ratio) },
+     });
+     return .{
+-        .cv = try e.view(recv.t.role, .u8, &.{ W * sent, 576 }, &.{ Pool.row_bytes, 1 }, 0),
+-        .cs = try e.view(recv.t.role, .u8, &.{ W * sent, 8 }, &.{ Pool.row_bytes, 1 }, 576),
++        .cv = try e.view(recv.t.role, .u8, &.{ W * sent, vb }, &.{ rb, 1 }, 0),
++        .cs = try e.view(recv.t.role, .u8, &.{ W * sent, sb }, &.{ rb, 1 }, vb),
+         .tok = tok,
+     };
+ }
+diff --git a/zig/src/families/deepseek_v41/block_prefill_attn.zig b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+index 39cb448b69..9736dcec8e 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_attn.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+@@ -67,6 +67,14 @@ pub fn indexKeys(e: *E, L: u32) !Arg {
+ pub fn kvStore(s: *Seg, lat: Arg, rows: [2]Arg, ratio: i64) !void {
+     const e = s.e;
+     const pg = try e.paging(ratio, true);
++    if (ratio > 0) if (e.o.pool) |p| if (p.fp4) {
++        try e.ext("tf_dsv41_kv_glue_v1.comp_store_fp4", &.{
++            lat,              try e.ropeTable(), rows[0],           rows[1],           try pos(e), pg.pt,           .none,
++            .{ .i = e.cfg.head_dim }, .{ .i = 64 }, .{ .i = pg.vs }, .{ .i = pg.ss }, .{ .i = 0 }, .{ .i = ratio }, .{ .i = pg.psh },
++            .{ .b = false },
++        });
++        return;
++    };
+     try e.triton("_kv_store", .{ e.n, 1, 1 }, &.{
+         .{ .name = "LAT", .arg = lat },                                      .{ .name = "l_stride", .arg = .{ .i = e.cfg.head_dim } },
+         .{ .name = "CS", .arg = try e.ropeTable() },                         .{ .name = "cs_stride", .arg = .{ .i = 64 } },
+@@ -278,7 +286,9 @@ pub fn attention(s: *Seg, L: u32) !void {
+             return @import("std").mem.eql(u8, @import("std").mem.span(v), "1");
+         }
+     }.get;
+-    const want_attn_fuse = envBool("TF_DSV41_PF_ATTN_FUSE_FP8") and
++    const is_comp_fp4 = e.cfg.compressRatio(L) > 0 and e.o.pool != null and e.o.pool.?.fp4;
++    const want_attn_fuse = !is_comp_fp4 and
++        envBool("TF_DSV41_PF_ATTN_FUSE_FP8") and
+         envBool("TF_DSV41_PF_ATTN_CUDA") and
+         envBool("TF_DSV41_PF_ATTN_V4") and
+         envBool("TF_DSV41_PF_WOA_BATCH") and
+@@ -444,9 +454,31 @@ pub fn core(s: *Seg, L: u32, q: Arg, kv: Arg, cproj: Arg, own_kv: bool, indexer:
+     const output = if (pad) try e.buf("L.pf.o32", .{}, .bf16, &.{ @divExact(H, hg), total, hg * hd }) else o;
+     const out_view = try e.view(output.t.role, .bf16, &.{ @divExact(H, hg), n, hg * hd }, &.{ total * hg * hd, hg * hd, 1 }, e.row0 * hg * hd * 2);
+     const q_view = try e.view(q.t.role, .bf16, &.{ n, H, hd }, &.{ H * hd, hd, 1 }, e.row0 * H * hd * 2);
+-    const use_pf_attn_cuda = (@import("sys").environment.read(bool, "TF_DSV41_PF_ATTN_CUDA", false) catch false) and
++    const use_pf_fp4 = ratio > 0 and e.o.pool != null and e.o.pool.?.fp4;
++    const use_pf_attn_cuda = !use_pf_fp4 and (@import("sys").environment.read(bool, "TF_DSV41_PF_ATTN_CUDA", false) catch false) and
+         H == 64 and kt == 32 and W == 128 and hd == 512 and s.ring > 0 and (s.ring & (s.ring - 1)) == 0;
+-    if (use_pf_attn_cuda) {
++    if (use_pf_fp4) {
++        const pt_arg = if (fpg.pt == .none) try e.empty(.i32) else fpg.pt;
++        try e.ext("tf_dsv41_attn_cuda_v1.pf_fused_fp4", &.{
++            q_view,
++            cv,
++            cs,
++            tok,
++            cnt,
++            rows[0],
++            rows[1],
++            lo,
++            try pos(e),
++            pt_arg,
++            sink,
++            try e.ropeTable(),
++            out_view,
++            .{ .i = s.ring },
++            .{ .i = fpg.psh },
++            .{ .i = hg },
++            .{ .i = total },
++        });
++    } else if (use_pf_attn_cuda) {
+         if (e.pf_attn_fuse_suh) |suhl| {
+             try e.ext("tf_dsv41_attn_pf_v1.run", &.{
+                 q_view,                  cv,                      cs,
+diff --git a/zig/src/families/deepseek_v41/cuda_kv.zig b/zig/src/families/deepseek_v41/cuda_kv.zig
+index e71b31407f..9b7ad696a5 100644
+--- a/zig/src/families/deepseek_v41/cuda_kv.zig
++++ b/zig/src/families/deepseek_v41/cuda_kv.zig
+@@ -20,6 +20,8 @@ pub const Options = struct {
+     tokens: u64,
+     /// TF_DSV41_KV_SPLIT (needs TP > 1)
+     split: bool = false,
++    /// TF_DSV41_KV_FP4: 4-bit MLA compressed KV (384 B/row; SWA rings stay exact FP8)
++    fp4: bool = false,
+     /// the live slot's capacity in positions (Forward's limit)
+     capacity: u64,
+     /// TF_DSV41_KV_SPLIT_UNION_MIB, bytes
+@@ -34,15 +36,22 @@ pub const Options = struct {
+     carve: ?*cuda.Carveout = null,
+ };
+ 
+-/// TF_DSV41_POOL_TOKENS / TF_DSV41_KV_SPLIT / TF_DSV41_KV_SPLIT_UNION_MIB (null: no pool, the contiguous slot).
++/// TF_DSV41_POOL_TOKENS / TF_DSV41_KV_SPLIT / TF_DSV41_KV_FP4 / TF_DSV41_KV_SPLIT_UNION_MIB (null: no pool, the contiguous slot).
+ pub fn optionsFromEnv(capacity: u64, world: u32) !?Options {
+-    const tokens = (try @import("sys").environment.read(?u64, "TF_DSV41_POOL_TOKENS", null)) orelse return null;
++    const fp4 = try @import("sys").environment.read(bool, "TF_DSV41_KV_FP4", false);
++    const tokens = (try @import("sys").environment.read(?u64, "TF_DSV41_POOL_TOKENS", null)) orelse {
++        if (fp4) {
++            if (!quiet) std.log.err("kv: TF_DSV41_KV_FP4=1 requires pooled KV (TF_DSV41_POOL_TOKENS must be set)", .{});
++            return error.Fp4NeedsPool;
++        }
++        return null;
++    };
+     const split = try @import("sys").environment.read(bool, "TF_DSV41_KV_SPLIT", false);
+     if (split and world < 2) return error.SplitNeedsTp;
+     const mib = try @import("sys").environment.read(u64, "TF_DSV41_KV_SPLIT_UNION_MIB", 128);
+     // pool settings: rounded up to whole pages of every residue
+     const unit: u64 = 256 * @as(u64, world);
+-    return .{ .tokens = (tokens + unit - 1) / unit * unit, .split = split, .capacity = capacity, .union_cap = mib << 20 };
++    return .{ .tokens = (tokens + unit - 1) / unit * unit, .split = split, .fp4 = fp4, .capacity = capacity, .union_cap = mib << 20 };
+ }
+ 
+ /// TF_CUDA_CARVEOUT=1 from the card or a lending daemon: the pool's family tensors go there first; null off.
+@@ -98,7 +107,7 @@ pub fn bootCheck(gpa: std.mem.Allocator, ctx: *const cuda.Context, cfg: *const C
+         std.log.err("kv: TF_DSV41_FLOOR_HARD_GIB={d} / TF_DSV41_FLOOR_GIB={d}: expected 0 < hard <= target", .{ knobs.hard_gib, target });
+         return error.BadFloor;
+     }
+-    var layout = try kv.Layout.fromConfig(cfg, .{ .split = o.split and world > 1 });
++    var layout = try kv.Layout.fromConfig(cfg, .{ .kv = if (o.fp4) .fp4 else .fp8, .split = o.split and world > 1 });
+     // Zig's terms, not the reference's: its plan holds from boot what a caching allocator takes while serving
+     var terms = try budget.zigFromEnv();
+     terms.growth += @as(f64, @floatFromInt(o.resident)) / budget.GiB;
+@@ -192,9 +201,18 @@ pub const Kv = struct {
+ 
+     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, ctx: *const cuda.Context, cfg: *const Config, o: Options, runner: *run.Runner, comm: tp.collective.Collective) !*Kv {
+         const world: u32 = @intCast(comm.world());
++        if (o.fp4) {
++            if (runner.kernels.kv_glue.comp_store_fp4 == null or runner.kernels.ops.pf_fused_fp4 == null) {
++                std.log.err("[tensorfold] TF_DSV41_KV_FP4=1: kernel image is missing FP4 KV kernels (rebuild image)", .{});
++                return error.MissingKernel;
++            }
++            if (comm.rank() == 0 and !quiet) {
++                std.log.info("[tensorfold] kv: 4-bit MLA compressed KV active (TF_DSV41_KV_FP4=1, 384 B/row; SWA stays FP8)", .{});
++            }
++        }
+         const k = try gpa.create(Kv);
+         errdefer gpa.destroy(k);
+-        k.* = .{ .gpa = gpa, .layout = try kv.Layout.fromConfig(cfg, .{ .split = o.split and world > 1 }), .pool = undefined, .dev = undefined, .slot = undefined, .opts = o, .world = world, .rank = @intCast(comm.rank()), .comm = comm, .runner = runner };
++        k.* = .{ .gpa = gpa, .layout = try kv.Layout.fromConfig(cfg, .{ .kv = if (o.fp4) .fp4 else .fp8, .split = o.split and world > 1 }), .pool = undefined, .dev = undefined, .slot = undefined, .opts = o, .world = world, .rank = @intCast(comm.rank()), .comm = comm, .runner = runner };
+         k.pool = try poolOf(gpa, &k.layout, o.tokens, k.rank, world);
+         errdefer k.pool.deinit();
+         k.slots = try gpa.alloc(*sessions.Slot, @max(o.slots, 1));
+@@ -275,6 +293,10 @@ pub const Kv = struct {
+         k.slot = k.slots[i];
+     }
+ 
++    pub fn compRowBytes(k: *const Kv) u32 {
++        return @intCast(if (k.opts.fp4) block.Pool.fp4_row_bytes else block.Pool.row_bytes);
++    }
++
+     /// The emitter's view of the pool (block.Options.pool).
+     pub fn options(k: *Kv) !block.Pool {
+         const fams = k.layout.families();
+@@ -283,6 +305,7 @@ pub const Kv = struct {
+             .ik_pages = k.pool.familyTensorPages(fams[1]),
+             .pts = k.slot.max_pages,
+             .split = k.layout.opts.split,
++            .fp4 = k.opts.fp4,
+             .early = k.layout.opts.split and (try kv.split.earlyOn()),
+             .union_cap = @intCast(k.opts.union_cap),
+         };
+@@ -351,6 +374,7 @@ pub const Kv = struct {
+         const a = try args(r, c);
+         const rows: u32 = @intCast(a.sel.shape[0]);
+         const kk: u32 = @intCast(a.sel.shape[1]);
++        const rb = k.compRowBytes();
+         const da: kv.split.DenseArgs = .{
+             .sel = try r.tensorAddr(a.sel),
+             .rows = rows,
+@@ -360,12 +384,12 @@ pub const Kv = struct {
+             .rslot = 0,
+             .psh = a.psh,
+             .base = a.comp,
+-            .row_bytes = block.Pool.row_bytes,
++            .row_bytes = rb,
+             .world = k.world,
+             .send = a.send,
+             .tok = a.tok,
+         };
+-        const bytes = @as(usize, rows) * kk * block.Pool.row_bytes;
++        const bytes = @as(usize, rows) * kk * rb;
+         // packed where the compact mode and the transport take it (the same answer on every rank), else dense
+         try k.x.window(kv.split.PackArgs.of(da, k.rank, k.lens.?.ptr), a.recv, r.stream.handle);
+         k.stats.dense += 1;
+@@ -379,9 +403,10 @@ pub const Kv = struct {
+         const a = try args(r, c);
+         const n: usize = @intCast(a.sel.shape[0]);
+         const kk: u32 = @intCast(a.sel.shape[1]);
++        const rb = k.compRowBytes();
+         if (k.hist) {
+             const m = kv.split.historyRows(k.slot.len, a.psh, k.world);
+-            if (m > 0 and m <= k.opts.union_cap / ((@as(u64, k.world) + 1) * block.Pool.row_bytes)) return k.historyOf(r, a, n, kk, m);
++            if (m > 0 and m <= k.opts.union_cap / ((@as(u64, k.world) + 1) * rb)) return k.historyOf(r, a, n, kk, m);
+         }
+         // the drain also ends the last union's async uploads, so its pinned staging is free again
+         try r.stream.synchronize();
+@@ -395,7 +420,7 @@ pub const Kv = struct {
+             for (blocks.items) |*b| b.deinit(k.gpa);
+             blocks.deinit(k.gpa);
+         }
+-        try kv.split.planUnion(k.gpa, .{ .sel = sel, .k = kk, .table = table, .psh = a.psh, .world = k.world, .rank = k.rank, .row_bytes = block.Pool.row_bytes, .cap = k.opts.union_cap }, &blocks);
++        try kv.split.planUnion(k.gpa, .{ .sel = sel, .k = kk, .table = table, .psh = a.psh, .world = k.world, .rank = k.rank, .row_bytes = rb, .cap = k.opts.union_cap }, &blocks);
+         if (blocks.items.len != 1) return k.keepBlocks(r, a.comp, a.send, a.recv, a.tok, kk, &blocks);
+         const b = blocks.items[0];
+         if (k.phys == null or k.phys.?.len < 4 * b.phys.len) {
+@@ -408,14 +433,15 @@ pub const Kv = struct {
+         @memcpy(up[b.phys.len..][0..b.tokens.len], std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(b.tokens)));
+         try cuda.DeviceBuffer.uploadAsync(k.phys.?, 0, std.mem.sliceAsBytes(up[0..b.phys.len]), r.stream.handle);
+         try cuda.DeviceBuffer.uploadAsync(.{ .d = r.d, .ptr = a.tok, .len = 4 * b.tokens.len }, 0, std.mem.sliceAsBytes(up[b.phys.len..][0..b.tokens.len]), r.stream.handle);
+-        try k.x.unionBlock(a.comp, block.Pool.row_bytes, k.phys.?.ptr, b.m, a.send, a.recv, r.stream.handle);
++        try k.x.unionBlock(a.comp, rb, k.phys.?.ptr, b.m, a.send, a.recv, r.stream.handle);
+         k.stats.unions += 1;
+         k.stats.union_rows_max = @max(k.stats.union_rows_max, @as(u64, b.m) * k.world);
+-        k.stats.bytes += @as(u64, b.m) * block.Pool.row_bytes * k.world;
++        k.stats.bytes += @as(u64, b.m) * rb * k.world;
+     }
+ 
+     /// The union by history (TF_DSV41_KV_SPLIT_HISTORY): no selection read back, no plan, no drain; M rows an owner.
+     fn historyOf(k: *Kv, r: *run.Runner, a: anytype, n: usize, kk: u32, m: u32) !void {
++        const rb = k.compRowBytes();
+         const h: kv.split.HistArgs = .{
+             .sel = try r.tensorAddr(a.sel),
+             .rows = @intCast(n),
+@@ -426,7 +452,7 @@ pub const Kv = struct {
+             .rank = k.rank,
+             .world = k.world,
+             .m = m,
+-            .row_bytes = block.Pool.row_bytes,
++            .row_bytes = rb,
+             .base = a.comp,
+             .send = a.send,
+             .tok = a.tok,
+@@ -434,7 +460,7 @@ pub const Kv = struct {
+         try k.x.history(h, a.recv, r.stream.handle);
+         k.stats.unions += 1;
+         k.stats.union_rows_max = @max(k.stats.union_rows_max, @as(u64, m) * k.world);
+-        k.stats.bytes += @as(u64, m) * block.Pool.row_bytes * k.world;
++        k.stats.bytes += @as(u64, m) * rb * k.world;
+     }
+ 
+     /// A pinned staging buffer of at least `len` bytes (grown, never shrunk).
+@@ -474,10 +500,11 @@ pub const Kv = struct {
+         var off: u64 = 0;
+         for (k.blocks.items[0..j]) |b| off += b.phys.len;
+         const b = k.blocks.items[j];
+-        try k.x.unionBlock(k.union_at.comp, block.Pool.row_bytes, k.phys.?.ptr + 4 * off, b.m, k.union_at.send, k.union_at.recv, r.stream.handle);
++        const rb = k.compRowBytes();
++        try k.x.unionBlock(k.union_at.comp, rb, k.phys.?.ptr + 4 * off, b.m, k.union_at.send, k.union_at.recv, r.stream.handle);
+         k.stats.unions += 1;
+         k.stats.union_rows_max = @max(k.stats.union_rows_max, @as(u64, b.m) * k.world);
+-        k.stats.bytes += @as(u64, b.m) * block.Pool.row_bytes * k.world;
++        k.stats.bytes += @as(u64, b.m) * rb * k.world;
+     }
+ };
+ 
+diff --git a/zig/src/families/deepseek_v41/kernels_kv_glue.zig b/zig/src/families/deepseek_v41/kernels_kv_glue.zig
+index 47b71369f8..61c5183666 100644
+--- a/zig/src/families/deepseek_v41/kernels_kv_glue.zig
++++ b/zig/src/families/deepseek_v41/kernels_kv_glue.zig
+@@ -25,10 +25,37 @@ comptime {
+     std.debug.assert(@sizeOf(Args) == 112 and @offsetOf(Args, "inv_k") == 96 and @offsetOf(Args, "ring") == 104);
+ }
+ 
++/// Mirrors kv_glue.cu CompFp4Args for 4-bit MLA compressed KV storage (384 B/row).
++pub const CompFp4Args = extern struct {
++    lat: u64 = 0,
++    cs: u64 = 0,
++    v: u64 = 0,
++    s: u64 = 0,
++    pos: u64 = 0,
++    pt: u64 = 0,
++    sl: u64 = 0,
++    l_stride: i64 = 512,
++    cs_stride: i64 = 64,
++    v_stride: i64 = 384,
++    s_stride: i64 = 384,
++    pts: i64 = 0,
++    ratio: c_int = 1,
++    psh: c_int = 0,
++    rows: c_int = 0,
++    _pad: c_int = 0,
++};
++comptime {
++    std.debug.assert(@sizeOf(CompFp4Args) == 112 and @offsetOf(CompFp4Args, "l_stride") == 56 and @offsetOf(CompFp4Args, "ratio") == 96);
++}
++
+ pub const Functions = struct {
+     norm_store: cuda.Function,
++    comp_store_fp4: ?cuda.Function = null,
+     pub fn resolve(m: cuda.Module) !Functions {
+-        return .{ .norm_store = try m.function("kv_norm_store") };
++        return .{
++            .norm_store = try m.function("kv_norm_store"),
++            .comp_store_fp4 = m.function("kv_store_comp_fp4") catch null,
++        };
+     }
+ };
+ 
+@@ -43,4 +70,13 @@ pub const Ops = struct {
+         args.add(a);
+         try cuda.launch.launch(o.f.norm_store, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 128 } }, o.stream, &args);
+     }
++    pub fn compStoreFp4(o: Ops, a: CompFp4Args, n: usize) !void {
++        const fun = o.f.comp_store_fp4 orelse return error.Unsupported;
++        if (n == 0 or a.l_stride < 512 or a.cs_stride < 64 or a.v_stride != 384 or a.s_stride != 384 or
++            (a.ratio != 1 and a.ratio != 2) or (a.rows != 0 and a.rows != 1) or
++            (a.rows == 1 and a.sl == 0) or a.psh < 0 or a.psh >= 31 or (a.psh > 0 and a.pt == 0)) return error.Shape;
++        var args: cuda.Args = .{};
++        args.add(a);
++        try cuda.launch.launch(fun, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 128 } }, o.stream, &args);
++    }
+ };
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index 5d8de4f54f..613051bb79 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -25,6 +25,8 @@ pub const Functions = struct {
+     attn_split: [3][8]cuda.Function, // [P 1, P 2, P 4][instance]
+     /// the partial-tile twins (heads not a multiple of 16); null in a fatbin built before them
+     attn_part: ?@import("kernels_attn_part.zig").Set = null,
++    /// single-CTA fused prefill attention for 4-bit MLA compressed KV (TF_DSV41_KV_FP4=1); null in older fatbins
++    pf_fused_fp4: ?cuda.Function = null,
+     topk: cuda.Function,
+     /// topk_b.cu's row-bounded twin (tf_dsv41_topk_b_v1.topk)
+     topk_b: cuda.Function,
+@@ -125,6 +127,10 @@ pub const Functions = struct {
+             if (!try fitShared(f.attn_split[pi][i], name, attn.splitSmem(p), optin)) return error.SharedMemoryTooSmall;
+         };
+         f.attn_part = try @import("kernels_attn_part.zig").load(m_attn, optin);
++        f.pf_fused_fp4 = if (m_attn.function(attn.pf_fp4_symbol) catch null) |fun|
++            (if (try fitShared(fun, attn.pf_fp4_symbol, attn.PF_FP4_SMEM, optin)) fun else null)
++        else
++            null;
+         f.topk = try m_topk.function(topk.symbol);
+         if (!try fitShared(f.topk, topk.symbol, topk.smem(topk.MAXEPT), optin)) return error.SharedMemoryTooSmall;
+         f.topk_b = try m_topk_b.function(topk.symbol_b);
+@@ -595,6 +601,15 @@ pub const Ops = struct {
+         }
+     }
+ 
++    /// Single-CTA fused prefill attention for 4-bit MLA compressed KV (TF_DSV41_KV_FP4=1).
++    pub fn pfFusedFp4(o: Ops, a: attn.PfFp4Args) !void {
++        const fun = o.f.pf_fused_fp4 orelse return error.Unsupported;
++        if (a.R < 1 or a.H < 1 or @rem(a.H, attn.BMQ) != 0 or a.ring < attn.WINDOW or (a.ring & (a.ring - 1)) != 0 or a.hg < 1 or @rem(a.H, a.hg) != 0 or a.OR < a.R) return error.Shape;
++        var args: cuda.Args = .{};
++        args.add(a);
++        try o.go(fun, .{ @intCast(a.R), @intCast(@divExact(a.H, attn.BMQ)), 1 }, attn.NT, attn.PF_FP4_SMEM, null, &args);
++    }
++
+     /// dsv41_topk_run_cuda: `jobs` 1-2 selections, R rows, CL CTAs a cluster, ept entries a thread.
+     pub fn topK(o: Ops, a: topk.Args, jobs: usize, R: usize, CL: usize, ept: usize) !void {
+         return o.topKOf(o.f.topk, a, jobs, R, CL, ept);
+diff --git a/zig/src/families/deepseek_v41/kernels_replay.zig b/zig/src/families/deepseek_v41/kernels_replay.zig
+index 336c7e4977..6284dcea78 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay.zig
+@@ -185,6 +185,32 @@ pub fn call(k: *const Kernels, s: cuda.Stream, ext: []const u8, func: []const u8
+         }, try dim(x, 0));
+         return true;
+     }
++    if (is(ext, "tf_dsv41_kv_glue_v1") and is(func, "comp_store_fp4")) {
++        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "lat", "cs", "v", "s", "pos", "pt", "sl", "l_stride", "cs_stride", "v_stride", "s_stride", "pts", "ratio", "psh", "rows" } };
++        const lat = try c.tensor(0);
++        const rows = try c.boolean(14, false);
++        if (lat.dtype != .bf16 or try dim(lat, 1) != 512 or (try c.tensor(1)).dtype != .f32 or
++            (try c.tensor(4)).dtype != (if (rows) DType.i64 else DType.i32) or
++            (rows and (try c.tensor(6)).dtype != .i64)) return error.WrongArgument;
++        try k.kvStore(s).compStoreFp4(.{
++            .lat = lat.ptr,
++            .cs = try c.ptr(1),
++            .v = try c.ptr(2),
++            .s = try c.ptr(3),
++            .pos = try c.ptr(4),
++            .pt = try c.ptrOrNull(5),
++            .sl = try c.ptrOrNull(6),
++            .l_stride = try c.int(7),
++            .cs_stride = try c.int(8),
++            .v_stride = try c.int(9),
++            .s_stride = try c.int(10),
++            .pts = try c.int(11),
++            .ratio = @intCast(try c.int(12)),
++            .psh = @intCast(try c.int(13)),
++            .rows = @intFromBool(rows),
++        }, try dim(lat, 0));
++        return true;
++    }
+     if (is(ext, "tf_dsv41_rel_v1")) {
+         if (k.rel == null) return error.ReleaseKernelsNotLoaded; // Kernels.loadRelease runs for release checkpoints only
+         return @import("kernels_replay_release.zig").call(k.releaseOps(s), k.releaseExOps(s), func, args, kwargs);
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_ops.zig b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+index 1110a80fc6..9cce2096c7 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+@@ -115,9 +115,60 @@ pub fn attnExt(o: ops.Ops, func: []const u8, args: []const Arg, kwargs: []const
+                 }
+             }
+         }
++        if (b.has_comp != 0 and b.cvs == 384) b.flags |= 4;
+         try o.attention(b, try c.u(22), numel(sl) > 0, numel(hi) > 0, split);
+         return true;
+     }
++    if (is(func, "pf_fused_fp4")) {
++        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "q", "cv", "csc", "tok", "cnt", "sv", "ssc", "lo", "pos", "pt", "sink", "cs", "out", "ring", "psh", "hg", "OR" } };
++        const q = try c.tensor(0);
++        const cv = try c.tensor(1);
++        const csc = try c.tensor(2);
++        const tok = try c.tensor(3);
++        const cnt = try c.tensor(4);
++        const sv = try c.tensor(5);
++        const ssc = try c.tensor(6);
++        const lo = try c.tensor(7);
++        const pos = try c.tensor(8);
++        const pt = try c.tensor(9);
++        const sink = try c.tensor(10);
++        const cs = try c.tensor(11);
++        const out = try c.tensor(12);
++        const psh: c_int = @intCast(try c.int(14));
++        if (q.dtype != .bf16 or out.dtype != .bf16 or sink.dtype != .f32 or cs.dtype != .f32 or
++            tok.dtype != .i32 or cnt.dtype != .i32 or lo.dtype != .i32 or pos.dtype != .i32 or
++            try dim(q, 2) != 512 or stride0(cv) != 384 or stride0(csc) != 384 or
++            sv.stride[0] != 576 or ssc.stride[0] != 8 or psh < 0 or psh >= 31 or
++            (psh > 0 and tp(pt) == 0)) return error.WrongArgument;
++        try o.pfFusedFp4(.{
++            .q = tp(q),
++            .cv = tp(cv),
++            .csc = tp(csc),
++            .cvs = stride0(cv),
++            .css = stride0(csc),
++            .tok = tp(tok),
++            .ts = stride0(tok),
++            .cnt = tp(cnt),
++            .sv = tp(sv),
++            .ssc = tp(ssc),
++            .svs = sv.stride[0],
++            .sss = ssc.stride[0],
++            .lo = tp(lo),
++            .pos = pos.ptr,
++            .pt = tp(pt),
++            .sink = tp(sink),
++            .cs = tp(cs),
++            .csst = cs.stride[0],
++            .out = tp(out),
++            .R = @intCast(try dim(q, 0)),
++            .H = @intCast(try dim(q, 1)),
++            .ring = @intCast(try c.int(13)),
++            .psh = psh,
++            .hg = @intCast(try c.int(15)),
++            .OR = @intCast(try c.int(16)),
++        });
++        return true;
++    }
+     if (is(func, "topk")) return topkCall(o, args, kwargs, false);
+     return false;
+ }
+diff --git a/zig/src/families/deepseek_v41/kernels_shapes.zig b/zig/src/families/deepseek_v41/kernels_shapes.zig
+index 28fdfae428..299fdf289b 100644
+--- a/zig/src/families/deepseek_v41/kernels_shapes.zig
++++ b/zig/src/families/deepseek_v41/kernels_shapes.zig
+@@ -57,6 +57,39 @@ pub const attn = struct {
+         std.debug.assert(@offsetOf(Args, "psh") == 144 and @offsetOf(Args, "sink") == 152 and @offsetOf(Args, "qrope") == 232 and @offsetOf(Args, "woa_xh") == 240 and @offsetOf(Args, "woa_hpg") == 312 and @sizeOf(Args) == 320);
+     }
+ 
++    pub const PF_FP4_SMEM: u32 = 40960;
++    pub const pf_fp4_symbol = "pf_fused_fp4_kernel";
++    pub const PfFp4Args = extern struct {
++        q: u64 = 0,
++        cv: u64 = 0,
++        csc: u64 = 0,
++        cvs: i64 = 0,
++        css: i64 = 0,
++        tok: u64 = 0,
++        ts: i64 = 0,
++        cnt: u64 = 0,
++        sv: u64 = 0,
++        ssc: u64 = 0,
++        svs: i64 = 0,
++        sss: i64 = 0,
++        lo: u64 = 0,
++        pos: u64 = 0,
++        pt: u64 = 0,
++        sink: u64 = 0,
++        cs: u64 = 0,
++        csst: i64 = 0,
++        out: u64 = 0,
++        R: c_int = 0,
++        H: c_int = 0,
++        ring: c_int = 0,
++        psh: c_int = 0,
++        hg: c_int = 0,
++        OR: c_int = 0,
++    };
++    comptime {
++        std.debug.assert(@sizeOf(PfFp4Args) == 176 and @offsetOf(PfFp4Args, "out") == 144 and @offsetOf(PfFp4Args, "R") == 152);
++    }
++
+     pub fn symbol(comptime kw: u32, comptime rows: bool, comptime hi: bool) [:0]const u8 {
+         return std.fmt.comptimePrint("_ZN10dsv41_attn11attn_kernelILi{d}ELb{d}ELb{d}EEEvNS_4ArgsE", .{ kw, @intFromBool(rows), @intFromBool(hi) });
+     }
+diff --git a/zig/src/families/deepseek_v41/kv/device.zig b/zig/src/families/deepseek_v41/kv/device.zig
+index ed4742ee5c..0920a72f67 100644
+--- a/zig/src/families/deepseek_v41/kv/device.zig
++++ b/zig/src/families/deepseek_v41/kv/device.zig
+@@ -166,7 +166,7 @@ pub const DevicePool = struct {
+         const split = f.split and p.pool.world > 1;
+         const tab = if (split) p.local else p.table;
+         const rows = f.pageRows(p.pool.page);
+-        const values: u64 = if (std.mem.startsWith(u8, f.name, "comp") and f.row_bytes == 584) 576 else f.row_bytes;
++        const values: u64 = if (std.mem.startsWith(u8, f.name, "comp")) (if (f.row_bytes == 584) 576 else if (f.row_bytes == 384) 352 else f.row_bytes) else f.row_bytes;
+         return .{ .cv = p.tensors[fam].ptr, .csc = p.tensors[fam].ptr + values, .cvs = f.row_bytes, .css = f.row_bytes, .pt = tab.ptr + @as(u64, slot) * p.pts * 4, .pts = p.pts, .psh = @intCast(std.math.log2_int(u32, rows)) };
+     }
+ 
+diff --git a/zig/src/families/deepseek_v41/longpf.zig b/zig/src/families/deepseek_v41/longpf.zig
+index fa2257672d..1f24c6f986 100644
+--- a/zig/src/families/deepseek_v41/longpf.zig
++++ b/zig/src/families/deepseek_v41/longpf.zig
+@@ -120,16 +120,41 @@ fn named(c: *const calls.Call, name: []const u8) ?calls.Tensor {
+     return null;
+ }
+ 
+-/// A `_fused` attention reading split KV's exchanged rows.
++/// A `_fused` (or `pf_fused_fp4`) attention reading split KV's exchanged rows.
+ pub fn readsExchange(c: *const calls.Call) bool {
+-    if (!c.triton or !std.mem.eql(u8, c.name, "_fused")) return false;
+-    const cv = named(c, "CV") orelse return false;
+-    return cv.role == .buf and std.mem.eql(u8, cv.role.buf, "w.kx.recv");
++    if (c.triton and std.mem.eql(u8, c.name, "_fused")) {
++        const cv = named(c, "CV") orelse return false;
++        return cv.role == .buf and std.mem.eql(u8, cv.role.buf, "w.kx.recv");
++    }
++    if (!c.triton and std.mem.eql(u8, c.name, "tf_dsv41_attn_cuda_v1.pf_fused_fp4") and c.args.len >= 2) {
++        return switch (c.args[1].arg) {
++            .t => |cv| cv.role == .buf and std.mem.eql(u8, cv.role.buf, "w.kx.recv"),
++            else => false,
++        };
++    }
++    return false;
+ }
+ 
+-/// `c` (a `_fused` launch) over its rows [a, b): row-indexed tensors moved by a, POS its own, grid rows b - a.
++/// `c` (a `_fused` or `pf_fused_fp4` launch) over its rows [a, b): row-indexed tensors moved by a, POS its own.
+ pub fn blockCall(al: std.mem.Allocator, c: *const calls.Call, a: i64, b: i64) !calls.Call {
+     const args = try al.dupe(calls.Named, c.args);
++    if (!c.triton and std.mem.eql(u8, c.name, "tf_dsv41_attn_cuda_v1.pf_fused_fp4")) {
++        // positional args: 0=Q, 3=TOK, 4=CNT, 7=LO, 8=POS, 12=OUT
++        for ([_]usize{ 0, 3, 4, 7 }) |idx| {
++            const t = args[idx].arg.t;
++            const shape = try al.dupe(i64, t.shape);
++            shape[0] = b - a;
++            args[idx].arg = .{ .t = .{ .role = t.role, .dt = t.dt, .shape = shape, .stride = t.stride, .offset = t.offset + a * t.stride[0] * dtSize(t.dt) } };
++        }
++        const ot = args[12].arg.t;
++        const oshape = try al.dupe(i64, ot.shape);
++        if (oshape.len >= 2) oshape[1] = b - a;
++        args[12].arg = .{ .t = .{ .role = ot.role, .dt = ot.dt, .shape = oshape, .stride = ot.stride, .offset = ot.offset + a * ot.stride[1] * dtSize(ot.dt) } };
++        args[8].arg = .{ .t = .{ .role = .{ .buf = pos_role }, .dt = .i32, .shape = &.{1}, .stride = &.{1} } };
++        var out = c.*;
++        out.args = args;
++        return out;
++    }
+     for (args) |*x| {
+         const t = switch (x.arg) {
+             .t => |t| t,
+diff --git a/zig/src/families/deepseek_v41/rowmode.zig b/zig/src/families/deepseek_v41/rowmode.zig
+index 41f7079834..e6d31832a5 100644
+--- a/zig/src/families/deepseek_v41/rowmode.zig
++++ b/zig/src/families/deepseek_v41/rowmode.zig
+@@ -121,6 +121,15 @@ pub const Rewriter = struct {
+             args[14].arg = .{ .b = true };
+             return out;
+         }
++        if (eq(c.name, "tf_dsv41_kv_glue_v1.comp_store_fp4")) {
++            if (args.len != 15) return error.BadCall;
++            args[4].arg = w.col(.pos);
++            args[6].arg = w.col(.wslot);
++            const pt_on = isTensor(args[5].arg);
++            args[11].arg = .{ .i = if (pt_on) w.s.pts else 0 };
++            args[14].arg = .{ .b = true };
++            return out;
++        }
+         if (eq(c.name, "tf_dsv41_attn_cuda_v1.attn")) {
+             if (args.len < 23) return error.BadCall;
+             args[9].arg = w.col(.pos);
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 717285048b..9714566cc8 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -305,6 +305,7 @@ pub const Served = struct {
+             "TF_DSV41_PF_DENSE_FP8_W3",
+             "TF_DSV41_PF_WOA_BATCH",
+             "TF_DSV41_KV_SPLIT",
++            "TF_DSV41_KV_FP4",
+             "TF_DSV41_KV_SPLIT_COMPACT",
+             "TF_DSV41_KV_SPLIT_DEDUP",
+             "TF_DSV41_KV_SPLIT_EARLY",
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 5509e47101..6832be5b26 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -85,6 +85,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_ENGRAM_TRACE", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ENGRAM_REAP_BATCH", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_KV_SPLIT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_KV_FP4", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_NEEDS_POOL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_KV_SPLIT_DEDUP", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_KV_SPLIT_EARLY", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
