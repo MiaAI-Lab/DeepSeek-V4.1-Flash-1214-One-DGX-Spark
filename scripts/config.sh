@@ -218,8 +218,9 @@ PREPARED_KEY="${PREPARED_KEY:-}"
 #   STREAM_LAZY=1          : allocate stream top-k scratch only while streaming prefills run
 ENGINE_MALLOC_TUNING="${ENGINE_MALLOC_TUNING:-1}"
 STREAM_LAZY="${STREAM_LAZY:-${TF_DSV41_STREAM_LAZY:-1}}"
-# Pre-launch page-cache flush on GB10 unified memory (auto: best-effort non-fatal, 1: warn if sudo unavailable, 0: skip)
+# Pre-launch page-cache flush and memory compaction on GB10 unified memory (auto: best-effort non-fatal, 1: warn if sudo unavailable, 0: skip)
 DROP_CACHES="${DROP_CACHES:-auto}"
+COMPACT_MEMORY="${COMPACT_MEMORY:-auto}"
 ENGRAM_GATE="${ENGRAM_GATE:-1}"
 ENGRAM_WARM="${ENGRAM_WARM:-1}"
 ENGRAM_REAP_BATCH="${ENGRAM_REAP_BATCH:-1}"

@@ -203,6 +203,7 @@ class StartDryRunTests(unittest.TestCase):
     def test_invalid_knobs_fail_fast(self):
         for bad_env, msg in [
             ({"DROP_CACHES": "bogus"}, "DROP_CACHES"),
+            ({"COMPACT_MEMORY": "bogus"}, "COMPACT_MEMORY"),
             ({"SESSION_DISK": "2"}, "SESSION_DISK"),
             ({"KV_FP4": "2"}, "KV_FP4"),
             ({"TOP_P": "0"}, "TOP_P"),
@@ -248,8 +249,197 @@ class StartDryRunTests(unittest.TestCase):
         self.assertIn("vm.swappiness=60", warned.stderr)
         self.assertIn("vm.compaction_proactiveness=20", warned.stderr)
         self.assertIn("MemAvailable=4.4 GiB", warned.stderr)
+        self.assertIn("VISION=0 ./start.sh restart", warned.stderr)
+        self.assertIn("sudo ./scripts/setup-host-gb10.sh", warned.stderr)
+        self.assertIn("compact_memory", warned.stderr)
         self.assertIn("KV_FP4=1", warned.stderr)
         self.assertIn("POOL_TOKENS=524288", warned.stderr)
+
+    def test_compact_memory_default_hygiene_and_warnings(self):
+        # Default COMPACT_MEMORY=auto in scripts/config.sh
+        res_def = run_bash("source ./scripts/config.sh; echo \"$COMPACT_MEMORY\"")
+        self.assertEqual(res_def.returncode, 0, res_def.stderr)
+        self.assertEqual(res_def.stdout.strip(), "auto")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            meminfo = td_path / "meminfo"
+            meminfo.write_text("MemTotal:       125829120 kB\nMemAvailable:   120000000 kB\n")
+            sw_file = td_path / "swappiness"
+            sw_file.write_text("1\n")
+            cp_file = td_path / "compaction"
+            cp_file.write_text("0\n")
+            drop_file = td_path / "drop_caches"
+            drop_file.write_text("")
+            compact_file = td_path / "compact_memory"
+            compact_file.write_text("")
+            buddy_low = td_path / "buddy_low"
+            buddy_low.write_text(
+                "Node 0, zone      DMA32      1      2      3      4      5      6      7      8      9     10     11\n"
+                "Node 0, zone   Normal    100    200    300    400    500    600    700    800    900     12      3      0      0      0\n"
+            )
+            buddy_high = td_path / "buddy_high"
+            buddy_high.write_text(
+                "Node 0, zone   Normal    100    200    300    400    500    600    700    800    900     80     20      0      0      0\n"
+            )
+
+            # Writable drop_caches & compact_memory: both succeed
+            extract = (
+                "eval \"$(awk '/^gb10_normal_order9_plus\\(\\) \\{/,/^\\}/' ./start.sh)\"\n"
+                "eval \"$(awk '/^gb10_prelaunch_mem_hygiene\\(\\) \\{/,/^\\}/' ./start.sh)\"\n"
+                "eval \"$(awk '/^gb10_warn_compact_memory\\(\\) \\{/,/^\\}/' ./start.sh)\"\n"
+                "warn() { printf 'WARN: %s\\n' \"$*\" >&2; }\n"
+            )
+            env_base = {
+                "DROP_CACHES": "auto",
+                "COMPACT_MEMORY": "auto",
+                "GB10_MEMINFO_FILE": str(meminfo),
+                "GB10_SWAPPINESS_FILE": str(sw_file),
+                "GB10_COMPACTION_FILE": str(cp_file),
+                "GB10_DROP_CACHES_FILE": str(drop_file),
+                "GB10_COMPACT_MEMORY_FILE": str(compact_file),
+                "GB10_BUDDYINFO_FILE": str(buddy_low),
+            }
+            res_ok = run_bash(extract + "gb10_prelaunch_mem_hygiene\n", env=env_base)
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+            parts = res_ok.stdout.strip().split()
+            self.assertEqual(parts[0], "1")  # dropped
+            self.assertEqual(parts[1], "1")  # compacted
+            self.assertEqual(parts[6], "15")  # 12 + 3 order-9+
+            self.assertEqual(parts[7], "15")
+            self.assertEqual(drop_file.read_text().strip(), "3")
+            self.assertEqual(compact_file.read_text().strip(), "1")
+
+            # Non-writable compact_memory + low order-9+ (< 64) triggers actionable warning
+            compact_ro = td_path / "compact_ro"
+            compact_ro.write_text("")
+            compact_ro.chmod(0o444)
+            res_warn = run_bash(
+                extract + "res=$(gb10_prelaunch_mem_hygiene); read -r d c b a sw cp o9b o9a <<< \"$res\"; gb10_warn_compact_memory \"$c\" \"$o9a\"\n",
+                env={**env_base, "GB10_COMPACT_MEMORY_FILE": str(compact_ro)},
+            )
+            self.assertEqual(res_warn.returncode, 0)
+            self.assertIn("order-9+ (2 MiB) blocks=15 (< 64)", res_warn.stderr)
+            self.assertIn("/proc/sys/vm/compact_memory", res_warn.stderr)
+            self.assertIn("sudo ./scripts/setup-host-gb10.sh", res_warn.stderr)
+
+            # Non-writable compact_memory + high order-9+ (>= 64) is silent in auto mode
+            res_quiet = run_bash(
+                extract + "res=$(gb10_prelaunch_mem_hygiene); read -r d c b a sw cp o9b o9a <<< \"$res\"; gb10_warn_compact_memory \"$c\" \"$o9a\"\n",
+                env={**env_base, "GB10_COMPACT_MEMORY_FILE": str(compact_ro), "GB10_BUDDYINFO_FILE": str(buddy_high)},
+            )
+            self.assertEqual(res_quiet.returncode, 0)
+            self.assertEqual(res_quiet.stderr.strip(), "")
+
+            # COMPACT_MEMORY=0 skips compaction and warning
+            compact_file.write_text("")
+            res_skip = run_bash(
+                extract + "res=$(gb10_prelaunch_mem_hygiene); echo \"$res\"; read -r d c b a sw cp o9b o9a <<< \"$res\"; gb10_warn_compact_memory \"$c\" \"$o9a\"\n",
+                env={**env_base, "COMPACT_MEMORY": "0"},
+            )
+            self.assertEqual(res_skip.returncode, 0)
+            self.assertEqual(res_skip.stdout.strip().split()[1], "0")
+            self.assertEqual(compact_file.read_text().strip(), "")
+            self.assertEqual(res_skip.stderr.strip(), "")
+
+
+class SetupHostGb10Tests(unittest.TestCase):
+    def test_check_mode_real_host_runs_without_sudo(self):
+        script = ROOT / "scripts" / "setup-host-gb10.sh"
+        self.assertTrue(os.access(script, os.X_OK), "scripts/setup-host-gb10.sh must be executable")
+        res = run_bash("./scripts/setup-host-gb10.sh --check")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("GB10 Single-Spark Readiness Check", res.stdout)
+        self.assertIn("spark-attic", res.stdout)
+        self.assertIn("kho=off", res.stdout)
+        self.assertIn("MemAvailable", res.stdout)
+        self.assertIn("order-9+", res.stdout)
+
+    def test_idempotent_apply_and_strict_check(self):
+        import socket
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            sysctl_out = td_path / "90-gb10-unified-memory.conf"
+            cmdline = td_path / "cmdline"
+            cmdline.write_text("root=/dev/nvme0n1p2 quiet kho=off\n")
+            meminfo = td_path / "meminfo"
+            meminfo.write_text("MemTotal:       125829120 kB\nMemAvailable:   120000000 kB\n")
+            buddy = td_path / "buddyinfo"
+            buddy.write_text(
+                "Node 0, zone   Normal    100    200    300    400    500    600    700    800    900    120     30      0      0      0\n"
+            )
+            wm = td_path / "watermark_boost_factor"
+            wm.write_text("15000\n")
+            sw = td_path / "swappiness"
+            sw.write_text("60\n")
+            cp = td_path / "compaction_proactiveness"
+            cp.write_text("20\n")
+            drop = td_path / "drop_caches"
+            drop.write_text("")
+            comp = td_path / "compact_memory"
+            comp.write_text("")
+            attic_key = td_path / "key"
+            attic_key.write_text("secret\n")
+            attic_sock = td_path / "attic.sock"
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock.bind(str(attic_sock))
+                env = {
+                    "GB10_ALLOW_NONROOT": "1",
+                    "GB10_DSV41_RUNNING": "0",
+                    "GB10_SYSTEMD_TARGET": "multi-user.target",
+                    "GB10_SYSCTL_FILE": str(sysctl_out),
+                    "GB10_CMDLINE_FILE": str(cmdline),
+                    "GB10_MEMINFO_FILE": str(meminfo),
+                    "GB10_BUDDYINFO_FILE": str(buddy),
+                    "GB10_WATERMARK_FILE": str(wm),
+                    "GB10_SWAPPINESS_FILE": str(sw),
+                    "GB10_COMPACTION_FILE": str(cp),
+                    "GB10_DROP_CACHES_FILE": str(drop),
+                    "GB10_COMPACT_MEMORY_FILE": str(comp),
+                    "ATTIC_SOCKET": str(attic_sock),
+                    "ATTIC_KEY_FILE": str(attic_key),
+                }
+                # Strict --check fails before apply (sysctls wrong + file missing)
+                res_pre = run_bash("./scripts/setup-host-gb10.sh --check --strict", env=env)
+                self.assertEqual(res_pre.returncode, 1)
+                self.assertIn("[WARN]", res_pre.stdout)
+                self.assertIn("VISION=0 ./start.sh restart", res_pre.stdout)
+
+                # First apply writes sysctl file, updates proc knobs, drops caches + compacts memory
+                res1 = run_bash("./scripts/setup-host-gb10.sh --strict", env=env)
+                self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
+                self.assertIn("Wrote ", res1.stdout)
+                self.assertIn("All GB10 host checks passed.", res1.stdout)
+                conf = sysctl_out.read_text()
+                self.assertIn("vm.watermark_boost_factor=0", conf)
+                self.assertIn("vm.swappiness=1", conf)
+                self.assertIn("vm.compaction_proactiveness=0", conf)
+                self.assertEqual(wm.read_text().strip(), "0")
+                self.assertEqual(sw.read_text().strip(), "1")
+                self.assertEqual(cp.read_text().strip(), "0")
+                self.assertEqual(drop.read_text().strip(), "3")
+                self.assertEqual(comp.read_text().strip(), "1")
+
+                # Second apply is idempotent
+                res2 = run_bash("./scripts/setup-host-gb10.sh --strict", env=env)
+                self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+                self.assertIn("Sysctl config already up to date", res2.stdout)
+
+                # When dsv41 is running, skips drop_caches & compact_memory
+                drop.write_text("")
+                comp.write_text("")
+                res_run = run_bash(
+                    "./scripts/setup-host-gb10.sh",
+                    env={**env, "GB10_DSV41_RUNNING": "1"},
+                )
+                self.assertEqual(res_run.returncode, 0, res_run.stderr)
+                self.assertIn("skipping drop_caches & compact_memory", res_run.stdout)
+                self.assertEqual(drop.read_text().strip(), "")
+                self.assertEqual(comp.read_text().strip(), "")
+            finally:
+                sock.close()
 
 
 class MemguardTests(unittest.TestCase):

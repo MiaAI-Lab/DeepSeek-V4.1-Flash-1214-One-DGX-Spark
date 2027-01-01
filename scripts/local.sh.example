@@ -25,6 +25,7 @@
 # ENGINE_MALLOC_TUNING=1         # glibc MALLOC_ARENA_MAX=2 / 128 KiB thresholds (~1.0-1.4 GiB host RAM reclaimed)
 # STREAM_LAZY=1                  # allocate stream top-k scratch only while streaming prefills run
 # DROP_CACHES=auto               # pre-launch page-cache flush (auto: best-effort, 1: warn if sudo unavailable, 0: skip)
+# COMPACT_MEMORY=auto            # pre-launch RAM defrag (/proc/sys/vm/compact_memory; auto: best-effort + warn if order-9+ < 64, 1: always warn if skipped, 0: skip)
 
 # Optional default sampling, reasoning budget, and tool-calling knobs (unset / 0 keep engine defaults):
 # THINKING_BUDGET_LOW=0          # per-effort reasoning token cap for reasoning_effort=low (0 = disabled)

@@ -41,6 +41,7 @@ unset _prep_readers _engram_async _engram_lanes _engram_depth _engram_trace
 [[ "$ENGINE_MALLOC_TUNING" =~ ^[01]$ ]] || die "ENGINE_MALLOC_TUNING must be 0 or 1, not $ENGINE_MALLOC_TUNING"
 [[ "$STREAM_LAZY" =~ ^[01]$ ]] || die "STREAM_LAZY must be 0 or 1, not $STREAM_LAZY"
 [[ "$DROP_CACHES" =~ ^(auto|0|1)$ ]] || die "DROP_CACHES must be auto, 0 or 1, not $DROP_CACHES"
+[[ "$COMPACT_MEMORY" =~ ^(auto|0|1)$ ]] || die "COMPACT_MEMORY must be auto, 0 or 1, not $COMPACT_MEMORY"
 [[ "$TOOL_GRAMMAR" =~ ^[01]$ ]] || die "TOOL_GRAMMAR must be 0 or 1, not $TOOL_GRAMMAR"
 [[ "$TOOL_NONE_GRAMMAR" =~ ^[01]$ ]] || die "TOOL_NONE_GRAMMAR must be 0 or 1, not $TOOL_NONE_GRAMMAR"
 [[ "$TOOL_NAME_ALIAS" =~ ^[01]$ ]] || die "TOOL_NAME_ALIAS must be 0 or 1, not $TOOL_NAME_ALIAS"
@@ -195,32 +196,72 @@ if (( _POOL_TOKENS_DEFAULTED && CONTEXT < 1048576 )); then
 fi
 unset _kv_fmt _kv_gib _suggested_pool
 
+gb10_normal_order9_plus() {
+  local buddy_file="${GB10_BUDDYINFO_FILE:-/proc/buddyinfo}"
+  [[ -r "$buddy_file" ]] || { echo "?"; return 0; }
+  awk '
+    {
+      for (i = 1; i <= NF; i++) {
+        if ($i == "zone" && $(i+1) == "Normal") {
+          for (j = i + 2 + 9; j <= NF; j++) sum += $j
+          found = 1
+          break
+        }
+      }
+    }
+    END { if (found) printf "%d\n", sum + 0; else print "?" }
+  ' "$buddy_file" 2>/dev/null || echo "?"
+}
+
 gb10_prelaunch_mem_hygiene() {
-  local before after sw cp dropped=0
+  local before after sw cp o9_before o9_after dropped=0 compacted=0
+  local meminfo_file="${GB10_MEMINFO_FILE:-/proc/meminfo}"
   local sw_file="${GB10_SWAPPINESS_FILE:-/proc/sys/vm/swappiness}"
   local cp_file="${GB10_COMPACTION_FILE:-/proc/sys/vm/compaction_proactiveness}"
-  before=$(awk '/^MemAvailable:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo "?")
+  local drop_file="${GB10_DROP_CACHES_FILE:-/proc/sys/vm/drop_caches}"
+  local compact_file="${GB10_COMPACT_MEMORY_FILE:-/proc/sys/vm/compact_memory}"
+  before=$(awk '/^MemAvailable:/ {printf "%d", $2/1024}' "$meminfo_file" 2>/dev/null || echo "?")
   sw=$(cat "$sw_file" 2>/dev/null || echo "?")
   cp=$(cat "$cp_file" 2>/dev/null || echo "?")
+  o9_before=$(gb10_normal_order9_plus)
   if [[ "$DROP_CACHES" != 0 ]]; then
     sync 2>/dev/null || true
-    if [[ -w /proc/sys/vm/drop_caches ]]; then
-      if echo 3 > /proc/sys/vm/drop_caches 2>/dev/null; then dropped=1; fi
-    elif command -v sudo >/dev/null 2>&1; then
+    if [[ -w "$drop_file" ]]; then
+      if echo 3 > "$drop_file" 2>/dev/null; then dropped=1; fi
+    elif [[ "$drop_file" == "/proc/sys/vm/drop_caches" ]] && command -v sudo >/dev/null 2>&1; then
       if sudo -n sh -c 'echo 3 > /proc/sys/vm/drop_caches' 2>/dev/null; then dropped=1; fi
     fi
   fi
-  after=$(awk '/^MemAvailable:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo "?")
-  echo "$dropped $before $after $sw $cp"
+  if [[ "$COMPACT_MEMORY" != 0 ]]; then
+    if [[ -w "$compact_file" ]]; then
+      if echo 1 > "$compact_file" 2>/dev/null; then compacted=1; fi
+    elif [[ "$compact_file" == "/proc/sys/vm/compact_memory" ]] && command -v sudo >/dev/null 2>&1; then
+      if sudo -n sh -c 'echo 1 > /proc/sys/vm/compact_memory' 2>/dev/null; then compacted=1; fi
+    fi
+  fi
+  after=$(awk '/^MemAvailable:/ {printf "%d", $2/1024}' "$meminfo_file" 2>/dev/null || echo "?")
+  o9_after=$(gb10_normal_order9_plus)
+  echo "$dropped $compacted $before $after $sw $cp $o9_before $o9_after"
+}
+
+gb10_warn_compact_memory() {
+  local compacted="${1:-0}" o9_after="${2:-?}"
+  [[ "$COMPACT_MEMORY" != 0 ]] || return 0
+  [[ "$compacted" != 1 ]] || return 0
+  if [[ "$o9_after" =~ ^[0-9]+$ ]] && (( o9_after < 64 )); then
+    warn "GB10 unified memory: zone Normal order-9+ (2 MiB) blocks=${o9_after} (< 64) and /proc/sys/vm/compact_memory is not writable; fragmented RAM can cut cold prefill speed in half. Run before ./start.sh: echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null && echo 1 | sudo tee /proc/sys/vm/compact_memory >/dev/null (or: sudo ./scripts/setup-host-gb10.sh)"
+  elif [[ "$COMPACT_MEMORY" == 1 ]]; then
+    warn "GB10 memory compaction skipped (needs root or passwordless sudo for /proc/sys/vm/compact_memory; zone Normal order-9+=${o9_after})"
+  fi
 }
 
 gb10_warn_sysctl_hygiene() {
   local sw="${1:-?}" cp="${2:-?}"
   if [[ "$sw" =~ ^[0-9]+$ ]] && (( sw > 10 )); then
-    warn "GB10 unified memory: vm.swappiness=$sw (>10); set vm.swappiness=1 to prevent swap thrashing"
+    warn "GB10 unified memory: vm.swappiness=$sw (>10); set vm.swappiness=1 to prevent swap thrashing (or run: sudo ./scripts/setup-host-gb10.sh)"
   fi
   if [[ "$cp" =~ ^[0-9]+$ ]] && (( cp > 0 )); then
-    warn "GB10 unified memory: vm.compaction_proactiveness=$cp (>0); set vm.compaction_proactiveness=0 to prevent kcompactd0 prefill stalls"
+    warn "GB10 unified memory: vm.compaction_proactiveness=$cp (>0); set vm.compaction_proactiveness=0 to prevent kcompactd0 prefill stalls (or run: sudo ./scripts/setup-host-gb10.sh)"
   fi
 }
 
@@ -228,7 +269,7 @@ gb10_warn_postload_headroom() {
   local avail_gib="${1:-}"
   [[ "$avail_gib" =~ ^[0-9]+([.][0-9]+)?$ ]] || return 0
   if LC_ALL=C awk -v a="$avail_gib" 'BEGIN {exit !(a < 5.0)}'; then
-    warn "GB10 unified memory: post-boot MemAvailable=${avail_gib} GiB (< 5.0 GiB compaction cliff); cold prefill can stall under kcompactd0/NVRM pressure. Set vm.swappiness=1 vm.compaction_proactiveness=0, stop unused background services, or use KV_FP4=1 / POOL_TOKENS=524288."
+    warn "GB10 unified memory: post-boot MemAvailable=${avail_gib} GiB (< 5.0 GiB compaction cliff); cold prefill can stall under kcompactd0/NVRM pressure. Run sudo ./scripts/setup-host-gb10.sh (sysctls + compact_memory) with the server stopped, stop unused background services, or free headroom with VISION=0 ./start.sh restart, KV_FP4=1, or POOL_TOKENS=524288."
   fi
 }
 
@@ -238,8 +279,8 @@ if (( ! DRY )); then
   if ss -ltn "sport = :$PORT" 2>/dev/null | grep -q LISTEN; then
     die "port $PORT is already in use: $(ss -ltnp "sport = :$PORT" 2>/dev/null | tail -n +2)"
   fi
-  _mres=$(gb10_prelaunch_mem_hygiene 2>/dev/null) || _mres="0 ? ? ? ?"
-  read -r _mdrop _mbef _maft _msw _mcp <<< "$_mres"
+  _mres=$(gb10_prelaunch_mem_hygiene 2>/dev/null) || _mres="0 0 ? ? ? ? ? ?"
+  read -r _mdrop _mcomp _mbef _maft _msw _mcp _mo9b _mo9a <<< "$_mres"
   if [[ "$DROP_CACHES" != 0 ]]; then
     if [[ "$_mdrop" == 1 ]]; then
       log "GB10 page-cache flush: MemAvailable ${_mbef} -> ${_maft} MiB (swappiness=${_msw}, compaction_proactiveness=${_mcp})"
@@ -247,8 +288,12 @@ if (( ! DRY )); then
       warn "GB10 page-cache flush skipped (needs passwordless sudo for /proc/sys/vm/drop_caches; MemAvailable=${_maft} MiB, swappiness=${_msw}, compaction_proactiveness=${_mcp})"
     fi
   fi
+  if [[ "$COMPACT_MEMORY" != 0 && "$_mcomp" == 1 ]]; then
+    log "GB10 memory compaction: zone Normal order-9+ ${_mo9b} -> ${_mo9a} (MemAvailable=${_maft} MiB)"
+  fi
+  gb10_warn_compact_memory "$_mcomp" "$_mo9a"
   gb10_warn_sysctl_hygiene "$_msw" "$_mcp"
-  unset _mres _mdrop _mbef _maft _msw _mcp
+  unset _mres _mdrop _mcomp _mbef _maft _msw _mcp _mo9b _mo9a
   if (( MIN_AVAIL_GIB > 0 )); then
     await_local_memory || true
     here_gb=$HERE_GB

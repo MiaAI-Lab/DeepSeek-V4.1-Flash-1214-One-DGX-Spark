@@ -1,5 +1,20 @@
 # Changelog
 
+## 2027-01-01 (One DGX Spark · TP=1 — Out-of-the-Box Full-Speed Defaults, `COMPACT_MEMORY`, `setup-host-gb10.sh` & Upgrade Docs)
+
+Made full single-Spark `0001`–`0168` speeds effortless out of the box for both fresh installs and `git pull` upgrades, while preserving 100% lossless defaults (`KV_FP4=0`, `PREFILL_FAST=0`, `VISION=1`, `VISION_NATIVE=1`):
+
+- **Automatic pre-launch RAM compaction (`scripts/config.sh`, `start.sh`, `scripts/local.sh.example`):**
+  - Added `COMPACT_MEMORY=auto` (wired right after stopping the old container & `DROP_CACHES` in `start.sh`): automatically writes `1` to `/proc/sys/vm/compact_memory` when writable or passwordless `sudo` is available; if not writable and Linux `zone Normal` free `order-9+` (2 MiB) blocks `< 64`, prints the exact copy-paste `drop_caches` + `compact_memory` one-liner and recommends `sudo ./scripts/setup-host-gb10.sh`.
+  - Updated `start.sh`'s `< 5.0 GiB` post-load compaction-cliff warning to explicitly recommend `VISION=0 ./start.sh restart` alongside `sudo ./scripts/setup-host-gb10.sh`, `compact_memory`, `KV_FP4=1`, and `POOL_TOKENS=524288`.
+- **Idempotent GB10 host setup & readiness check (`scripts/setup-host-gb10.sh`):**
+  - One-time `sudo ./scripts/setup-host-gb10.sh` writes `/etc/sysctl.d/90-gb10-unified-memory.conf` (`vm.watermark_boost_factor=0`, `vm.swappiness=1`, `vm.compaction_proactiveness=0`), runs `sysctl --system`, drops caches & compacts RAM when `dsv41` is stopped, and prints a readiness check (`multi-user.target`, `spark-attic`, `kho=off`, sysctls, `MemAvailable`, `zone Normal order-9+`).
+  - Supports read-only `./scripts/setup-host-gb10.sh --check` (no `sudo` required) and `--strict` exit gating.
+- **Refreshed docs & offline regression coverage (`README.md`, `scripts/test_tp1_recipe.py`):**
+  - Refreshed `README.md` top Performance tables with verified live `0001`–`0168` compacted-host numbers (`4K 2,043.0`, `16K 2,267.4`, `32K 2,336.4`, `64K 2,366.8 tok/s` cold prefill; `T=1.0, top_k=20` **`49.3 tok/s` C=1 / `103.4 agg tok/s` C=4**; `T=1.0, top_k=0` **`48.9 tok/s` C=1 / `100.2 agg tok/s` C=4**; `T=0` **`42.0 tok/s` C=1 / `104.9 agg tok/s` C=4**; `Δxid=0`, `Δnvrm_oom=0`).
+  - Added an **"Updating to the Latest Recipe (`git pull`)"** section and prominently highlighted disabling Vision (`VISION=0 ./start.sh restart` / `VISION=0` in `scripts/local.sh`) in Quick Start, Upgrade, and Troubleshooting.
+  - Added unit tests in `scripts/test_tp1_recipe.py` covering `COMPACT_MEMORY`, `scripts/setup-host-gb10.sh --check` / idempotent apply, and the `VISION=0` post-load warning.
+
 ## 2027-01-01 (One DGX Spark · TP=1 — GB10 Unified-Memory Compaction-Cliff Guardrails & Sysctl Hygiene)
 
 Diagnosed the post-Dec-29 cold-prefill slowdown via controlled A/B against cached `05b33114bc1b` (`0001`–`0120`), Nsight Systems kernel profiling (`tf_x3gm_fp8_gu_mix` spiking `6.2–7.8 ms → 89–257 ms` under `NVRM _memdescAllocInternal` OOM contention + `kcompactd0` compaction storms when `MemAvailable < ~5.0 GiB`), and headroom sweeps (`2,310–2,369 tok/s` restored on `1ae9b1367760` once `MemAvailable >= 5.27 GiB`), confirming zero engine regression in `0121`–`0168`.
